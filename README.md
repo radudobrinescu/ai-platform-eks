@@ -327,7 +327,9 @@ LiteLLM team and API keys are revoked 15 to 30 minutes later (the team must be
 missing on two checks in a row, so a brief gap during an upgrade cannot revoke keys).
 The team then
 calls the models served from the shared `inference` namespace with its own key;
-`--models` limits which ones it may use. Serving a model inside a team's own
+`--models` limits which ones it may use. Pods in a team namespace cannot reach the
+model servers directly, only through LiteLLM with the team's key (a NetworkPolicy
+on `inference` admits every namespace except the team namespaces). Serving a model inside a team's own
 namespace is **not supported in this release**: the serving pods need a service
 account and a ConfigMap that exist only in `inference`.
 
