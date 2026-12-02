@@ -134,6 +134,21 @@ class TestDocuments:
     def test_no_document_sends_a_team_to_its_own_models_directory(self, rel: str) -> None:
         assert not self.TEAM_DIRECTORY.search((ROOT / rel).read_text(encoding="utf-8")), rel
 
+    @pytest.mark.parametrize("rel", FILES + [
+        "argocd/bootstrap/values.yaml", "terraform/00.global/vars/example.tfvars",
+        "terraform/00.global/vars/example-esc.tfvars", "terraform/30.eks/30.cluster/variables.tf"])
+    def test_no_document_offers_the_workloads_repo_to_tenants(self, rel: str) -> None:
+        text = " ".join((ROOT / rel).read_text(encoding="utf-8").split()).lower()
+        assert "tenant-owned" not in text, rel
+        assert not re.search(r"teams get write", text), rel
+
+    @pytest.mark.parametrize("rel", [
+        "argocd/bootstrap/values.yaml", "terraform/00.global/vars/example.tfvars",
+        "terraform/00.global/vars/example-esc.tfvars", "terraform/30.eks/30.cluster/variables.tf"])
+    def test_the_setting_for_a_separate_repo_says_who_may_write_to_it(self, rel: str) -> None:
+        text = " ".join((ROOT / rel).read_text(encoding="utf-8").replace("#", " ").split()).lower()
+        assert "operator access" in text, rel
+
     def test_the_readme_says_who_a_committer_is(self) -> None:
         text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
         assert "Write access to the workloads repository is operator access" in text
