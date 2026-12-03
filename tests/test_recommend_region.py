@@ -92,6 +92,10 @@ class TestRecommendations:
         code, _, err = new_model(["--instance-type", "p6-b200.48xlarge"], ergo(), FRANKFURT)
         assert code == 1 and "not offered in eu-central-1" in err
 
+    def test_a_type_outside_the_catalog_is_not_called_missing_from_the_region(self, new_model):
+        code, _, err = new_model(["--instance-type", "x9.8xlarge"], llama(), FRANKFURT)
+        assert code == 1 and "not offered" not in err and "catalog" in err
+
     def test_a_forced_group_of_a_type_the_region_does_not_offer_is_refused(self, new_model):
         code, _, err = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], ergo(), FRANKFURT)
         assert code == 1 and "not offered in eu-central-1" in err

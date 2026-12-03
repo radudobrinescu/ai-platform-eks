@@ -204,6 +204,10 @@ INSTANCES: list[Instance] = [
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
     Instance("g6e.4xlarge",   "L40S",       1, 48,  16, 128,  3.004,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
+    # g6e.8xlarge: the cheapest L40S type with EFA (EC2 DescribeInstanceTypes
+    # and the Price List, us-east-1, 2026-12-03).
+    Instance("g6e.8xlarge",   "L40S",       1, 48,  32, 256,  4.52856,
+             hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
     Instance("g6e.12xlarge",  "L40S",       4, 48,  48, 384, 10.493,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
     Instance("g6e.48xlarge",  "L40S",       8, 48, 192, 1536, 30.131,
@@ -281,7 +285,7 @@ INSTANCES: list[Instance] = [
 EFA_INTERFACES = {
     "g4dn.12xlarge": 1, "g5.12xlarge": 1, "g5.48xlarge": 1,
     "g6.8xlarge": 1, "g6.12xlarge": 1, "g6.48xlarge": 1,
-    "g6e.12xlarge": 1, "g6e.48xlarge": 4,
+    "g6e.8xlarge": 1, "g6e.12xlarge": 1, "g6e.48xlarge": 4,
     "g7.8xlarge": 1, "g7.12xlarge": 1, "g7.24xlarge": 1, "g7.48xlarge": 2,
     "g7e.8xlarge": 1, "g7e.12xlarge": 1, "g7e.24xlarge": 2, "g7e.48xlarge": 4,
     "p4d.24xlarge": 4, "p4de.24xlarge": 4,
