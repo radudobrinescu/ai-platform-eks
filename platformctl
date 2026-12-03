@@ -1089,6 +1089,9 @@ cmd_new_model() {
   # Its model cache bucket tells whether the weights can be streamed from S3.
   local env version bucket
   if env="$(resolve_env "" 2>/dev/null)"; then
+    # The env's region, not the shell's: prices, Bedrock model ids and the
+    # check that the kubectl context is the env's cluster all depend on it.
+    pin_region "$env"
     if [ -z "${PLATFORM_KUBERNETES_VERSION:-}" ]; then
       version="$(tfvar_kubernetes_version "$env")"
       [ -z "$version" ] || export PLATFORM_KUBERNETES_VERSION="$version"
