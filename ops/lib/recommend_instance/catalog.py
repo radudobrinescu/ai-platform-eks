@@ -58,6 +58,12 @@ CLUSTER_EXCLUDED_FAMILIES = {
     "gpu-inference": frozenset({"g4dn", "g4ad", "p3", "p3dn", "p2"}),
     "gpu-shared":    frozenset({"g4dn", "g4ad"}),
 }
+# The largest GPU families have a NodePool of their own, gpu-large
+# (karpenter/large-gpu.yaml: local NVMe as scratch). gpu-inference's rendered
+# exclusion list adds them; both pools label their nodes workload-type
+# gpu-inference, so a dedicated model reaches either. karpenter.tf,
+# gpu_large_family_list, holds the same list.
+CLUSTER_LARGE_FAMILIES = frozenset({"p5", "p5e", "p5en", "p6-b200", "p6-b300"})
 # Families the NodePools add to that list on older Kubernetes versions: g7 needs
 # NVIDIA driver 595, which the Bottlerocket NVIDIA AMIs ship for Kubernetes 1.37
 # and later only (karpenter.tf, gpu_needs_driver_595). The cluster's version comes
@@ -262,6 +268,11 @@ INSTANCES: list[Instance] = [
              has_nvlink=True, hbm_bandwidth_tb_s=8.00, compute_capability="10.0",
              arch_family="Blackwell", needs_capacity_block=True),
 ]
+
+
+def dedicated_nodepool(inst: Instance) -> str:
+    """The NodePool that launches `inst` for a model with GPUs of its own."""
+    return "gpu-large" if inst.family in CLUSTER_LARGE_FAMILIES else "gpu-inference"
 
 
 def nodepool_refusal(inst: Instance, nodepool: str) -> str | None:

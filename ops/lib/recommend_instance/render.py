@@ -9,7 +9,7 @@ import re
 import shlex
 import sys
 
-from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, nodepool_refusal
+from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .recipes import layout_for, recipe_for
@@ -1252,9 +1252,12 @@ def build_endpoint_yaml(
         # big models (weights + 15% for tokenizer/config/partial-download slack).
         hf_cache_gib = math.ceil(vram.weights_gb * 1.15)
         if hf_cache_gib > 100 and not getattr(args, "stream_from_cache", False):
+            if inst is not None and dedicated_nodepool(inst) == "gpu-large":
+                where = "staged on the node's local NVMe (gpu-large pool)"
+            else:
+                where = "also ensure the node volume fits (tfvar gpu_node_volume_size_gib)"
             lines.append(f'  hfCacheSize: "{hf_cache_gib}Gi"  # model weights are '
-                         f'~{vram.weights_gb:,.0f} GiB — also ensure the node volume fits '
-                         f'(tfvar gpu_node_volume_size_gib)')
+                         f'~{vram.weights_gb:,.0f} GiB — {where}')
 
     # Tool/function calling applies to all three tiers (each fronts vLLM). An
     # explicit --tool-call-parser wins; otherwise auto-enable it for known
@@ -1355,6 +1358,10 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
     _print_recipe(model, best, scaling, C)
+    chosen = scaling[0].option if scaling else best
+    if dedicated_nodepool(chosen.instance) == "gpu-large":
+        print(f"{C.DIM}  node pool: gpu-large ({chosen.instance.name}) — local NVMe as scratch for the weights; "
+              f"usually procured through a Capacity Block (./platformctl capacity {chosen.instance.name}).{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"{C.DIM}  weights: streamed from the S3 model cache (streamFromCache), not downloaded.{C.RESET}")
     elif getattr(args, "cache_note", ""):

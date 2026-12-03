@@ -47,7 +47,9 @@ class TestNodePools:
         yaml_text = (STAGE / "karpenter" / f"{pool}.yaml").read_text(encoding="utf-8")
         assert f"values: ${{{placeholder}}}" in yaml_text
         tf = self._locals()
-        assert re.search(rf"{placeholder}\s*=\s*jsonencode\(concat\(local\.{placeholder}_base, local\.gpu_refused_for_driver\)\)", tf)
+        # gpu-inference also leaves the largest families to gpu-large (test_gpu_large_pool.py).
+        large = r"local\.gpu_large_family_list, " if pool == "gpu-inference" else ""
+        assert re.search(rf"{placeholder}\s*=\s*jsonencode\(concat\(local\.{placeholder}_base, {large}local\.gpu_refused_for_driver\)\)", tf)
         # Both renderings (the real one and the count-stabilising one) pass it.
         assert len(re.findall(rf"^\s*{placeholder}\s*=\s*local\.{placeholder}\s*$", tf, flags=re.M)) == 2
 
