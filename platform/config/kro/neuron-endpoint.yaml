@@ -17,11 +17,14 @@
 #   is what AWS's EKS tutorial does, and needs no Neuron scheduler extension.
 # - Parallelism: --tensor-parallel-size counts *logical* NeuronCores. On
 #   Kubernetes the Neuron device plugin sets NEURON_LOGICAL_NC_CONFIG=2 on Trn2
-#   and Trn3, so TP 8 uses 16 physical cores. Pipeline parallelism is not
+#   and Trn3 (TP 8 = 16 physical cores), while the plugin itself defaults to
+#   LNC 1; the recommender pins the degree its recipe was run at with
+#   additionalConfig's logical_nc_config. Pipeline parallelism is not
 #   supported by the plugin.
 # - Compilation: Neuron compiles one graph per shape bucket while the server
 #   warms up, before it accepts requests (minutes to tens of minutes). The
-#   compiled graphs are kept on the pod's scratch volume (the node's NVMe), so a
+#   compiled graphs are kept on the pod's scratch volume (the node's NVMe, under
+#   VLLM_CACHE_ROOT), so a
 #   restart of the container reuses them; a new pod compiles again. The
 #   readiness probe allows 100 minutes.
 #
@@ -67,8 +70,11 @@ spec:
       # Seconds the plugin allows for compiling the graphs at warm-up (its
       # default is 600; large models need more).
       compileTimeoutSeconds: "integer | default=2400"
-      workerCpu:            "string  | default=64"
-      workerMemory:         "string  | default=512Gi"
+      # The pod owns the node (trn2/trn3.48xlarge: 192 vCPU, 2 TiB), and a cold
+      # compile runs host vCPUs / 4 neuronx-cc workers of tens of GiB each:
+      # most of the node, leaving room for the DaemonSets.
+      workerCpu:            "string  | default=160"
+      workerMemory:         "string  | default=1600Gi"
       # Scratch on the node's NVMe: model weights and the compiled graphs.
       cacheSize:            "string  | default=1000Gi"
       shmSize:              "string  | default=64Gi"
@@ -212,13 +218,16 @@ spec:
                           optional: true
                     - name: HF_HOME
                       value: /cache/hf
-                    # vLLM's and Neuron's compiled graphs, on the same scratch
-                    # volume: kept across restarts of the container.
+                    # The compiled graphs: the plugin's default (neuron_native)
+                    # backend caches them under $VLLM_CACHE_ROOT/neuron, here on
+                    # the scratch volume, so they survive a container restart.
                     - name: VLLM_CACHE_ROOT
                       value: /cache/vllm
-                    - name: NEURON_COMPILED_ARTIFACTS
-                      value: /cache/neuron-compiled
+                    # How long a graph may take to compile, and how long a rank
+                    # waits for another rank's compile (default 600 s each).
                     - name: VLLM_NEURON_COMPILATION_TIMEOUT
+                      value: ${string(schema.spec.compileTimeoutSeconds)}
+                    - name: NEURON_LIBTORCH_COMPILATION_TIMEOUT
                       value: ${string(schema.spec.compileTimeoutSeconds)}
                     - name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
                       value: "1200"

@@ -558,8 +558,9 @@ LAUNCH_STAGES = ("Launched", "Registered", "Initialized")
 
 def _pool_limit(limits: dict) -> int | None:
     """A pool's accelerator limit (GPUs or Neuron devices); None when unlimited."""
-    found = [_int_or(limits.get(k), None) for k in ACCELERATOR_RESOURCES if k in limits]
-    return sum(v for v in found if v is not None) if found else None
+    found = [v for v in (_int_or(limits.get(k), None) for k in ACCELERATOR_RESOURCES if k in limits)
+             if v is not None]
+    return sum(found) if found else None
 
 
 def _int_or(value, default):

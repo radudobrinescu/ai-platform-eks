@@ -67,7 +67,11 @@ class TestKind:
         assert c["readinessProbe"]["periodSeconds"] * c["readinessProbe"]["failureThreshold"] == 6000
         env = {e["name"]: e.get("value") for e in c["env"]}
         assert env["VLLM_NEURON_COMPILATION_TIMEOUT"] == "${string(schema.spec.compileTimeoutSeconds)}"
-        assert env["NEURON_COMPILED_ARTIFACTS"].startswith("/cache/") and env["VLLM_CACHE_ROOT"].startswith("/cache/")
+        assert env["VLLM_CACHE_ROOT"].startswith("/cache/"), "the neuron_native backend caches under it"
+        assert "NEURON_COMPILED_ARTIFACTS" not in env, "the plugin does not read it"
+        assert env["NEURON_LIBTORCH_COMPILATION_TIMEOUT"] == env["VLLM_NEURON_COMPILATION_TIMEOUT"]
+        spec = _rgd()["spec"]["schema"]["spec"]
+        assert (spec["workerCpu"], spec["workerMemory"]) == ("string  | default=160", "string  | default=1600Gi")
         assert env["NEURON_SKIP_EFA_AFFINITY"] == "1", "the pod requests no EFA interfaces"
 
     def test_the_server_flags(self):
@@ -133,6 +137,16 @@ class TestDevicePlugin:
 
 
 class TestPlatformKnowsIt:
+    def test_teardown_and_status_know_every_serving_kind(self):
+        # down deletes models early and strips litellm-sync's finalizer, or a
+        # Trainium node keeps billing while the CR hangs in Terminating.
+        text = (ROOT / "platformctl").read_text(encoding="utf-8")
+        strip = re.search(r"for kind in ingress [^\n]*", text).group(0)
+        delete = re.search(r'delete vllmendpoints[^ ]*', text).group(0)
+        status = re.search(r'kubectl get vllmendpoints[^ ]*', text).group(0)
+        for plural in ("multinodeendpoints", "neuronendpoints"):
+            assert f"{plural}.kro.run" in strip and plural in delete and plural in status, plural
+
     def test_argo_cd_may_create_it_in_inference(self):
         text = (ROOT / "argocd/bootstrap/templates/projects.yaml").read_text(encoding="utf-8")
         assert re.search(r"- group: kro\.run\n\s+kind: NeuronEndpoint", text)
@@ -179,6 +193,8 @@ class TestDashboard:
                 "status": {"resources": {"aws.amazon.com/neuron": "16"}}}
         rec = nodepool_records([pool])[0]
         assert (rec["isGpu"], rec["gpuLimit"], rec["gpuStarted"]) == (True, 32, 16)
+        from dashboard.models import _pool_limit
+        assert _pool_limit({"nvidia.com/gpu": "1k"}) is None, "unparseable stays unknown, as before"
 
     def test_the_projection_keeps_neuron_requests(self):
         from dashboard.k8s import project_node, project_pod
@@ -303,6 +319,16 @@ class TestRecipes:
             if blob:
                 json.loads(blob)
         assert recipe.tp in (1, 2, 4, 8, 16, 32, 64)
+
+    @pytest.mark.parametrize("recipe", list(neuron.RECIPES.values()), ids=list(neuron.RECIPES))
+    def test_every_recipe_pins_its_lnc(self, recipe):
+        # Kubernetes (device plugin) defaults to LNC 2, the plugin to LNC 1.
+        assert json.loads(recipe.additional_config)["logical_nc_config"] in (1, 2)
+
+    def test_gpt_oss_parses_tool_calls_and_reasoning(self):
+        for m in ("openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+            r = neuron.RECIPES[m]
+            assert (r.tool_call_parser, r.reasoning_parser) == ("openai", "openai_gptoss")
 
     def test_the_instances_are_trainium_families_the_pool_allows(self):
         assert {i.split(".")[0] for i in neuron.INSTANCES} == set(neuron.NEURON_FAMILIES)

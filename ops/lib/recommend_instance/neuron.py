@@ -50,18 +50,30 @@ TRN3_BLOCKED = ("Karpenter cannot launch trn3.48xlarge for a Neuron pod yet: it 
                 "(Annapurna), so the pod would stay Pending.")
 
 
-def _neuron_config(tokens: int, seqs: int, kv_segment: bool = True) -> str:
-    cfg = {"num_batched_tokens_buckets": [tokens], "num_seqs_buckets": [seqs]}
-    if kv_segment:
-        cfg = {"kv_segment_size_buckets": [tokens], **cfg}
-    return json.dumps({"neuron_config": cfg}, separators=(",", ":"))
+def _additional_config(lnc: int, tokens: int = 0, seqs: int = 0, kv_segment: bool = True) -> str:
+    """--additional-config: the logical NeuronCore degree and the shape buckets.
+
+    The LNC is pinned because Kubernetes and the tutorials differ: the Neuron
+    device plugin sets NEURON_LOGICAL_NC_CONFIG=2 in every pod, while vLLM
+    Neuron 0.32 defaults to LNC 1, which tutorials that set none ran at. The
+    same --tensor-parallel-size at another LNC uses twice (or half) the
+    physical cores and compiles other graphs. A per-server logical_nc_config
+    is allowed for a pod that holds whole devices (features guide, "LNC on
+    Kubernetes")."""
+    cfg: dict = {"logical_nc_config": lnc}
+    if tokens:
+        buckets = {"num_batched_tokens_buckets": [tokens], "num_seqs_buckets": [seqs]}
+        if kv_segment:
+            buckets = {"kv_segment_size_buckets": [tokens], **buckets}
+        cfg["neuron_config"] = buckets
+    return json.dumps(cfg, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
 class Recipe:
     model:              str
     instances:          tuple[str, ...]     # validated on (RECIPES_URL)
-    tp:                 int                 # logical NeuronCores (LNC 2 on Kubernetes)
+    tp:                 int                 # logical NeuronCores, at the LNC in additional_config
     max_model_len:      int
     max_num_seqs:       int
     max_num_batched_tokens: int = 0
@@ -75,26 +87,30 @@ class Recipe:
 
 
 _LLAMA_70B = dict(tp=16, max_model_len=16384, max_num_seqs=8, max_num_batched_tokens=8192,
-                  additional_config=_neuron_config(8192, 8), extra_args=("--block-size", "128"),
+                  additional_config=_additional_config(1, 8192, 8), extra_args=("--block-size", "128"),
                   tool_call_parser="llama3_json", source=TUTORIALS + "tutorial-llama3-70b.md")
 
 RECIPES = {r.model: r for r in (
     Recipe("meta-llama/Llama-3.1-8B-Instruct", ("trn2.48xlarge",), tp=8, max_model_len=2048, max_num_seqs=2,
-           tool_call_parser="llama3_json",
+           additional_config=_additional_config(1), tool_call_parser="llama3_json",
            source=TUTORIALS + "tutorial-eagle3-speculative-decoding-llama-3-1.md"),
+    # BF16: validated on trn2; served with the FP8 tutorial's layout (no BF16
+    # tutorial): the Llama 3 recipe says the serving path is the same.
     Recipe("meta-llama/Llama-3.3-70B-Instruct", ("trn2.48xlarge",), **_LLAMA_70B),
     Recipe("nvidia/Llama-3.3-70B-Instruct-FP8", ("trn2.48xlarge", "trn3.48xlarge"), **_LLAMA_70B),
     Recipe("openai/gpt-oss-20b", ("trn2.48xlarge", "trn3.48xlarge"), tp=8, max_model_len=4096, max_num_seqs=4,
            max_num_batched_tokens=2048, hf_overrides='{"quantization_config":{}}',
+           additional_config=_additional_config(1), tool_call_parser="openai", reasoning_parser="openai_gptoss",
            source="https://github.com/vllm-project/vllm-neuron/blob/main/docs/getting-started/"
                   "quickstart-online-serving.md"),
     Recipe("openai/gpt-oss-120b", ("trn3.48xlarge",), tp=8, max_model_len=16384, max_num_seqs=4,
            max_num_batched_tokens=8192, hf_overrides='{"quantization_config":{}}',
-           additional_config=_neuron_config(8192, 4, kv_segment=False),
+           additional_config=_additional_config(1, 8192, 4, kv_segment=False),
+           tool_call_parser="openai", reasoning_parser="openai_gptoss",
            extra_args=("--enable-prefix-caching", "--no-disable-hybrid-kv-cache-manager"),
            source=TUTORIALS + "tutorial-gpt-oss.md"),
     Recipe("Qwen/Qwen3-32B", ("trn2.48xlarge",), tp=8, max_model_len=10240, max_num_seqs=4,
-           max_num_batched_tokens=8192, additional_config=_neuron_config(8192, 4),
+           max_num_batched_tokens=8192, additional_config=_additional_config(2, 8192, 4),
            extra_args=("--dtype", "bfloat16"), extra_env=(("VLLM_NEURON_BACKEND", "neuron_native"),),
            tool_call_parser="hermes", reasoning_parser="qwen3",
            source=TUTORIALS + "tutorial-qwen3-32b.md"),
@@ -193,14 +209,14 @@ def build_yaml(recipe: Recipe, inst: NeuronInstance, args: argparse.Namespace) -
         f'  model: "{recipe.model}"',
         f"  instanceType: {inst.name}   # a whole node per replica",
         f"  neuronDevices: {inst.chips}         # all of the node's Trainium chips",
-        f"  tensorParallelSize: {recipe.tp}     # logical NeuronCores (LNC 2)",
+        f"  tensorParallelSize: {recipe.tp}     # logical NeuronCores (LNC in additionalConfig)",
         f"  maxModelLen: {recipe.max_model_len}",
         f"  maxNumSeqs: {recipe.max_num_seqs}",
     ]
     if recipe.max_num_batched_tokens:
         lines.append(f"  maxNumBatchedTokens: {recipe.max_num_batched_tokens}")
     if recipe.additional_config:
-        lines.append(f"  additionalConfig: {_yaml_scalar(recipe.additional_config)}   # Neuron shape buckets")
+        lines.append(f"  additionalConfig: {_yaml_scalar(recipe.additional_config)}   # LNC and Neuron shape buckets")
     if recipe.hf_overrides:
         lines.append(f"  hfOverrides: {_yaml_scalar(recipe.hf_overrides)}")
     image = getattr(args, "vllm_image", None)
@@ -272,7 +288,7 @@ def _print(recipe: Recipe, inst: NeuronInstance, args: argparse.Namespace, path:
     from .ux import _palette, _should_use_colour
     C = _palette(_should_use_colour(args))
     print(f"\n  {C.BOLD}✓ TRAINIUM{C.RESET}: {C.BOLD}{inst.name}{C.RESET} — {inst.chips}× chips, "
-          f"{inst.chips * inst.hbm_gib:,} GiB HBM, TP{recipe.tp} (logical NeuronCores, LNC 2)")
+          f"{inst.chips * inst.hbm_gib:,} GiB HBM, TP{recipe.tp} at LNC {json.loads(recipe.additional_config)['logical_nc_config']}")
     print(f"    {recipe.model} with {PLUGIN}; layout from {recipe.source}")
     print(f"    Buying: {inst.buying}. ./platformctl capacity {inst.name} lists Capacity Blocks.")
     print(f"    {C.YELLOW}First start compiles the model's graphs (minutes to tens of minutes) before it "
