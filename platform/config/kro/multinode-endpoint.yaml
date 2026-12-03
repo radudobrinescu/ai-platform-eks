@@ -219,6 +219,16 @@ spec:
                       # ordinary pages for its buffers instead of failing to map hugepages.
                       - name: FI_EFA_USE_HUGE_PAGE
                         value: "0"
+                      # NCCL looks for its network plugin as libnccl-net.so on the
+                      # library path; the vLLM image ships aws-ofi-nccl elsewhere, so
+                      # without this NCCL runs the pipeline stages over TCP sockets.
+                      # Found on a live two-node group (2026-12-03): with it, NCCL
+                      # logs "via NET/Libfabric". An image without the plugin falls
+                      # back to sockets; so does a group without EFA ("" = default).
+                      - name: NCCL_NET_PLUGIN
+                        value: "${schema.spec.efaPerNode > 0 ? '/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so' : ''}"
+                      - name: FI_PROVIDER
+                        value: efa
                     envFrom:
                       - configMapRef:
                           name: ${env.metadata.name}
@@ -348,6 +358,16 @@ spec:
                       # ordinary pages for its buffers instead of failing to map hugepages.
                       - name: FI_EFA_USE_HUGE_PAGE
                         value: "0"
+                      # NCCL looks for its network plugin as libnccl-net.so on the
+                      # library path; the vLLM image ships aws-ofi-nccl elsewhere, so
+                      # without this NCCL runs the pipeline stages over TCP sockets.
+                      # Found on a live two-node group (2026-12-03): with it, NCCL
+                      # logs "via NET/Libfabric". An image without the plugin falls
+                      # back to sockets; so does a group without EFA ("" = default).
+                      - name: NCCL_NET_PLUGIN
+                        value: "${schema.spec.efaPerNode > 0 ? '/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so' : ''}"
+                      - name: FI_PROVIDER
+                        value: efa
                     envFrom:
                       - configMapRef:
                           name: ${env.metadata.name}

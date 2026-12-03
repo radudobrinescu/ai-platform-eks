@@ -158,6 +158,15 @@ class TestVllm:
         assert env["FI_EFA_USE_HUGE_PAGE"]["value"] == "0", "no hugepages are requested"
 
     @pytest.mark.parametrize("role", ["leader", "worker"])
+    def test_nccl_uses_efa_between_the_nodes(self, rgd, role):
+        # Without NCCL_NET_PLUGIN, NCCL looks for libnccl-net.so on the library
+        # path, misses the image's aws-ofi-nccl and runs over TCP sockets.
+        env = {e["name"]: e for e in _vllm(_pod(rgd, role))["env"]}
+        assert env["NCCL_NET_PLUGIN"]["value"] == (
+            "${schema.spec.efaPerNode > 0 ? '/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so' : ''}")
+        assert env["FI_PROVIDER"]["value"] == "efa"
+
+    @pytest.mark.parametrize("role", ["leader", "worker"])
     def test_placement_weights_and_identity_are_as_in_the_vllm_tier(self, rgd, role):
         pod = _pod(rgd, role)
         tier = yaml.safe_load(VLLM_RGD.read_text(encoding="utf-8"))
