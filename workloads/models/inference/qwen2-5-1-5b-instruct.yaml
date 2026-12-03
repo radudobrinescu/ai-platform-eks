@@ -16,6 +16,5 @@ spec:
   toolCallParser: hermes
   extraEnv:
     NCCL_DEBUG: "INFO"   # test only: log the network NCCL uses between nodes
-    NCCL_NET_PLUGIN: "ofi"   # test: load the image's aws-ofi-nccl (libnccl-net-ofi.so)
-    LD_LIBRARY_PATH: "/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib"
+    NCCL_NET_PLUGIN: "/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so"   # test: the plugin by path only
     FI_PROVIDER: "efa"
