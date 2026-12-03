@@ -259,3 +259,21 @@ class TestDashboard:
               "status": {}}
         rec = normalize_endpoint(ep, "multi-node")
         assert (rec["gpuCount"], rec["tp"], rec["pp"]) == (16, 8, 2)
+
+    def test_the_model_list_names_the_group(self):
+        from dashboard.models import gpu_label, normalize_endpoint
+        ep = {"metadata": {"name": "big", "creationTimestamp": "2026-12-01T00:00:00Z"},
+              "spec": {"model": "org/big", "nodes": 2, "gpuCount": 8}, "status": {}}
+        assert gpu_label(normalize_endpoint(ep, "multi-node")) == "2 nodes × 8 GPU (TP8 × PP2)"
+        assert gpu_label(normalize_endpoint({**ep, "spec": {"model": "m", "gpuCount": 4}}, "vllm")) == "4×GPU"
+
+    def test_the_ui_has_a_label_for_the_tier(self):
+        html = (ROOT / "platform/services/cluster-dashboard/cluster-topology.html").read_text(encoding="utf-8")
+        assert "'multi-node': ['vLLM multi-node'" in html
+
+    def test_the_cost_counts_every_node_of_the_group(self):
+        from dashboard.cost import model_cost
+        pods = [{"namespace": "inference", "name": "big-mn-0", "node": "a", "gpu": 1},
+                {"namespace": "inference", "name": "big-mn-0-1", "node": "b", "gpu": 1}]
+        nodes = {"a": {"gpu": 1, "hourly": 2.0}, "b": {"gpu": 1, "hourly": 2.0}}
+        assert model_cost("big", pods, nodes) == 4.0
