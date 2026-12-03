@@ -243,3 +243,12 @@ class TestCatalog:
         assert (b200.num_gpus, b200.vram_gb, b200.mem_gb, b200.gpu) == (8, 179, 2048, "B200 180GB")
         assert b200.compute_capability == "10.0" and b200.needs_capacity_block
         assert catalog.nodepool_refusal(b200, "gpu-inference") is None
+
+
+
+def test_the_ergo_recipe_puts_the_cuda_compat_libraries_first():
+    from recommend_instance.recipes import recipe_for
+    env = dict(recipe_for("ErgoForCausalLM").extra_env)
+    assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:")
+    # The image's own library path stays behind it.
+    assert "/usr/local/cuda/lib64" in env["LD_LIBRARY_PATH"]

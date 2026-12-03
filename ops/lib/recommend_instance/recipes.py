@@ -37,6 +37,7 @@ class Recipe:
     tool_call_parser: str = ""
     reasoning_parser: str = ""
     extra_args:       tuple[str, ...] = ()
+    extra_env:        tuple[tuple[str, str], ...] = ()          # the vLLM container's environment (extraEnv)
     layouts:          Mapping[str, Layout] = field(default_factory=dict)   # by catalog GPU label
     notes:            tuple[str, ...] = ()
 
@@ -52,6 +53,17 @@ _ERGO = Recipe(
     tool_call_parser="ergo",
     reasoning_parser="ergo",
     extra_args=("--tool-strict-level", "function"),
+    # The image's vLLM kernels are built with CUDA 13.2. On a node whose NVIDIA
+    # driver is older (Bottlerocket 1.70 ships 580.178, CUDA 13.0, for B200),
+    # their PTX cannot be compiled: "the provided PTX was compiled with an
+    # unsupported toolchain", in the MXFP4 Marlin repack, at the end of the
+    # weight load (live on 2026-12-03). The image ships NVIDIA's forward
+    # compatibility libraries (user-mode driver 595.58.03, CUDA 13.2, with its
+    # PTX JIT compiler) in /usr/local/cuda/compat; cuInit succeeds with them on
+    # that node. Put them first. Remove once the nodes' driver is 595 or newer:
+    # forward compatibility needs these libraries at least as new as the driver.
+    extra_env=(("LD_LIBRARY_PATH", "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:"
+                                   "/usr/local/nvidia/lib"),),
     layouts=MappingProxyType({
         "H200 141GB": Layout(tp=4, dp=2),    # "attention TP4 and DP2, routed experts EP8 on Marlin"
         "B300 288GB": Layout(tp=8),          # "attention TP8 and the routed experts EP8"
