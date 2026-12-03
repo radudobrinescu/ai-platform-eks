@@ -16,5 +16,3 @@ spec:
   toolCallParser: hermes
   extraEnv:
     NCCL_DEBUG: "INFO"   # test only: log the network NCCL uses between nodes
-    NCCL_NET_PLUGIN: "/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so"   # test: the plugin by path only
-    FI_PROVIDER: "efa"
