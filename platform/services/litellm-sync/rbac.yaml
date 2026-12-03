@@ -21,7 +21,7 @@ metadata:
   name: litellm-sync
 rules:
   - apiGroups: ["kro.run"]
-    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints", "multinodeendpoints"]
+    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints", "multinodeendpoints", "neuronendpoints"]
     # watch/list to observe; get for re-reads; patch/update to add and remove
     # the finalizer on metadata.
     verbs: ["get", "list", "watch", "patch", "update"]

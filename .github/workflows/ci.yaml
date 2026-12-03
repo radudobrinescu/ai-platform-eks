@@ -128,5 +128,5 @@ jobs:
           # Validate raw K8s manifests against upstream schemas. -ignore-missing-schemas
           # lets custom kinds (kro.run, keda, GIE) through without a schema.
           kubeconform -strict -ignore-missing-schemas -summary \
-            -skip 'ResourceGraphDefinition,LLMDEndpoint,LLMDDisaggEndpoint,VLLMEndpoint,MultiNodeEndpoint,AITeam' \
+            -skip 'ResourceGraphDefinition,LLMDEndpoint,LLMDDisaggEndpoint,VLLMEndpoint,MultiNodeEndpoint,NeuronEndpoint,AITeam' \
             platform/config platform/services || true

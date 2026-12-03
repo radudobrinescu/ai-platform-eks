@@ -1,0 +1,264 @@
+# NeuronEndpoint — a model served by vLLM on AWS Trainium (Neuron).
+#
+# The vLLM tier's shape (one Deployment, a Service, LiteLLM registration by
+# litellm-sync) on Trainium instead of NVIDIA GPUs:
+#
+# - Engine: the vLLM Neuron plugin (github.com/vllm-project/vllm-neuron, GA
+#   since 0.32.0.1.3.0, 2026-11-30), AWS's recommended LLM server on Trainium,
+#   in AWS's Deep Learning Container image. Same `vllm serve` CLI and OpenAI API
+#   as the GPU tiers. Trn2 and Trn3 only: Inf2 and Trn1 are served by the older
+#   NxD Inference stack, which this kind does not use.
+# - Models: only architectures the plugin implements (its "validated
+#   checkpoints", plus community contrib models). `platformctl new-model --tier
+#   neuron` emits this kind only for a validated (checkpoint, instance) pair.
+# - Node: one pod per node, holding all of its Neuron devices
+#   (aws.amazon.com/neuron), on the `neuron` Karpenter pool
+#   (terraform/30.eks/30.cluster/karpenter/neuron.yaml). Taking the whole node
+#   is what AWS's EKS tutorial does, and needs no Neuron scheduler extension.
+# - Parallelism: --tensor-parallel-size counts *logical* NeuronCores. On
+#   Kubernetes the Neuron device plugin sets NEURON_LOGICAL_NC_CONFIG=2 on Trn2
+#   and Trn3, so TP 8 uses 16 physical cores. Pipeline parallelism is not
+#   supported by the plugin.
+# - Compilation: Neuron compiles one graph per shape bucket while the server
+#   warms up, before it accepts requests (minutes to tens of minutes). The
+#   compiled graphs are kept on the pod's scratch volume (the node's NVMe), so a
+#   restart of the container reuses them; a new pod compiles again. The
+#   readiness probe allows 100 minutes.
+#
+# Shape options (neuron_config buckets, LNC, encoder config) go in
+# additionalConfig as the JSON `--additional-config` takes; the recommender
+# fills it from the model's recipe.
+apiVersion: kro.run/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: neuron-endpoint
+spec:
+  schema:
+    apiVersion: v1alpha1
+    kind: NeuronEndpoint
+    spec:
+      model:                "string"
+      # The Trainium instance type; every pod takes a whole node of it.
+      instanceType:         "string | default=trn2.48xlarge"
+      # Neuron devices (chips) the pod requests: all of the instance's (16 on
+      # trn2.48xlarge and trn3.48xlarge).
+      neuronDevices:        "integer | default=16 minimum=1"
+      tensorParallelSize:   "integer | default=8 minimum=1"
+      dataParallelSize:     "integer | default=1 minimum=1"
+      expertParallel:       "boolean | default=false"
+      replicas:             "integer | default=1"
+      maxModelLen:          "integer | default=8192"
+      maxNumSeqs:           "integer | default=4"
+      # 0 = vLLM's default.
+      maxNumBatchedTokens:  "integer | default=0"
+      # JSON for --additional-config, e.g. {"neuron_config": {"num_seqs_buckets": [4]}}.
+      additionalConfig:     "string"
+      # JSON for --hf-overrides (e.g. {"quantization_config": {}} for gpt-oss on Trn2).
+      hfOverrides:          "string"
+      # The vLLM Neuron image. Empty = the platform's (platform-config
+      # neuronImage), else this default.
+      image:                "string"
+      neuronImage:          "string | default=public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04"
+      toolCallParser:       "string"
+      reasoningParser:      "string"
+      kvCacheDtype:         "string"
+      extraArgs:            "[]string"
+      extraEnv:             "map[string]string"
+      # Seconds the plugin allows for compiling the graphs at warm-up (its
+      # default is 600; large models need more).
+      compileTimeoutSeconds: "integer | default=2400"
+      workerCpu:            "string  | default=64"
+      workerMemory:         "string  | default=512Gi"
+      # Scratch on the node's NVMe: model weights and the compiled graphs.
+      cacheSize:            "string  | default=1000Gi"
+      shmSize:              "string  | default=64Gi"
+    status:
+      ready:             "${neurondeployment.status.?availableReplicas.orValue(0) > 0 ? 'True' : 'False'}"
+      availableReplicas: ${neurondeployment.status.?availableReplicas.orValue(0)}
+      endpoint:          "${neuronservice.metadata.name}.${neuronservice.metadata.namespace}.svc.cluster.local:8000"
+
+  resources:
+    - id: platformConfig
+      externalRef:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: platform-config
+
+    # spec.extraEnv for the vLLM container (envFrom), as in the vLLM tier.
+    - id: neuronenv
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${schema.metadata.name}-neuron-env
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+            ai-platform/serving-mode: neuron
+        data: ${schema.spec.?extraEnv.orValue({})}
+
+    - id: neuronservice
+      template:
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: ${schema.metadata.name}-neuron
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+            ai-platform/serving-mode: neuron
+        spec:
+          selector:
+            app.kubernetes.io/name: ${schema.metadata.name}
+            ai-platform/serving-mode: neuron
+          ports:
+            - name: http
+              port: 8000
+              targetPort: 8000
+
+    - id: neurondeployment
+      readyWhen:
+        - ${neurondeployment.status.?availableReplicas.orValue(0) > 0}
+      template:
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: ${schema.metadata.name}-neuron
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+            ai-platform/serving-mode: neuron
+        spec:
+          replicas: ${schema.spec.replicas}
+          # A whole node per pod: never start a second one beside the first.
+          strategy:
+            type: Recreate
+          selector:
+            matchLabels:
+              app.kubernetes.io/name: ${schema.metadata.name}
+              ai-platform/serving-mode: neuron
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/name: ${schema.metadata.name}
+                ai-platform/serving-mode: neuron
+              annotations:
+                karpenter.sh/do-not-disrupt: "true"
+            spec:
+              serviceAccountName: inference-worker
+              nodeSelector:
+                workload-type: neuron
+                node.kubernetes.io/instance-type: ${schema.spec.instanceType}
+              tolerations:
+                - key: aws.amazon.com/neuron
+                  operator: Exists
+                  effect: NoSchedule
+              initContainers:
+                # The same S3 model cache as the GPU tiers (hf/ layout).
+                - name: hf-cache-download
+                  image: peakcom/s5cmd:v2.3.0
+                  env:
+                    - name: MODEL_ID
+                      value: ${schema.spec.model}
+                    - name: CACHE_BUCKET
+                      value: ${platformConfig.data.?modelCacheBucket.orValue("")}
+                    - name: AWS_REGION
+                      value: ${platformConfig.data.?region.orValue("us-east-1")}
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      set -u
+                      if [ -z "$CACHE_BUCKET" ]; then
+                        echo "modelCacheBucket not configured — vLLM will download from HF."
+                        exit 0
+                      fi
+                      PREFIX="hf/$MODEL_ID"
+                      LOCAL="/cache/hf/hub/models--$(echo "$MODEL_ID" | sed 's#/#--#g')"
+                      if /s5cmd ls "s3://$CACHE_BUCKET/$PREFIX/" >/dev/null 2>&1; then
+                        echo "Cache hit — syncing to $LOCAL"
+                        mkdir -p "$LOCAL"
+                        /s5cmd sync "s3://$CACHE_BUCKET/$PREFIX/*" "$LOCAL/" || { echo "Partial sync — wiping"; rm -rf "$LOCAL"; }
+                      else
+                        echo "Cache miss for $MODEL_ID — vLLM will download from HF."
+                      fi
+                  volumeMounts:
+                    - name: cache
+                      mountPath: /cache
+              containers:
+                - name: vllm
+                  image: '${schema.spec.?image.orValue("") != "" ? schema.spec.?image.orValue("") : platformConfig.data.?neuronImage.orValue(schema.spec.neuronImage)}'
+                  command: ["vllm", "serve"]
+                  args: >-
+                    ${[schema.spec.model,
+                       "--served-model-name", schema.spec.model,
+                       "--tensor-parallel-size", string(schema.spec.tensorParallelSize),
+                       "--max-model-len", string(schema.spec.maxModelLen),
+                       "--max-num-seqs", string(schema.spec.maxNumSeqs),
+                       "--port", "8000"]
+                    + (schema.spec.maxNumBatchedTokens > 0 ? ["--max-num-batched-tokens", string(schema.spec.maxNumBatchedTokens)] : [])
+                    + (schema.spec.dataParallelSize > 1 ? ["--data-parallel-size", string(schema.spec.dataParallelSize)] : [])
+                    + (schema.spec.expertParallel ? ["--enable-expert-parallel"] : [])
+                    + (schema.spec.?additionalConfig.orValue("") != "" ? ["--additional-config", schema.spec.?additionalConfig.orValue("")] : [])
+                    + (schema.spec.?hfOverrides.orValue("") != "" ? ["--hf-overrides", schema.spec.?hfOverrides.orValue("")] : [])
+                    + (schema.spec.?toolCallParser.orValue("") != "" ? ["--enable-auto-tool-choice", "--tool-call-parser", schema.spec.?toolCallParser.orValue("")] : [])
+                    + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
+                    + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
+                    + schema.spec.?extraArgs.orValue([])}
+                  env:
+                    - name: HF_TOKEN
+                      valueFrom:
+                        secretKeyRef:
+                          name: hf-token
+                          key: token
+                          optional: true
+                    - name: HF_HOME
+                      value: /cache/hf
+                    # vLLM's and Neuron's compiled graphs, on the same scratch
+                    # volume: kept across restarts of the container.
+                    - name: VLLM_CACHE_ROOT
+                      value: /cache/vllm
+                    - name: NEURON_COMPILED_ARTIFACTS
+                      value: /cache/neuron-compiled
+                    - name: VLLM_NEURON_COMPILATION_TIMEOUT
+                      value: ${string(schema.spec.compileTimeoutSeconds)}
+                    - name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+                      value: "1200"
+                    # Only a pod that requests EFA gets EFA interfaces; without
+                    # them the Neuron runtime must not look for their affinity.
+                    - name: NEURON_SKIP_EFA_AFFINITY
+                      value: "1"
+                  envFrom:
+                    - configMapRef:
+                        name: ${neuronenv.metadata.name}
+                  ports:
+                    - name: http
+                      containerPort: 8000
+                  # Compilation runs before the server answers: allow 100 min,
+                  # as AWS's EKS tutorial does (failureThreshold 400 x 15 s).
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    periodSeconds: 15
+                    failureThreshold: 400
+                  resources:
+                    requests:
+                      cpu: ${schema.spec.workerCpu}
+                      memory: ${schema.spec.workerMemory}
+                      aws.amazon.com/neuron: ${schema.spec.neuronDevices}
+                    limits:
+                      cpu: ${schema.spec.workerCpu}
+                      memory: ${schema.spec.workerMemory}
+                      aws.amazon.com/neuron: ${schema.spec.neuronDevices}
+                  volumeMounts:
+                    - name: cache
+                      mountPath: /cache
+                    - name: shm
+                      mountPath: /dev/shm
+              volumes:
+                - name: cache
+                  emptyDir:
+                    sizeLimit: ${schema.spec.cacheSize}
+                - name: shm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: ${schema.spec.shmSize}

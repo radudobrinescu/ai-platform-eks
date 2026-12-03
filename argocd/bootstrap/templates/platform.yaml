@@ -1,11 +1,11 @@
 # Platform — ArgoCD ApplicationSet defining all platform services.
 #
-# Eleven applications (by default) in two shapes:
+# Twelve applications (by default) in two shapes:
 #   - Plain-directory sources (platform-config, inference-gateway, litellm,
 #     open-webui, langfuse-clickhouse, cluster-dashboard, litellm-sync):
 #     manifests live in this repo and are applied as-is.
-#   - Helm multi-source (gpu-operator, lws, efa-device-plugin, langfuse): chart pulled from upstream,
-#     values file pulled from this repo.
+#   - Helm multi-source (gpu-operator, lws, efa-device-plugin, neuron-device-plugin,
+#     langfuse): chart pulled from upstream, values file pulled from this repo.
 #
 # The Platform Health Agent is NOT a separate app — it ships as a component of
 # cluster-dashboard (see the note by that element below). It's always synced but
@@ -70,6 +70,18 @@ spec:
             chartRepo: https://aws.github.io/eks-charts
             chartVersion: v0.5.35
             valuesPath: platform/services/efa-device-plugin/helm-values.yaml
+            tier: infra
+          # Neuron device plugin: exposes a Trainium node's Neuron devices as
+          # aws.amazon.com/neuron, which a NeuronEndpoint requests. Runs only on
+          # Trainium instance types. Its chart is an OCI artifact; the repository
+          # is registered by platform/config/neuron-chart-repo.yaml.
+          - name: neuron-device-plugin
+            namespace: kube-system
+            type: helm
+            chart: neuron-helm-chart
+            chartRepo: public.ecr.aws/neuron
+            chartVersion: 1.11.2
+            valuesPath: platform/services/neuron-device-plugin/helm-values.yaml
             tier: infra
           - name: inference-gateway
             namespace: argocd

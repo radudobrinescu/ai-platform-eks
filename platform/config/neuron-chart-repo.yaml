@@ -1,0 +1,15 @@
+# Registers the Neuron Helm chart's OCI repository with Argo CD, so the
+# `neuron-device-plugin` platform app (argocd/bootstrap/templates/platform.yaml)
+# can use it as a Helm source (enableOCI). A public registry: no credentials.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: neuron-charts
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  name: neuron-charts
+  url: public.ecr.aws/neuron
+  type: helm
+  enableOCI: "true"

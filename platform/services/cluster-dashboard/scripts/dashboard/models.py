@@ -19,7 +19,16 @@ SERVING_KINDS = (
     ("llmdendpoints", "llm-d"),
     ("llmddisaggendpoints", "llm-d-disagg"),
     ("multinodeendpoints", "multi-node"),
+    ("neuronendpoints", "neuron"),
 )
+# Accelerators a node offers and a pod requests: NVIDIA GPUs and AWS Neuron
+# devices (Trainium, a NeuronEndpoint). Counted alike as the node's "GPUs".
+ACCELERATOR_RESOURCES = ("nvidia.com/gpu", "aws.amazon.com/neuron")
+
+
+def accelerators(resources: dict) -> int:
+    """GPUs + Neuron devices in a Kubernetes resource map (0 if unparseable)."""
+    return sum(_int_or((resources or {}).get(k), 0) for k in ACCELERATOR_RESOURCES)
 # Karpenter warning reasons that explain a GPU deploy stuck on capacity.
 PROVISION_HINTS = ("capacity", "fulfill", "launch", "zonal", "quota")
 # A scale-to-zero LLMDEndpoint (minReplicas 0) may take as long to start a
@@ -116,7 +125,7 @@ def node_records(items: list[dict]) -> tuple[list[dict], list[dict]]:
             "region": labels.get("topology.kubernetes.io/region", zone[:-1] if zone else ""),
             "capacity": labels.get("karpenter.sh/capacity-type",
                                    labels.get("eks.amazonaws.com/capacityType", "on-demand")),
-            "gpu": int(alloc.get("nvidia.com/gpu", "0")),
+            "gpu": accelerators(alloc),
             "gpuProduct": labels.get("nvidia.com/gpu.product", "").replace("-", " "),
             "cpuAllocM": cpu_m(alloc.get("cpu", "0")),
             "memAllocMi": mem_mi(alloc.get("memory", "0")),
@@ -151,7 +160,7 @@ def pod_records(items: list[dict]) -> list[dict]:
             "namespace": p["metadata"]["namespace"],
             "node": (p.get("spec", {}) or {}).get("nodeName", ""),
             "phase": phase,
-            "gpu": sum(int(r.get("nvidia.com/gpu", "0") or 0) for r in reqs),
+            "gpu": sum(accelerators(r) for r in reqs),
             "cpuReqM": sum(cpu_m(r.get("cpu", "0")) for r in reqs),
             "memReqMi": sum(mem_mi(r.get("memory", "0")) for r in reqs),
             "created": p["metadata"].get("creationTimestamp", ""),
@@ -196,6 +205,11 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
         tp = _int_or(spec.get("tensorParallelSize"), 0) or gpu_count
         pp = _int_or(spec.get("pipelineParallelSize"), 0) or nodes
         gpu_count *= nodes
+    if mode == "neuron":
+        # Neuron devices (chips) the pod takes; TP counts logical NeuronCores.
+        gpu_count = _int_or(spec.get("neuronDevices"), 16)
+        tp = _int_or(spec.get("tensorParallelSize"), 8)
+        pp = 1
     prefill_n = decode_n = min_replicas = cold_start = None
     scaled_to_zero = False
     if mode == "llm-d-disagg":
@@ -331,6 +345,8 @@ def gpu_label(ep: dict) -> str:
     group of nodes "2 nodes × 8 GPU (TP8 × PP2)" (gpuCount is the group's total)."""
     if ep.get("shared"):
         return "shared"
+    if ep.get("mode") == "neuron":
+        return f'{ep["gpuCount"]}× Neuron (TP{ep.get("tp")})'
     nodes = ep.get("nodes")
     if nodes:
         per_node = ep["gpuCount"] // nodes
@@ -540,6 +556,12 @@ INSTANCE_FAMILY_KEY = "karpenter.k8s.aws/instance-family"
 LAUNCH_STAGES = ("Launched", "Registered", "Initialized")
 
 
+def _pool_limit(limits: dict) -> int | None:
+    """A pool's accelerator limit (GPUs or Neuron devices); None when unlimited."""
+    found = [_int_or(limits.get(k), None) for k in ACCELERATOR_RESOURCES if k in limits]
+    return sum(v for v in found if v is not None) if found else None
+
+
 def _int_or(value, default):
     try:
         return int(str(value))
@@ -565,9 +587,9 @@ def nodepool_records(items: list[dict]) -> list[dict]:
         used = status.get("resources") or {}
         out.append({
             "name": (pool.get("metadata") or {}).get("name", ""),
-            "isGpu": any(t.get("key") == GPU_RESOURCE for t in tspec.get("taints") or []),
-            "gpuLimit": _int_or((spec.get("limits") or {}).get(GPU_RESOURCE), None),
-            "gpuStarted": _int_or(used.get(GPU_RESOURCE), 0),
+            "isGpu": any(t.get("key") in ACCELERATOR_RESOURCES for t in tspec.get("taints") or []),
+            "gpuLimit": _pool_limit(spec.get("limits") or {}),
+            "gpuStarted": accelerators(used),
             "nodes": _int_or(used.get("nodes"), 0),
             "capacityTypes": _requirement_values(requirements, CAPACITY_TYPE_KEY, "In"),
             "excludedFamilies": _requirement_values(requirements, INSTANCE_FAMILY_KEY, "NotIn"),

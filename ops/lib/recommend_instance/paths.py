@@ -25,6 +25,7 @@ SCALE_MODELS_DIR = "workloads/scale-models"  # LLMDEndpoint / LLMDDisaggEndpoint
 KIND_DIR = {
     "VLLMEndpoint": f"{MODELS_ROOT}/inference",
     "MultiNodeEndpoint": f"{MODELS_ROOT}/inference",
+    "NeuronEndpoint": f"{MODELS_ROOT}/inference",
     "LLMDEndpoint": SCALE_MODELS_DIR,
     "LLMDDisaggEndpoint": SCALE_MODELS_DIR,
     # Bedrock models (no GPU/infra) live alongside the vLLM models; the recursive

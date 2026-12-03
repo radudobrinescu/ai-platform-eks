@@ -33,5 +33,5 @@ rules:
   # and can see their status in their namespace, but don't create/modify the CRs
   # directly (that's the GitOps path).
   - apiGroups: ["kro.run"]
-    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints", "multinodeendpoints"]
+    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints", "multinodeendpoints", "neuronendpoints"]
     verbs: ["get", "list", "watch"]

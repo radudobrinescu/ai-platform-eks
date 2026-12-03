@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "argocd/bootstrap"
 REPO = "https://example.com/org/workloads.git"
 MODEL_KINDS = {("kro.run", "VLLMEndpoint"), ("kro.run", "LLMDEndpoint"),
-               ("kro.run", "LLMDDisaggEndpoint"), ("kro.run", "MultiNodeEndpoint"),
+               ("kro.run", "LLMDDisaggEndpoint"), ("kro.run", "MultiNodeEndpoint"), ("kro.run", "NeuronEndpoint"),
                ("bedrock.ai-platform", "BedrockModel")}
 
 

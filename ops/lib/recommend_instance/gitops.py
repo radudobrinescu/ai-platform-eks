@@ -307,7 +307,7 @@ def deploy_model(name: str, yaml_path: str, yaml_body: str, commit_msg: str,
             _ensure_hf_token_secret(ns, token, root, C)
         _argocd_sync(root, C, _app_for_path(yaml_path))
         print(f"\n{C.DIM}Watch it come up:{C.RESET} "
-              f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints -n inference -w")
+              f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints,neuronendpoints -n inference -w")
         print(f"{C.DIM}Remove it later:{C.RESET} "
               f"./platformctl new-model --undeploy {name}")
     return rc
@@ -373,5 +373,5 @@ def undeploy_model(name: str, args) -> int:
         # to zero. The explicit sync below is what actually removes the endpoint.
         _argocd_sync(root, C, _app_for_path(rel_path))
         print(f"\n{C.DIM}Confirm removal:{C.RESET} "
-              f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints -n inference")
+              f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints,neuronendpoints -n inference")
     return rc

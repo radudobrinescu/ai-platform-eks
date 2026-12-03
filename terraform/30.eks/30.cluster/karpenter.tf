@@ -251,8 +251,13 @@ locals {
   gpu_refused_for_driver               = local.gpu_driver_595_ok ? [] : local.gpu_needs_driver_595
   # The largest GPU nodes have a pool of their own (karpenter/large-gpu.yaml,
   # local NVMe as scratch); gpu-inference no longer launches them.
-  gpu_large_family_list           = ["p5", "p5e", "p5en", "p6-b200", "p6-b300"]
-  gpu_large_families              = jsonencode(local.gpu_large_family_list)
+  gpu_large_family_list = ["p5", "p5e", "p5en", "p6-b200", "p6-b300"]
+  gpu_large_families    = jsonencode(local.gpu_large_family_list)
+  # AWS Trainium for the NeuronEndpoint kind (karpenter/neuron.yaml). The vLLM
+  # Neuron plugin serves Trn2 and Trn3 only. ops/lib/recommend_instance/neuron.py
+  # mirrors this list.
+  neuron_family_list              = ["trn2", "trn3"]
+  neuron_families                 = jsonencode(local.neuron_family_list)
   gpu_inference_excluded_families = jsonencode(concat(local.gpu_inference_excluded_families_base, local.gpu_large_family_list, local.gpu_refused_for_driver))
   gpu_shared_excluded_families    = jsonencode(concat(local.gpu_shared_excluded_families_base, local.gpu_refused_for_driver))
 
@@ -286,6 +291,7 @@ data "kubectl_path_documents" "karpenter_manifests" {
     gpu_inference_excluded_families   = local.gpu_inference_excluded_families
     gpu_shared_excluded_families      = local.gpu_shared_excluded_families
     gpu_large_families                = local.gpu_large_families
+    neuron_families                   = local.neuron_families
   }
   depends_on = [
     module.eks
@@ -319,6 +325,7 @@ data "kubectl_path_documents" "karpenter_manifests_dummy" {
     gpu_inference_excluded_families   = local.gpu_inference_excluded_families
     gpu_shared_excluded_families      = local.gpu_shared_excluded_families
     gpu_large_families                = local.gpu_large_families
+    neuron_families                   = local.neuron_families
   }
 }
 

@@ -116,7 +116,9 @@ class TestTerraform:
 
         before, now = names("v2026.12.1"), names(None)
         assert now[:len(before)] == before
-        assert now[len(before):] == [("EC2NodeClass", "gpu-large"), ("NodePool", "gpu-large")]
+        # New pools are appended after them, in the order their files sort.
+        assert now[len(before):] == [("EC2NodeClass", "gpu-large"), ("NodePool", "gpu-large"),
+                                     ("EC2NodeClass", "neuron"), ("NodePool", "neuron")]
 
 
 class TestRecommender:

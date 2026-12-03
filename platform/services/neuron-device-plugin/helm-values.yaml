@@ -1,0 +1,31 @@
+# AWS Neuron Helm chart (oci://public.ecr.aws/neuron/neuron-helm-chart), used
+# for its Neuron device plugin only. It advertises a Trainium node's Neuron
+# devices as aws.amazon.com/neuron, which a NeuronEndpoint requests
+# (platform/config/kro/neuron-endpoint.yaml), and sets NEURON_LOGICAL_NC_CONFIG
+# in each pod. Its DaemonSet tolerates the neuron pool's aws.amazon.com/neuron
+# taint (terraform/30.eks/30.cluster/karpenter/neuron.yaml).
+
+# The nodes the device plugin runs on: the Trainium types the vLLM Neuron
+# plugin serves (the value replaces the chart's list).
+neuronInstances: [trn2.3xlarge, trn2.48xlarge, trn2u.48xlarge, trn3.48xlarge]
+
+devicePlugin:
+  enabled: true
+
+# A NeuronEndpoint pod takes all of a node's devices, so no contiguous-subset
+# allocation is needed: the scheduler extension stays off (chart default).
+scheduler:
+  enabled: false
+
+# The node problem detector needs a namespace (neuron-healthcheck-system) the
+# chart does not create, and the platform has its own health agent: off.
+npd:
+  enabled: false
+
+# Off by default in the chart; kept off explicitly.
+draDriver:
+  enabled: false
+ultraserverOperator:
+  enabled: false
+observer:
+  enabled: false

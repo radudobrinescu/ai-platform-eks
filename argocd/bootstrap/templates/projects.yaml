@@ -6,6 +6,7 @@
 #
 #   ai-platform-workloads   workloads/models/inference, workloads/scale-models
 #                           -> VLLMEndpoint, LLMDEndpoint, LLMDDisaggEndpoint, MultiNodeEndpoint,
+#                              NeuronEndpoint,
 #                              BedrockModel   in `inference`
 #   ai-platform-teams       workloads/teams
 #                           -> AITeam         in `ai-platform`
@@ -87,6 +88,8 @@ spec:
       kind: LLMDDisaggEndpoint
     - group: kro.run
       kind: MultiNodeEndpoint
+    - group: kro.run
+      kind: NeuronEndpoint
     # Amazon Bedrock enrollment (platformctl new-model --source bedrock).
     - group: bedrock.ai-platform
       kind: BedrockModel

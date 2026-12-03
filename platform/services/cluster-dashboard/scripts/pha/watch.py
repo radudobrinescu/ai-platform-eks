@@ -186,7 +186,9 @@ ENDPOINTS = (("vllmendpoints", "VLLMEndpoint", triggers.stuck_vllm),
              ("llmdendpoints", "LLMDEndpoint", triggers.stuck_llmd),
              ("llmddisaggendpoints", "LLMDDisaggEndpoint", triggers.stuck_llmd),
              # Ready like a VLLMEndpoint: status.ready once a group serves.
-             ("multinodeendpoints", "MultiNodeEndpoint", triggers.stuck_vllm))
+             ("multinodeendpoints", "MultiNodeEndpoint", triggers.stuck_vllm),
+             # Ready after its graphs compile: allowed as long as its readiness probe.
+             ("neuronendpoints", "NeuronEndpoint", triggers.stuck_neuron))
 
 
 def _list(custom, namespace: str, plural: str) -> list[dict]:

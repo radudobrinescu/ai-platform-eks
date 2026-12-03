@@ -7,7 +7,7 @@ import os
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, multinode
+from . import cache, multinode, neuron
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -146,9 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Serve the model across N nodes (2 to 4) as a MultiNodeEndpoint: tensor "
                         "parallel inside a node, pipeline parallel across them, EFA between them. "
                         "Default: only when no single instance type holds the model.")
-    p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
+    p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg", "neuron"], default="auto",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
-                        "(scale tier), llm-d-disagg=LLMDDisaggEndpoint (prefill/decode split). "
+                        "(scale tier), llm-d-disagg=LLMDDisaggEndpoint (prefill/decode split), "
+                        "neuron=NeuronEndpoint (vLLM on AWS Trainium, for the checkpoints the vLLM "
+                        "Neuron plugin validates). "
                         "Default auto: single->vllm, fleet->llm-d, "
                         "long-context fleet->llm-d-disagg.")
     p.add_argument("--min-replicas", type=int, default=None, metavar="N",
@@ -312,6 +314,10 @@ def main(argv: list[str] | None = None) -> int:
             args._preset_applied.append(f"--users {preset['users']}")
 
     args.region = detect_region(args.region)
+    # Trainium: no sizing. The vLLM Neuron plugin serves only the checkpoints
+    # it implements; the recipe table decides (recommend_instance/neuron.py).
+    if args.tier == "neuron":
+        return neuron.serve(args)
     prices, price_src = resolve_prices(args.region, args.refresh_prices, args.verbose)
     # Only what the region offers is recommended (None: unknown, nothing left out).
     offered = resolve_offerings(args.region, args.refresh_prices, args.verbose)

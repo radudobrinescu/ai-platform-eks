@@ -1,0 +1,102 @@
+# neuron — AWS Trainium nodes (karpenter.tf, neuron_family_list) for the
+# NeuronEndpoint serving kind (platform/config/kro/neuron-endpoint.yaml).
+#
+# One model pod per node: it requests all of the node's Neuron devices
+# (aws.amazon.com/neuron, advertised by the neuron-device-plugin platform app).
+# The taint keeps every other pod off these nodes; the device plugin and the
+# NeuronEndpoint pods tolerate it.
+#
+# Bottlerocket's standard aws-k8s variant loads the Neuron driver on
+# Trainium instances; Karpenter's bottlerocket alias resolves it.
+#
+# Trn3: Karpenter (up to v1.15.3) reads a node's Neuron device count from EC2's
+# NeuronInfo, and EC2 describes trn3.48xlarge under GpuInfo (manufacturer
+# Annapurna) instead, so Karpenter counts 0 aws.amazon.com/neuron on it and
+# never launches it for a NeuronEndpoint. The family is listed for when it does.
+#
+# trn2.48xlarge is sold in the US through Capacity Blocks
+# (gpu_capacity_reservation_ids, shared with the GPU pools), trn3.48xlarge also
+# on demand.
+#
+# This file is named so it sorts after every other file here: Terraform
+# addresses each pool object by its position in the file list (karpenter.tf).
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: neuron
+spec:
+  amiSelectorTerms:
+    - alias: bottlerocket@latest
+  metadataOptions:
+    httpPutResponseHopLimit: 2
+    httpTokens: required
+    httpEndpoint: enabled
+  role: ${role}
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: ${cluster_name}
+        Name: ${cluster_name}-private-*
+        Environment: ${environment}
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: ${cluster_name}
+        Environment: ${environment}
+  ${gpu_capacity_reservation_selector}
+  # trn2/trn3.48xlarge carry 4 local NVMe drives (7.6 TB): kubelet, images and
+  # the pods' scratch (model weights, compiled graphs) live on them.
+  instanceStorePolicy: RAID0
+  blockDeviceMappings:
+    - deviceName: /dev/xvdb
+      ebs:
+        volumeSize: 100Gi
+        volumeType: gp3
+        encrypted: true
+  userData: |
+    [settings.kubernetes]
+    # Neuron devices are owned by the pod's runAsUser/runAsGroup when a pod
+    # sets them (Bottlerocket's documented setting for Neuron).
+    device-ownership-from-security-context = true
+  tags:
+    karpenter.sh/discovery: ${cluster_name}
+    Environment: ${environment}
+    workload-type: neuron
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: neuron
+spec:
+  template:
+    metadata:
+      labels:
+        workload-type: neuron
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: neuron
+      taints:
+        - key: aws.amazon.com/neuron
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [${gpu_capacity_types}]
+        - key: karpenter.k8s.aws/instance-family
+          operator: In
+          values: ${neuron_families}
+  # Two nodes of 16 Neuron devices; one costs $100-175/h.
+  limits:
+    aws.amazon.com/neuron: "32"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 300s
+    budgets:
+      - nodes: "1"

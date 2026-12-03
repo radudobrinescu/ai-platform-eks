@@ -116,7 +116,7 @@ def project_node(o: dict) -> dict:
             "status": {"conditions": [{"type": c.get("type"), "status": c.get("status")}
                                       for c in st.get("conditions") or []],
                        "allocatable": {k: v for k, v in (st.get("allocatable") or {}).items()
-                                       if k in ("cpu", "memory", "nvidia.com/gpu")}}}
+                                       if k in ("cpu", "memory", "nvidia.com/gpu", "aws.amazon.com/neuron")}}}
 
 
 def project_pod(o: dict, label_keys: tuple[str, ...] = ("app",)) -> dict:
@@ -128,7 +128,7 @@ def project_pod(o: dict, label_keys: tuple[str, ...] = ("app",)) -> dict:
                      "containers": [{"name": c.get("name"),
                                      "resources": {"requests": {k: v for k, v in
                                                                 ((c.get("resources") or {}).get("requests") or {}).items()
-                                                                if k in ("cpu", "memory", "nvidia.com/gpu")}}}
+                                                                if k in ("cpu", "memory", "nvidia.com/gpu", "aws.amazon.com/neuron")}}}
                                     for c in spec.get("containers") or []]},
             "status": {"phase": st.get("phase", ""), "podIP": st.get("podIP"),
                        "containerStatuses": [

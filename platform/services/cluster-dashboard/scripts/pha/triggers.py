@@ -192,14 +192,29 @@ def detect_pod(pod: dict, rules: Rules, now: datetime) -> tuple[str, dict] | Non
             if reason in ("RunContainerError", "StartError") and rules.on("RunContainerError"):
                 return "RunContainerError", _pod_payload(pod, container, message)
 
-    if rules.on("PodNotReady") and _persistently_unready(status, rules, now):
+    threshold = _not_ready_threshold(meta.get("labels"), rules)
+    if rules.on("PodNotReady") and _persistently_unready(status, threshold, now):
         return "PodNotReady", _pod_payload(
             pod, "(pod)",
-            f"Pod Running but not Ready for >{rules.pod_not_ready_sec}s (readiness probe failing)")
+            f"Pod Running but not Ready for >{threshold}s (readiness probe failing)")
     return None
 
 
-def _persistently_unready(status: dict, rules: Rules, now: datetime) -> bool:
+# A NeuronEndpoint's server compiles its graphs before it answers: the RGD's
+# readiness probe allows 100 minutes (failureThreshold 400 x 15 s,
+# platform/config/kro/neuron-endpoint.yaml). Not Ready for that long is the
+# normal start of a Neuron model, not a stuck one.
+NEURON_COMPILE_ALLOWANCE_SEC = 400 * 15
+NEURON_SERVING_MODE = "neuron"
+
+
+def _not_ready_threshold(labels: dict | None, rules: Rules) -> int:
+    if (labels or {}).get("ai-platform/serving-mode") == NEURON_SERVING_MODE:
+        return max(rules.pod_not_ready_sec, NEURON_COMPILE_ALLOWANCE_SEC)
+    return rules.pod_not_ready_sec
+
+
+def _persistently_unready(status: dict, threshold_sec: int, now: datetime) -> bool:
     """Running, Ready=False, and that for longer than the threshold (since the
     Ready condition last changed, else since the pod started)."""
     if status.get("phase") != "Running":
@@ -210,7 +225,7 @@ def _persistently_unready(status: dict, rules: Rules, now: datetime) -> bool:
     since = _parse_time(ready.get("lastTransitionTime")) or _parse_time(status.get("startTime"))
     if not since:
         return False
-    return (now - since).total_seconds() >= rules.pod_not_ready_sec
+    return (now - since).total_seconds() >= threshold_sec
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +307,13 @@ def stuck_vllm(ep: dict, rules: Rules, now: datetime) -> bool:
     if str((ep.get("status") or {}).get("ready", "False")) == "True":
         return False
     return age_seconds(ep, now) >= rules.stuck_sec
+
+
+def stuck_neuron(ep: dict, rules: Rules, now: datetime) -> bool:
+    # NeuronEndpoint: Ready like a VLLMEndpoint, after the graphs compile.
+    if str((ep.get("status") or {}).get("ready", "False")) == "True":
+        return False
+    return age_seconds(ep, now) >= max(rules.stuck_sec, NEURON_COMPILE_ALLOWANCE_SEC)
 
 
 def stuck_llmd(ep: dict, rules: Rules, now: datetime) -> bool:
