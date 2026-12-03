@@ -226,7 +226,7 @@ class TestTheManifestCarriesWhatWasSized:
     @pytest.mark.parametrize("quant", ["int4", "awq4", "gptq4", "nf4", "int8", "mxfp4"])
     def test_and_is_never_deployed(self, new_model, quant, monkeypatch):
         from recommend_instance import gitops
-        monkeypatch.setattr(gitops, "deploy", lambda *a, **k: pytest.fail("deployed"), raising=False)
+        monkeypatch.setattr(gitops, "deploy_model", lambda *a, **k: pytest.fail("deployed"))
         code, _, err = new_model(["--quant", quant, "--deploy", "--yes"], llama())
         assert code == 1
         assert "pre-quantized checkpoint" in err
