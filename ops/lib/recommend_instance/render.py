@@ -636,21 +636,20 @@ def print_human(
         # Default: show top 4. With --verbose, show the full table.
         display_limit = args.limit if args.verbose else min(4, args.limit)
 
-        print(f"\n{C.BOLD}Alternatives{C.RESET} "
-              f"{C.DIM}(--verbose for full table){C.RESET}\n")
-        header = (f"  {'INSTANCE':<15} {'GPU':<12} {'STRATEGY':<10} "
-                  f"{'VRAM':<12} {'TOK/S':>6}  {'$/HR':>7}  {'MONTHLY':>9}  NOTE")
-        print(f"{C.DIM}{header}{C.RESET}")
-        print(f"{C.DIM}  {'-'*15} {'-'*12} {'-'*10} "
-              f"{'-'*12} {'-'*6}  {'-'*7}  {'-'*9}  {'-'*10}{C.RESET}")
-
-        for o in within_budget[:display_limit]:
-            _print_table_row(o, C, over=False, users=args.users, region=args.region)
-        if args.verbose and over_budget:
-            remaining = display_limit - len(within_budget[:display_limit])
-            if remaining > 0:
-                for o in over_budget[:remaining]:
-                    _print_table_row(o, C, over=True, users=args.users, region=args.region)
+        rows = [(o, False) for o in within_budget[:display_limit]]
+        if args.verbose:
+            rows += [(o, True) for o in over_budget[:display_limit - len(rows)]]
+        # No heading over an empty table (e.g. the region offers one fitting type).
+        if rows:
+            print(f"\n{C.BOLD}Alternatives{C.RESET} "
+                  f"{C.DIM}(--verbose for full table){C.RESET}\n")
+            header = (f"  {'INSTANCE':<15} {'GPU':<12} {'STRATEGY':<10} "
+                      f"{'VRAM':<12} {'TOK/S':>6}  {'$/HR':>7}  {'MONTHLY':>9}  NOTE")
+            print(f"{C.DIM}{header}{C.RESET}")
+            print(f"{C.DIM}  {'-'*15} {'-'*12} {'-'*10} "
+                  f"{'-'*12} {'-'*6}  {'-'*7}  {'-'*9}  {'-'*10}{C.RESET}")
+            for o, over in rows:
+                _print_table_row(o, C, over=over, users=args.users, region=args.region)
 
     # -------- 6. Fleet scaling (when auto-fleet is triggered) ------------ #
     if scaling:

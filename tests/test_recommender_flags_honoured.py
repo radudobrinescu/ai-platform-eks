@@ -176,3 +176,14 @@ class TestRegionList:
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: frozenset())
         _, out, _ = new_model([], llama())
         assert "offers none of the catalog's GPU instance types" in out
+
+
+def test_no_alternatives_heading_over_an_empty_table(new_model, monkeypatch):
+    # eu-north-1, 2026-12-03: of the types that hold Ergo, only p5en is offered.
+    offered = frozenset(i.name for i in catalog.INSTANCES if i.name not in
+                        {"p5e.48xlarge", "p6-b200.48xlarge", "p6-b300.48xlarge"})
+    monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
+    spec = ergo(params=1_105_550_933_760)
+    spec.checkpoint_quant, spec.checkpoint_quant_method, spec.checkpoint_bytes = "mxfp4", "mxfp4", 625_993_710_592
+    _, out, _ = new_model([], spec)
+    assert "p5en.48xlarge" in out and "Alternatives" not in out
