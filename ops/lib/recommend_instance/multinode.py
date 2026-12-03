@@ -28,6 +28,10 @@ MIN_NODES, MAX_NODES = 2, 4
 # the last the LM head. Size each node for this share more than 1/N.
 STAGE_IMBALANCE = 1.10
 GIB = 1024 ** 3
+# Above this (GiB, with 15% slack) a checkpoint may not fit a GPU node's
+# default 200 GiB volume next to the images; the single-node path raises
+# hfCacheSize at the same point.
+LARGE_CHECKPOINT_GIB = 100
 
 
 @dataclass(frozen=True)
@@ -162,7 +166,7 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":
         print(f"    {C.DIM}weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
-    else:
+    elif vram.weights_gb * 1.15 > LARGE_CHECKPOINT_GIB:
         print(f"    {C.YELLOW}weights: each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its EBS "
               f"volume, so tfvar gpu_node_volume_size_gib must hold it (default 200). Better: "
               f"./platformctl cache-model {model.model_id}, then run new-model again to stream it.{C.RESET}")

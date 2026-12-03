@@ -158,3 +158,7 @@ class TestWeights:
         _, out, _ = new_model(["--nodes", "4", "--instance-type", "g7e.48xlarge"], bf16_ergo())
         assert _manifest(out)["spec"]["streamFromCache"] is True
         assert "hfCacheSize" not in _manifest(out)["spec"] and "gpu_node_volume_size_gib" not in out
+
+    def test_a_small_checkpoint_gets_no_disk_warning(self, new_model):
+        _, out, _ = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], qwen_small())
+        assert "gpu_node_volume_size_gib" not in out
