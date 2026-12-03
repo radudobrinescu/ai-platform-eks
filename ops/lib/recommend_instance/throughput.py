@@ -11,6 +11,7 @@ from .catalog import (
     _quant_compat_warning,
 )
 from .model import ModelSpec
+from .precision import weight_bytes
 
 
 # --------------------------------------------------------------------------- #
@@ -111,7 +112,9 @@ def _active_param_bytes(model: ModelSpec, weight_q: str) -> float:
     For MoE models, only the active experts are streamed per token, so this is
     correspondingly smaller (e.g. Mixtral 8x7B: 2/8 of FFN params per token).
     """
-    bytes_per = WEIGHT_BYTES[weight_q]
+    # Bytes per parameter as stored: for a pre-quantized checkpoint its real
+    # size, which includes the scales and any layers kept at higher precision.
+    bytes_per = weight_bytes(model, weight_q) / model.params if model.params else WEIGHT_BYTES[weight_q]
     if model.is_moe and model.num_experts > 0 and model.active_experts > 0:
         # Conservative approximation: ~85% of params live in FFN/expert layers
         # for typical MoE models; the 15% non-expert (attention, embed, norms)

@@ -7,9 +7,11 @@ import os
 import sys
 
 from . import __doc__ as _PKG_DOC
+from . import cache
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
 from .model import fetch_model
-from .paths import is_valid_instance_type
+from .precision import deploy_problem, resolve_weight_quant
+from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_prices
 from .recommend import find_options
 from .render import print_human, print_json
@@ -43,8 +45,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("model", nargs="?", default=None,
                    help="HuggingFace model ID (e.g. google/gemma-3-4b-it). "
                         "Not required with --undeploy.")
-    p.add_argument("--quant", choices=sorted(WEIGHT_BYTES),
-                   default="bf16", help="Weights quantisation (default: bf16)")
+    p.add_argument("--quant", choices=sorted(WEIGHT_BYTES), default=None,
+                   help="Weights precision to size for (default: the checkpoint's own format "
+                        "when it is already quantized, else bf16). On an unquantized checkpoint "
+                        "fp8 is applied by vLLM while loading; other formats need a pre-quantized "
+                        "checkpoint and are shown as a what-if.")
     p.add_argument("--kv-quant", choices=sorted(KV_BYTES),
                    default="fp16", help="KV cache quantisation (default: fp16)")
     p.add_argument("--seq", type=int, default=8192,
@@ -118,6 +123,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "request/limit), e.g. 120Gi. The auto value (~weights+4Gi) can "
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
+    p.add_argument("--vllm-image", default=None, metavar="IMAGE",
+                   help="This model's vLLM serving image (written as `image` in the manifest), "
+                        "e.g. a vendor build for an architecture no vLLM release supports yet. "
+                        "Default: the model's recipe, else the platform's image.")
+    p.add_argument("--no-stream", action="store_true",
+                   help="Download the weights even when the model is in the S3 model cache "
+                        "(default: a cached model is streamed from S3 into GPU memory).")
     p.add_argument("--extra-arg", action="append", default=None, metavar="ARG",
                    dest="extra_arg",
                    help="Append raw token(s) to the endpoint's extraArgs (verbatim to "
@@ -175,6 +187,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-cost", type=float, default=None, metavar="USD_PER_TOKEN",
                    help="With --source bedrock: override output $/token. See --input-cost.")
     return p
+
+
+def _cache_decision(model, vram, args) -> tuple[bool, str]:
+    """(stream from the S3 cache?, a note for the user). Streams only a model
+    whose complete copy is in the cluster's cache bucket."""
+    bucket = cache.cache_bucket()
+    if not bucket or args.no_stream:
+        return False, ""
+    state = cache.weights_cached(bucket, model.model_id)
+    if state:
+        return True, ""
+    if state is None:
+        return False, (f"could not check the model cache s3://{bucket} (AWS credentials?); "
+                       f"the weights are downloaded.")
+    if vram.weights_gb >= cache.STREAM_ADVICE_MIN_GIB:
+        return False, (f"{vram.weights_gb:,.0f} GiB are downloaded on every start. To stream them from S3 "
+                       f"instead: ./platformctl cache-model {model.model_id}, then run new-model again.")
+    return False, ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -251,10 +281,22 @@ def main(argv: list[str] | None = None) -> int:
 
     # Always size VRAM for 1 user (minimal fit check). The user count is
     # handled by fleet scaling, not by inflating the per-instance VRAM estimate.
+    if args.vllm_image is not None and not is_valid_image_ref(args.vllm_image):
+        sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
+                 f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
+    try:
+        args.quant = resolve_weight_quant(model, args.quant)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    # A manifest that vLLM would not serve as sized is never committed.
+    problem = deploy_problem(model, args.quant, args.kv_quant)
+    if args.deploy and problem:
+        sys.exit(f"error: cannot --deploy: {problem}")
     vram  = estimate_vram(model, args.quant, args.kv_quant, args.seq,
                           args.batch, 1,
                           avg_context_len=args.avg_context)
+    args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
     opts  = find_options(
         total_need_gb=vram.total_gb,
         num_heads=model.num_heads,
@@ -301,7 +343,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"({inst.num_gpus}\u00d7{inst.gpu}, {inst.total_vram_gb} GiB total VRAM) at "
                 f"--seq {args.seq} --quant {args.quant}: it needs ~{vram.total_gb:.0f} GiB "
                 f"(weights {vram.weights_gb:.0f} GiB + KV/activations). Use a larger instance "
-                f"type, lower --seq, apply --quant int4/int8, or drop --instance-type to let "
+                f"type, lower --seq, use a smaller precision or a quantized checkpoint, or drop "
+                f"--instance-type to let "
                 f"the recommender pick a fitting one.")
         best = pinned
 

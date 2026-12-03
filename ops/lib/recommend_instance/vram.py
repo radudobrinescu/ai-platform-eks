@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .catalog import KV_BYTES, WEIGHT_BYTES
+from .catalog import KV_BYTES
+from .precision import weight_bytes
 from .model import ModelSpec
 
 
@@ -56,10 +57,9 @@ def estimate_vram(
     budget calculations. Defaults to seq_len // 4 — a reasonable mid-range for
     chat workloads. Set equal to seq_len for worst-case sizing.
     """
-    w_bytes = WEIGHT_BYTES[weight_q]
     k_bytes = KV_BYTES[kv_q]
 
-    weights = m.params * w_bytes
+    weights = weight_bytes(m, weight_q)
 
     # KV cache per token = 2 (K+V) × layers × num_kv_heads × head_dim × bytes.
     # Effective concurrency in vLLM ≈ max(batch_size, users).

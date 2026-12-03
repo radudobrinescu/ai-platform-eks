@@ -184,10 +184,10 @@ with `--hf-token`. See `./platformctl new-model --help` for all flags.
 
 Example with advanced flags
 ```bash
-./platformctl new-model Qwen/Qwen3.8-27B-FP8 --tp 8 --seq 32768 --quant fp8 \
+./platformctl new-model Qwen/Qwen3.8-27B-FP8 --tp 8 --seq 32768 --kv-quant fp8 \
   --instance-type g6.48xlarge --worker-memory 120Gi \
   --tool-call-parser qwen3_xml \
-  --extra-arg '["--reasoning-parser","qwen3","--kv-cache-dtype","fp8","--enable-prefix-caching"]' \
+  --extra-arg '["--reasoning-parser","qwen3","--enable-prefix-caching"]' \
   --deploy \
   --hf-token <your-hf-token>
 ```

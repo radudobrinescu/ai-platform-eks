@@ -1,0 +1,47 @@
+"""The S3 model cache's streaming layout, and whether a model is in it.
+
+`s3://<bucket>/weights/<org>/<model>/` holds the files of a Hugging Face repo
+as they are, which is what vLLM's Run:ai Model Streamer reads. The copy is
+complete only when `weights/.complete/<org>/<model>.json` exists: platformctl
+cache-model writes it last, after every file is uploaded and verified.
+
+The bucket is the cluster's (platform-config ConfigMap, key modelCacheBucket);
+platformctl passes it in BUCKET_ENV. The check runs with the operator's own AWS
+credentials and only reads.
+"""
+
+from __future__ import annotations
+
+import os
+
+BUCKET_ENV = "PLATFORM_MODEL_CACHE_BUCKET"
+WEIGHTS_ROOT = "weights"
+# A model this large (GiB of weights) is worth streaming; new-model says how to
+# cache it when it is not.
+STREAM_ADVICE_MIN_GIB = 100
+
+
+def weights_prefix(model_id: str) -> str:
+    return f"{WEIGHTS_ROOT}/{model_id}/"
+
+
+def complete_marker_key(model_id: str) -> str:
+    return f"{WEIGHTS_ROOT}/.complete/{model_id}.json"
+
+
+def cache_bucket() -> str:
+    return os.environ.get(BUCKET_ENV, "").strip()
+
+
+def weights_cached(bucket: str, model_id: str, client=None) -> bool | None:
+    """True when the model's complete copy is in `bucket`, False when it is not,
+    None when that cannot be told (no credentials, no access, no network)."""
+    try:
+        if client is None:
+            import boto3  # only needed when a bucket is known
+            client = boto3.client("s3")
+        client.head_object(Bucket=bucket, Key=complete_marker_key(model_id))
+        return True
+    except Exception as e:  # noqa: BLE001 — every failure is either "absent" or "unknown"
+        code = str(((getattr(e, "response", None) or {}).get("Error") or {}).get("Code", ""))
+        return False if code in ("404", "NoSuchKey", "NotFound") else None

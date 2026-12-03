@@ -61,6 +61,59 @@ To serve any open-source model instead, point a `VLLMEndpoint` at a HuggingFace
 model ID — including a model you've fine-tuned and pushed to HF (private repos need
 a token). The platform serves models; it does not train them.
 
+## Pre-quantized checkpoints, model recipes and a model's own image
+
+`platformctl new-model` reads a checkpoint's own quantization (MXFP4, FP8, AWQ,
+GPTQ, ...) from its `config.json` and sizes it as stored, from its real size on
+disk. `--quant fp8` on an unquantized checkpoint becomes `quantization: fp8`
+(vLLM converts while loading) and `--kv-quant fp8` becomes `kvCacheDtype: fp8`.
+Other precisions need a checkpoint that is already quantized: they are shown as a
+what-if and `--deploy` refuses them.
+
+For model families the platform has a **recipe** for, `new-model` applies what the
+model's own serving guide states and prints its source: the serving image when no
+vLLM release supports the architecture yet (`image`), expert parallelism, the tool
+and reasoning parsers, extra flags, and the layout per GPU type
+(`tensorParallelSize`, `dataParallelSize`). Recipes live in
+`ops/lib/recommend_instance/recipes.py`, each with the date it was checked.
+
+To give one model another serving image, pass `--vllm-image <image>` (written as
+`image` in the manifest). The platform's own image stays the default for every
+other model.
+
+## Large models: streaming from S3, the gpu-large pool, Capacity Blocks
+
+A model of hundreds of GB is slow to start if every start downloads it from
+Hugging Face to the node's disk. Copy it once into the platform's S3 model
+cache instead:
+
+```bash
+./platformctl cache-model Amazon-FMR/Ergo            # a Job in the cluster; prints its progress
+./platformctl new-model Amazon-FMR/Ergo --deploy      # now writes streamFromCache: true
+```
+
+`cache-model` streams every file from Hugging Face into
+`s3://<model cache>/weights/<org>/<model>/`, checks it against the hash Hugging
+Face publishes, and marks the copy complete only when every file is verified. A
+rerun keeps what is already there. Its Job runs under its own service account,
+which may write that prefix and nothing else; the model pods can only read it.
+With `streamFromCache: true`, vLLM's Run:ai Model Streamer reads the weights from
+S3 straight into GPU memory, without staging them on disk. `new-model` sets the
+field when the model is in the cache (`--no-stream` keeps the download).
+
+The largest GPU instances (p5, p5e, p5en, p6-b200, p6-b300) are launched by
+their own node pool, `gpu-large`, whose scratch space is the instance's local
+NVMe drives (tens of TB), so a large model needs no change to the GPU node
+volume size. These instances usually come through EC2 Capacity Blocks:
+
+```bash
+./platformctl capacity p5en.48xlarge --hours 48      # offerings and your reservations; buys nothing
+```
+
+It lists the offerings cheapest first, marks those in a zone where the cluster
+has no subnet, and prints the purchase command and the tfvar
+(`gpu_capacity_reservation_ids`) to set afterwards.
+
 ## Tool / function calling
 
 `platformctl new-model` auto-detects tool/function-calling support from the

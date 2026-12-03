@@ -350,6 +350,16 @@ resource "aws_iam_role_policy" "inference_worker_s3_cache" {
         Resource = "${aws_s3_bucket.model_cache[0].arn}/hf/*"
       },
       {
+        # The streaming layout (weights/<org>/<model>/ + weights/.complete/),
+        # READ only: vLLM's Run:ai Model Streamer reads a model from there into
+        # GPU memory (streamFromCache). platformctl cache-model fills it with a
+        # role of its own.
+        Sid      = "WeightsReadOnly"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${aws_s3_bucket.model_cache[0].arn}/weights/*"
+      },
+      {
         # READ-only on the fine-tuned/ prefix. Nothing in this repository reads
         # or writes that prefix (the serving initContainers read hf/ only); the
         # statement is kept as it is so the role policy does not change.
@@ -359,13 +369,14 @@ resource "aws_iam_role_policy" "inference_worker_s3_cache" {
         Resource = "${aws_s3_bucket.model_cache[0].arn}/fine-tuned/*"
       },
       {
-        # ListBucket for both prefixes — s5cmd sync of "prefix/*" needs List.
+        # ListBucket for the prefixes it reads — s5cmd sync of "prefix/*" and the
+        # streamer's listing of a model directory need List.
         Sid      = "ListModelCache"
         Effect   = "Allow"
         Action   = "s3:ListBucket"
         Resource = aws_s3_bucket.model_cache[0].arn
         Condition = {
-          StringLike = { "s3:prefix" = ["hf/*", "fine-tuned/*", ""] }
+          StringLike = { "s3:prefix" = ["hf/*", "weights/*", "fine-tuned/*", ""] }
         }
       },
     ]
