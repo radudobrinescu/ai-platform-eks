@@ -7,7 +7,7 @@ import os
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache
+from . import cache, multinode
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -142,6 +142,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "as options, e.g. --extra-arg=--kv-cache-dtype --extra-arg=fp8. "
                         "A JSON object value (e.g. a --speculative-config payload) is kept "
                         "as one literal token, not expanded.")
+    p.add_argument("--nodes", type=int, default=None, metavar="N",
+                   help="Serve the model across N nodes (2 to 4) as a MultiNodeEndpoint: tensor "
+                        "parallel inside a node, pipeline parallel across them, EFA between them. "
+                        "Default: only when no single instance type holds the model.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
                         "(scale tier), llm-d-disagg=LLMDDisaggEndpoint (prefill/decode split). "
@@ -187,6 +191,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-cost", type=float, default=None, metavar="USD_PER_TOKEN",
                    help="With --source bedrock: override output $/token. See --input-cost.")
     return p
+
+
+def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
+    """Recommend (and with --deploy, commit) a MultiNodeEndpoint."""
+    if forced:
+        problem = multinode.check_request(args)
+        if problem:
+            sys.exit(f"error: {problem}")
+    found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
+                              nodes=args.nodes, instance_type=args.instance_type)
+    if not found:
+        where = f" on {args.instance_type}" if args.instance_type else ""
+        sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
+                 f"(it needs ~{vram.total_gb:,.0f} GiB). Use more nodes or larger nodes.")
+    opt = found[0]
+    if args.json:
+        import json
+        print(json.dumps({"model": args.model, "multinode": {
+            "instance_type": opt.instance.name, "nodes": opt.nodes, "gpus": opt.total_gpus,
+            "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
+            "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
+    else:
+        multinode.print_recommendation(model, vram, opt, args, forced, prices)
+    if args.deploy:
+        from .gitops import deploy_model
+        name, path, body, msg = multinode.build_yaml(model, vram, opt, args)
+        return deploy_model(name, path, body, msg, args)
+    return 0
 
 
 def _cache_decision(model, vram, args) -> tuple[bool, str]:
@@ -297,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
                           args.batch, 1,
                           avg_context_len=args.avg_context)
     args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
+    if args.nodes is not None:
+        return _serve_multinode(model, vram, args, prices, forced=True)
     opts  = find_options(
         total_need_gb=vram.total_gb,
         num_heads=model.num_heads,
@@ -311,6 +345,10 @@ def main(argv: list[str] | None = None) -> int:
         users=1,
     )
     best  = opts[0] if opts else None
+    # No single instance type holds the model: a group of nodes may.
+    if best is None and not args.instance_type:
+        if multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin):
+            return _serve_multinode(model, vram, args, prices, forced=False)
 
     # --instance-type: pin the exact type. Resolve it against the *fitting* set
     # (find_options already dropped every instance the model can't fit — per-GPU
