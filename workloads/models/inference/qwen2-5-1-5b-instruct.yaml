@@ -14,3 +14,5 @@ spec:
   minVramPerGpuGiB: 1
   workerMemory: "16Gi"
   toolCallParser: hermes
+  extraEnv:
+    NCCL_DEBUG: INFO   # dev test: log the transport NCCL selects
