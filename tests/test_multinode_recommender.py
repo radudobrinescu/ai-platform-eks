@@ -162,3 +162,9 @@ class TestWeights:
     def test_a_small_checkpoint_gets_no_disk_warning(self, new_model):
         _, out, _ = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], qwen_small())
         assert "gpu_node_volume_size_gib" not in out
+
+
+def test_a_large_group_gets_an_hour_to_start(new_model):
+    from recommend_instance import cache
+    _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
+    assert _manifest(out)["spec"]["extraEnv"] == {cache.ENGINE_READY_TIMEOUT_ENV: str(cache.ENGINE_READY_TIMEOUT_S)}

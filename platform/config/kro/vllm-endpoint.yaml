@@ -73,6 +73,9 @@ spec:
       # Load the weights from the platform's S3 cache, streamed straight into GPU
       # memory by vLLM's Run:ai Model Streamer, instead of downloading them to the
       # node's disk. The model must be in the cache first: platformctl cache-model.
+      # Distributed streaming: each GPU reads its own part of the files and the
+      # GPUs share them, instead of every GPU reading the whole checkpoint (8
+      # GPUs read a 626 GB checkpoint eight times without it, ~5 TB).
       # Ignored on a cluster without a model cache bucket.
       streamFromCache:      "boolean | default=false"
       # Extra environment variables for the vLLM container (e.g. day-0 model
@@ -234,7 +237,7 @@ spec:
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
-                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] : [])
+                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
                     + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN
