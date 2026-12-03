@@ -90,13 +90,21 @@ class TestGroup:
         assert lwt["size"] == "${schema.spec.nodes}"
         assert lwt["restartPolicy"] == "RecreateGroupAfterStart"
 
+    def test_the_service_does_not_take_the_name_of_the_groups_headless_service(self, rgd):
+        # LWS creates a headless Service named after the LeaderWorkerSet; pod
+        # DNS (LWS_LEADER_ADDRESS) depends on it. Found on dev: a Service of
+        # the same name made LWS fail to create it, and the workers could not
+        # resolve the leader.
+        lws_name = _res(rgd, "lws")["template"]["metadata"]["name"]
+        assert _res(rgd, "service")["template"]["metadata"]["name"] != lws_name
+
     def test_a_group_stays_in_one_zone(self, rgd):
         ann = _res(rgd, "lws")["template"]["metadata"]["annotations"]
         assert ann["leaderworkerset.sigs.k8s.io/exclusive-topology"] == "topology.kubernetes.io/zone"
 
     def test_the_service_reaches_the_leader_only(self, rgd):
         svc = _res(rgd, "service")["template"]
-        assert svc["metadata"]["name"] == "${schema.metadata.name}-mn"
+        assert svc["metadata"]["name"] == "${schema.metadata.name}-mn-api"
         assert svc["spec"]["selector"] == {"leaderworkerset.sigs.k8s.io/name": "${schema.metadata.name}-mn",
                                            "leaderworkerset.sigs.k8s.io/worker-index": "0"}
         assert svc["spec"]["ports"][0]["port"] == 8000
@@ -177,7 +185,7 @@ class TestVllm:
 
 class TestIntegration:
     def test_litellm_sync_registers_it_at_its_leader(self, sync):  # noqa: F811
-        assert sync.SERVING_KINDS["multinodeendpoints"] == "http://{name}-mn.{ns}.svc.cluster.local:8000/v1"
+        assert sync.SERVING_KINDS["multinodeendpoints"] == "http://{name}-mn-api.{ns}.svc.cluster.local:8000/v1"
         assert sync.KIND_NAME["multinodeendpoints"] == "MultiNodeEndpoint"
 
     @pytest.mark.parametrize("path, role", [

@@ -12,7 +12,8 @@
 #   one still waits for its node (RecreateGroupAfterStart).
 # - Each group runs in one zone, one group per zone (LWS exclusive-topology),
 #   so replicas <= the cluster's zones.
-# - The Service selects the leader only: it is the one API server of a group.
+# - The Service <name>-mn-api selects the leader only: the one API server of
+#   a group. (LWS's own headless Service <name>-mn gives the pods their DNS.)
 # - EFA: efaPerNode > 0 requests that many vpc.amazonaws.com/efa devices per
 #   pod (the EFA device plugin, platform/services/efa-device-plugin); Karpenter
 #   then launches the node with that many EFA interfaces. NCCL uses them when
@@ -83,12 +84,15 @@ spec:
             ai-platform/serving-mode: multi-node
         data: ${schema.spec.?extraEnv.orValue({})}
 
+    # The leader's API. Not named like the LeaderWorkerSet: LWS creates a
+    # headless Service of that name for the pods' DNS (LWS_LEADER_ADDRESS), and
+    # cannot when another Service holds the name.
     - id: service
       template:
         apiVersion: v1
         kind: Service
         metadata:
-          name: ${schema.metadata.name}-mn
+          name: ${schema.metadata.name}-mn-api
           labels:
             app.kubernetes.io/name: ${schema.metadata.name}
             ai-platform/serving-mode: multi-node

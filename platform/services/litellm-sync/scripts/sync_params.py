@@ -24,7 +24,7 @@ SERVING_KINDS = {
     "llmdendpoints": "http://{name}-epp.{ns}.svc.cluster.local:80/v1",
     "llmddisaggendpoints": "http://{name}-epp.{ns}.svc.cluster.local:80/v1",
     # MultiNodeEndpoint: the Service of each group's leader, its one API server.
-    "multinodeendpoints": "http://{name}-mn.{ns}.svc.cluster.local:8000/v1",
+    "multinodeendpoints": "http://{name}-mn-api.{ns}.svc.cluster.local:8000/v1",
 }
 
 # Bedrock models (plain CRD, group bedrock.ai-platform): registered as a native
