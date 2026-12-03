@@ -326,6 +326,18 @@ def model_status(ep: dict, pods: list[dict] | tuple = (), now: float | None = No
     return "waking" if waking_from_zero(ep, list(pods), now) else "deploying"
 
 
+def gpu_label(ep: dict) -> str:
+    """The GPUs a model holds as the UI shows them: "shared", "8×GPU", or for a
+    group of nodes "2 nodes × 8 GPU (TP8 × PP2)" (gpuCount is the group's total)."""
+    if ep.get("shared"):
+        return "shared"
+    nodes = ep.get("nodes")
+    if nodes:
+        per_node = ep["gpuCount"] // nodes
+        return f'{nodes} nodes × {per_node} GPU (TP{ep.get("tp")} × PP{ep.get("pp")})'
+    return f'{ep["gpuCount"]}×GPU'
+
+
 def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
                  pods: list[dict], nodes: list[dict], now: float | None = None) -> list[dict]:
     """One record per served model (self-hosted and Bedrock) with traffic,
@@ -337,7 +349,7 @@ def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
         models.append({
             "name": ep["name"], "model": ep["model"], "tier": ep["mode"],
             "status": model_status(ep, pods, now),
-            "gpu": "shared" if ep.get("shared") else f'{ep["gpuCount"]}×GPU',
+            "gpu": gpu_label(ep),
             "replicas": ep.get("replicas"), "availableReplicas": ep.get("availableReplicas"),
             "router": ep.get("routerHealth", ""), "costHr": model_cost(ep["name"], pods, by_node),
             "reconcileError": ep.get("reconcileError", ""),
