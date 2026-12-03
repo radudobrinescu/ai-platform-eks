@@ -11,6 +11,7 @@ import sys
 
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, nodepool_refusal
 from .model import ModelSpec
+from .precision import deploy_problem, suggest_quant_trials, vllm_flags
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -267,8 +268,9 @@ def _diagnose_no_fit(
 
     print(f"\n  {C.BOLD}Model:{C.RESET} {model.model_id} — "
           f"{_fmt_params(model.params)} params{tag_str}, {model.num_layers} layers")
+    stored = (", as stored in the checkpoint" if model.checkpoint_quant_method else "")
     print(f"  {C.BOLD}Needs:{C.RESET} {need:,.0f} GB VRAM "
-          f"({C.CYAN}{args.quant}{C.RESET} weights, {args.seq:,}-token context)")
+          f"({C.CYAN}{args.quant}{C.RESET} weights{stored}, {args.seq:,}-token context)")
     gap = need - largest_total
     largest_line = (f"  {C.BOLD}Largest node:{C.RESET} {largest.name} — "
                     f"{largest.num_gpus}× {largest.gpu} = {largest_total:,.0f} GB")
@@ -280,7 +282,8 @@ def _diagnose_no_fit(
     print(f"  {C.DIM}Each model serves on one node (≤8 GPUs). The llm-d tier adds "
           f"replicas for throughput, not model sharding — so multiple instances "
           f"won't fit a bigger model; multi-node model parallelism is out of "
-          f"scope. Quantize or pick a smaller checkpoint.{C.RESET}")
+          f"scope. " + ("Pick a smaller checkpoint." if model.checkpoint_quant_method
+                        else "Use a smaller precision or a smaller checkpoint.") + f"{C.RESET}")
 
     # What WOULD fit — try the highest-leverage knobs and report the cheapest
     # fitting instance for each (ignoring the price ceiling: fit first).
@@ -295,31 +298,40 @@ def _diagnose_no_fit(
         )
         return (opts[0] if opts else None), v.total_gb
 
-    trials: list[tuple[str, str, int]] = []          # (flags, quant, seq)
-    if args.quant != "int4":
-        trials.append(("--quant int4", "int4", args.seq))
+    # (flags, quant, seq, deployable from this checkpoint). No precision is
+    # suggested for a checkpoint that is already quantized: vLLM serves it as
+    # stored. A shorter context is always worth a try.
+    trials: list[tuple[str, str, int, bool]] = [
+        (flag, quant, args.seq, ok) for flag, quant, ok in suggest_quant_trials(model, args.quant)]
     if args.seq > 4096:
-        trials.append(("--quant int4 --seq 4096", "int4", 4096))
+        trials += [(f"{flag} --seq 4096", quant, 4096, ok) for flag, quant, ok in suggest_quant_trials(model, args.quant)]
+        trials.append(("--seq 4096", args.quant, 4096, True))
 
-    shown: list[tuple[str, "Option", float]] = []
-    for flags, quant, seq in trials:
+    shown: list[tuple[str, "Option", float, bool]] = []
+    for flags, quant, seq, ok in trials:
         opt, gb = _fits(quant, seq)
         if opt is not None:
-            shown.append((flags, opt, gb))
+            shown.append((flags, opt, gb, ok))
 
     if shown:
         print(f"\n  {C.BOLD}What would fit:{C.RESET}")
-        for flags, o, gb in shown:
+        for flags, o, gb, ok in shown:
             strat = f", {o.parallelism_label}" if o.parallelism_label else ""
+            note = "" if ok else f"  {C.YELLOW}(needs an int4 checkpoint of this model, e.g. AWQ/GPTQ){C.RESET}"
             print(f"    {C.GREEN}✓{C.RESET} {flags:<26} {C.DIM}→{C.RESET} {gb:,.0f} GB "
                   f"{C.DIM}→{C.RESET} {o.instance.name} "
                   f"({o.total_gpus}× {o.instance.gpu}{strat})  "
-                  f"{C.BOLD}${o.price_usd_h:.2f}/hr{C.RESET}")
-        print(f"\n  {C.BOLD}Re-run:{C.RESET} {C.CYAN}./platformctl new-model "
-              f"{model.model_id} {shown[0][0]}{C.RESET}")
+                  f"{C.BOLD}${o.price_usd_h:.2f}/hr{C.RESET}{note}")
+        deployable = next((flags for flags, _o, _gb, ok in shown if ok), None)
+        if deployable:
+            print(f"\n  {C.BOLD}Re-run:{C.RESET} {C.CYAN}./platformctl new-model "
+                  f"{model.model_id} {deployable}{C.RESET}")
+        else:
+            print(f"\n  {C.BOLD}Next:{C.RESET} find an int4 checkpoint of this model (AWQ/GPTQ) "
+                  f"and run new-model on it.")
     else:
-        print(f"\n  {C.YELLOW}Even int4 on the largest node ({largest_total:,.0f} GB) "
-              f"can't hold this model.{C.RESET} It needs multi-node serving, which "
+        print(f"\n  {C.YELLOW}{'As stored' if model.checkpoint_quant_method else 'Even int4'} "
+              f"on the largest node ({largest_total:,.0f} GB) can't hold this model.{C.RESET} It needs multi-node serving, which "
               f"this single-node platform doesn't cover — or point at a smaller / "
               f"already-quantized checkpoint.")
     print()
@@ -336,7 +348,7 @@ def _int4_savings_hint(
     a concrete one-liner (instance + price + % saved). Returns None when the user
     is already on int4-class weights or int4 wouldn't change the instance — so we
     never claim savings that don't exist."""
-    if args.quant not in ("bf16", "fp16", "fp32"):
+    if args.quant not in ("bf16", "fp16", "fp32") or model.checkpoint_quant_method:
         return None
     prices = prices or {}
     v = estimate_vram(model, "int4", args.kv_quant, args.seq, args.batch, 1,
@@ -755,7 +767,7 @@ def _print_cost_levers(
     avg_ctx = args.avg_context if args.avg_context else min(1024, args.seq)
 
     # Lever 1: switch to int4 (only suggest if not already int4-class)
-    if args.quant in ("bf16", "fp16", "fp32"):
+    if args.quant in ("bf16", "fp16", "fp32") and not model.checkpoint_quant_method:
         alt = _compute_alt_fleet_cost(
             weight_q="int4",
             avg_context=avg_ctx,
@@ -765,7 +777,7 @@ def _print_cost_levers(
         if alt is not None:
             levers.append(("--quant int4", alt.fleet_cost_usd_h,
                            f"{alt.replicas}× {alt.option.instance.name}",
-                           "1-2% quality loss on benchmarks"))
+                           "needs an int4 checkpoint; 1-2% quality loss on benchmarks"))
 
     # Lever 2: relax SLO by 40%
     if args.target_tok_s >= 10:
@@ -1249,6 +1261,11 @@ def build_endpoint_yaml(
     # extraArgs: raw --extra-arg tokens appended verbatim to `vllm serve`.
     # JSON-array values are expanded in order; other values stay literal.
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
+    sized = vllm_flags(model, args.quant, args.kv_quant)
+    # The flags that make vLLM serve what was sized, unless the user set them.
+    for i in range(0, len(sized), 2):
+        if sized[i] not in extra:
+            extra = [*extra, *sized[i:i + 2]]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
@@ -1278,6 +1295,9 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         kind, model, vram, best, args, scaling)
 
     why = _tier_reason(kind, args)
+    problem = deploy_problem(model, args.quant, args.kv_quant)
+    if problem:
+        print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
     override = getattr(args, "tool_call_parser", None)
     if override is not None:
@@ -1357,6 +1377,9 @@ def print_json(
             "num_kv_heads": model.num_kv_heads,
             "is_moe":       model.is_moe,
             "num_experts":  model.num_experts,
+            "checkpoint_quant":        model.checkpoint_quant,
+            "checkpoint_quant_method": model.checkpoint_quant_method,
+            "checkpoint_bytes":        model.checkpoint_bytes,
             "warnings":     model.warnings,
         },
         "request": {

@@ -10,7 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .catalog import HF_API, HF_RAW_CONFIG
+from .catalog import HF_API, HF_RAW_CONFIG, HF_RAW_FILE
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -53,6 +53,69 @@ class ModelSpec:
     num_experts:    int = 0
     active_experts: int = 0
     warnings:       list[str] = field(default_factory=list)
+    # A checkpoint that is already quantized: its size class (a WEIGHT_BYTES
+    # label, "" when unquantized or unknown), the quant_method its config.json
+    # names, and its size on disk in bytes (0 when unknown).
+    checkpoint_quant:        str = ""
+    checkpoint_quant_method: str = ""
+    checkpoint_bytes:        int = 0
+
+
+def _bits_label(bits: int, is_float: bool) -> str:
+    if bits == 4:
+        return "int4"
+    if bits == 8:
+        return "fp8" if is_float else "int8"
+    return ""
+
+
+def checkpoint_quant_from_config(cfg: dict[str, Any]) -> tuple[str, str]:
+    """(size class, quant_method) of a checkpoint's own quantization, from its
+    config.json `quantization_config`. ("", "") for an unquantized checkpoint;
+    ("", method) for a method whose bit width cannot be read."""
+    qc = cfg.get("quantization_config")
+    if not isinstance(qc, dict):
+        return "", ""
+    method = str(qc.get("quant_method") or "").strip().lower()
+    if not method:
+        return "", ""
+    if method == "mxfp4":
+        return "mxfp4", method
+    if method == "fp8":
+        return "fp8", method
+    if method == "bitsandbytes":
+        return ("nf4" if qc.get("load_in_4bit") else "int8" if qc.get("load_in_8bit") else ""), method
+    bits = qc.get("bits") or qc.get("w_bit")
+    if method in ("awq", "gptq") and bits in (4, 8):
+        return ({"awq": "awq4", "gptq": "gptq4"}[method] if bits == 4 else "int8"), method
+    if method == "compressed-tensors":
+        for group in (qc.get("config_groups") or {}).values():
+            weights = (group or {}).get("weights") or {}
+            label = _bits_label(int(weights.get("num_bits") or 0), weights.get("type") == "float")
+            if label:
+                return label, method
+        return "", method
+    if isinstance(bits, int):
+        return _bits_label(bits, False), method
+    return "", method
+
+
+def _checkpoint_bytes(model_id: str, token: str | None) -> int:
+    """Size on disk of a checkpoint's weights: the safetensors index's
+    total_size, else the sum of the repo's *.safetensors files. 0 if unknown."""
+    try:
+        index = _http_get_json(HF_RAW_FILE.format(model_id, "model.safetensors.index.json"), token)
+        total = int((index.get("metadata") or {}).get("total_size") or 0)
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    try:
+        info = _http_get_json(HF_API.format(model_id) + "?blobs=true", token)
+        return sum(int(s.get("size") or 0) for s in info.get("siblings") or []
+                   if str(s.get("rfilename", "")).endswith(".safetensors"))
+    except Exception:
+        return 0
 
 
 def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
@@ -161,6 +224,13 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         per_layer = attn + ffn + (2 * hidden_size)  # + layernorms (tiny)
         params = embed + num_layers * per_layer + hidden_size  # final norm
 
+    # 4. A checkpoint that is already quantized is sized from its real size.
+    ckpt_quant, ckpt_method = checkpoint_quant_from_config(cfg)
+    ckpt_bytes = _checkpoint_bytes(model_id, token) if ckpt_method else 0
+    if ckpt_method and not ckpt_bytes:
+        warnings.append(f"checkpoint is quantized ({ckpt_method}) but its size on disk is unknown; "
+                        f"sizing from the parameter count")
+
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -177,4 +247,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         num_experts=num_experts,
         active_experts=active_experts,
         warnings=warnings,
+        checkpoint_quant=ckpt_quant,
+        checkpoint_quant_method=ckpt_method,
+        checkpoint_bytes=ckpt_bytes,
     )

@@ -316,6 +316,9 @@ class _Model:
     model_id = "Qwen/Qwen2-0.5B-Instruct"
     params = 0.5e9
     architecture = "Qwen2ForCausalLM"
+    checkpoint_quant = ""
+    checkpoint_quant_method = ""
+    checkpoint_bytes = 0
 
 
 class _Vram:
@@ -333,7 +336,7 @@ class _Best:
 def _args(**kw):
     import argparse
     base = dict(seq=2048, instance_type=None, worker_memory=None, extra_arg=None, tool_call_parser=None,
-                workload=None, tier="llm-d", min_replicas=None, users=4)
+                workload=None, tier="llm-d", min_replicas=None, users=4, quant="bf16", kv_quant="fp16")
     base.update(kw)
     return argparse.Namespace(**base)
 

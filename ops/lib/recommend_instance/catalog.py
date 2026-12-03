@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 HF_API = "https://huggingface.co/api/models/{}"
 HF_RAW_CONFIG = "https://huggingface.co/{}/resolve/main/config.json"
+HF_RAW_FILE = "https://huggingface.co/{}/resolve/main/{}"
 
 # Bytes per element for weights, by quantisation label.
 WEIGHT_BYTES = {

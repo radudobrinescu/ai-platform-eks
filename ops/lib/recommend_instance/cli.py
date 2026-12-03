@@ -9,6 +9,7 @@ import sys
 from . import __doc__ as _PKG_DOC
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
 from .model import fetch_model
+from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_instance_type
 from .pricing import detect_region, resolve_prices
 from .recommend import find_options
@@ -43,8 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("model", nargs="?", default=None,
                    help="HuggingFace model ID (e.g. google/gemma-3-4b-it). "
                         "Not required with --undeploy.")
-    p.add_argument("--quant", choices=sorted(WEIGHT_BYTES),
-                   default="bf16", help="Weights quantisation (default: bf16)")
+    p.add_argument("--quant", choices=sorted(WEIGHT_BYTES), default=None,
+                   help="Weights precision to size for (default: the checkpoint's own format "
+                        "when it is already quantized, else bf16). On an unquantized checkpoint "
+                        "fp8 is applied by vLLM while loading; other formats need a pre-quantized "
+                        "checkpoint and are shown as a what-if.")
     p.add_argument("--kv-quant", choices=sorted(KV_BYTES),
                    default="fp16", help="KV cache quantisation (default: fp16)")
     p.add_argument("--seq", type=int, default=8192,
@@ -252,6 +256,14 @@ def main(argv: list[str] | None = None) -> int:
     # Always size VRAM for 1 user (minimal fit check). The user count is
     # handled by fleet scaling, not by inflating the per-instance VRAM estimate.
     model = fetch_model(args.model, args.hf_token)
+    try:
+        args.quant = resolve_weight_quant(model, args.quant)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    # A manifest that vLLM would not serve as sized is never committed.
+    problem = deploy_problem(model, args.quant, args.kv_quant)
+    if args.deploy and problem:
+        sys.exit(f"error: cannot --deploy: {problem}")
     vram  = estimate_vram(model, args.quant, args.kv_quant, args.seq,
                           args.batch, 1,
                           avg_context_len=args.avg_context)
@@ -301,7 +313,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"({inst.num_gpus}\u00d7{inst.gpu}, {inst.total_vram_gb} GiB total VRAM) at "
                 f"--seq {args.seq} --quant {args.quant}: it needs ~{vram.total_gb:.0f} GiB "
                 f"(weights {vram.weights_gb:.0f} GiB + KV/activations). Use a larger instance "
-                f"type, lower --seq, apply --quant int4/int8, or drop --instance-type to let "
+                f"type, lower --seq, use a smaller precision or a quantized checkpoint, or drop "
+                f"--instance-type to let "
                 f"the recommender pick a fitting one.")
         best = pinned
 
