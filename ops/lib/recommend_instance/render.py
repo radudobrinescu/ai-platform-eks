@@ -11,7 +11,8 @@ import sys
 
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, nodepool_refusal
 from .model import ModelSpec
-from .precision import deploy_problem, suggest_quant_trials, vllm_flags
+from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
+from .recipes import layout_for, recipe_for
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -1154,10 +1155,25 @@ def build_endpoint_yaml(
         "  namespace: inference",
         "spec:",
         f'  model: "{model.model_id}"',
-        f"  gpuCount: {best.total_gpus}",
     ]
-    if best.tp_degree > 1:
-        lines.append(f"  tensorParallelSize: {best.tp_degree}")
+    recipe = recipe_for(getattr(model, "architecture", "") or "")
+    image = getattr(args, "vllm_image", None) or (recipe.image if recipe else "")
+    if image:
+        origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
+        lines.append(f'  image: "{image}"   # {origin}')
+    lines.append(f"  gpuCount: {best.total_gpus}")
+    # A recipe's documented layout for this GPU type, when it fills the node
+    # the recommender picked (and needs no pipeline parallelism).
+    inst = getattr(best, "instance", None)
+    layout = (layout_for(recipe, inst.gpu, best.total_gpus)
+              if recipe and inst is not None and best.pp_degree == 1 else None)
+    tp = layout.tp if layout else best.tp_degree
+    if tp > 1:
+        lines.append(f"  tensorParallelSize: {tp}")
+    if layout and layout.dp > 1:
+        lines.append(f"  dataParallelSize: {layout.dp}   # from the model's recipe")
+    if recipe and recipe.expert_parallel:
+        lines.append("  expertParallel: true   # from the model's recipe")
     # Pipeline parallelism: IE/vLLM only (the llm-d RGD is single-node TP).
     if best.pp_degree > 1 and not is_llmd_family:
         lines.append(f"  pipelineParallelSize: {best.pp_degree}")
@@ -1252,20 +1268,30 @@ def build_endpoint_yaml(
         else:
             parser = _valid_parser_name(override, "--tool-call-parser")
         origin = "set via --tool-call-parser"
+    elif recipe and recipe.tool_call_parser:
+        parser = recipe.tool_call_parser
+        origin = "from the model's recipe"
     else:
         parser = tool_call_parser_for(model.architecture)
         origin = f"auto-detected from {model.architecture}"
     if parser:
         lines.append(f"  toolCallParser: {parser}   # {origin} — enables tool calling; remove for chat-only")
+    if recipe and recipe.reasoning_parser:
+        lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
 
     # extraArgs: raw --extra-arg tokens appended verbatim to `vllm serve`.
     # JSON-array values are expanded in order; other values stay literal.
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
-    sized = vllm_flags(model, args.quant, args.kv_quant)
-    # The flags that make vLLM serve what was sized, unless the user set them.
-    for i in range(0, len(sized), 2):
-        if sized[i] not in extra:
-            extra = [*extra, *sized[i:i + 2]]
+    # The fields that make vLLM serve what was sized, unless the user passes
+    # the same flag raw.
+    for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
+        if FIELD_FLAGS[fname] not in extra:
+            lines.append(f"  {fname}: {value}")
+    # The recipe's own flags, unless the user passes them.
+    rec_extra = list(recipe.extra_args) if recipe else []
+    for i in range(0, len(rec_extra), 2):
+        if rec_extra[i] not in extra:
+            extra = [*extra, *rec_extra[i:i + 2]]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
@@ -1286,6 +1312,33 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
             "VLLMEndpoint": "single replica -> plain vLLM (simplest, no router)"}.get(kind, kind)
 
 
+def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommendation] | None,
+                  C: type) -> None:
+    """Which recipe was applied, where it comes from, and what it leaves out."""
+    recipe = recipe_for(model.architecture)
+    if recipe is None:
+        return
+    chosen = scaling[0].option if scaling else best
+    print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source} (checked {recipe.checked}).{C.RESET}")
+    applied = [f"image {recipe.image}" if recipe.image else "",
+               "expert parallelism" if recipe.expert_parallel else "",
+               f"parsers {recipe.tool_call_parser}/{recipe.reasoning_parser}"
+               if recipe.tool_call_parser or recipe.reasoning_parser else "",
+               " ".join(recipe.extra_args)]
+    print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
+    layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus)
+              if chosen.pp_degree == 1 else None)
+    if layout is not None:
+        dp = f" x DP{layout.dp}" if layout.dp > 1 else ""
+        print(f"{C.DIM}    layout for {chosen.instance.gpu}: TP{layout.tp}{dp}.{C.RESET}")
+    else:
+        print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
+              f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
+              f"Documented for: {', '.join(recipe.layouts) or 'none'}.{C.RESET}")
+    for note in recipe.notes:
+        print(f"{C.DIM}    note: {note}{C.RESET}")
+
+
 def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
                         args: argparse.Namespace, C: type,
                         scaling: list[ScalingRecommendation] | None = None) -> None:
@@ -1299,6 +1352,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     if problem:
         print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
+    _print_recipe(model, best, scaling, C)
     override = getattr(args, "tool_call_parser", None)
     if override is not None:
         ov = override.strip()
@@ -1306,7 +1360,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
             print(f"{C.DIM}  tool calling: disabled — chat-only (via --tool-call-parser none).{C.RESET}")
         else:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {ov} (via --tool-call-parser).{C.RESET}")
-    else:
+    elif recipe_for(model.architecture) is None:
         parser = tool_call_parser_for(model.architecture)
         if parser:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parser} "

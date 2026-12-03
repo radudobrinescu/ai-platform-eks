@@ -243,6 +243,14 @@ INSTANCES: list[Instance] = [
     Instance("p5en.48xlarge", "H200 141GB", 8, 141, 192, 2048, 124.000, has_nvlink=True,
              hbm_bandwidth_tb_s=4.80, compute_capability="9.0", arch_family="Hopper"),
 
+    # p6-b200 — B200 Blackwell (NVLink; native fp4/mxfp4 tensor cores). From EC2
+    # DescribeInstanceTypes (us-east-1, 2026-12-03): 8x B200 at 183,359 MiB
+    # (179 GiB, the binary figure as for p6-b300), 2 TiB host memory, 192 vCPU;
+    # on-demand $113.93/h in us-east-1. Usually procured via Capacity Blocks.
+    Instance("p6-b200.48xlarge", "B200 180GB", 8, 179, 192, 2048, 113.9328,
+             has_nvlink=True, hbm_bandwidth_tb_s=8.00, compute_capability="10.0",
+             arch_family="Blackwell", needs_capacity_block=True),
+
     # p6-b300 — B300 Blackwell Ultra (NVLink; native fp4/mxfp4 tensor cores).
     # EC2 reports 275,040 MiB/GPU (= 288 GB marketing ≈ 268 GiB); vram_gb uses
     # the binary figure because estimate_vram computes needs in GiB (1024³).

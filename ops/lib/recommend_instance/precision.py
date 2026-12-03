@@ -13,10 +13,15 @@ from .catalog import WEIGHT_BYTES
 from .model import ModelSpec
 
 UNQUANTIZED = ("bf16", "fp16", "fp32")
-# Weight formats vLLM makes from an unquantized checkpoint while loading.
-LOAD_TIME_WEIGHTS = {"fp8": ["--quantization", "fp8"]}
-# KV-cache formats vLLM supports, by --kv-quant label.
-KV_CACHE_FLAGS = {"fp16": [], "bf16": [], "fp8": ["--kv-cache-dtype", "fp8"]}
+# Weight formats vLLM makes from an unquantized checkpoint while loading
+# (value: the endpoint's `quantization` field).
+LOAD_TIME_WEIGHTS = {"fp8": "fp8"}
+# KV-cache formats vLLM supports, by --kv-quant label (value: the endpoint's
+# `kvCacheDtype` field; "" = vLLM's default, the model's dtype).
+KV_CACHE_FLAGS = {"fp16": "", "bf16": "", "fp8": "fp8"}
+# The vLLM flag each endpoint field turns into (to skip a field the user
+# already passes as a raw flag).
+FIELD_FLAGS = {"quantization": "--quantization", "kvCacheDtype": "--kv-cache-dtype"}
 
 
 def weight_bytes(model: ModelSpec, weight_q: str) -> float:
@@ -66,13 +71,15 @@ def deploy_problem(model: ModelSpec, weight_q: str, kv_q: str) -> str | None:
     return None
 
 
-def vllm_flags(model: ModelSpec, weight_q: str, kv_q: str) -> list[str]:
-    """`vllm serve` flags that make vLLM serve what was sized."""
-    flags: list[str] = []
-    if not is_stored_format(model, weight_q):
-        flags += LOAD_TIME_WEIGHTS.get(weight_q, [])
-    flags += KV_CACHE_FLAGS.get(kv_q, [])
-    return flags
+def serving_fields(model: ModelSpec, weight_q: str, kv_q: str) -> dict[str, str]:
+    """Endpoint fields that make vLLM serve what was sized: `quantization`,
+    `kvCacheDtype`. Only those that differ from vLLM's defaults."""
+    fields: dict[str, str] = {}
+    if not is_stored_format(model, weight_q) and LOAD_TIME_WEIGHTS.get(weight_q):
+        fields["quantization"] = LOAD_TIME_WEIGHTS[weight_q]
+    if KV_CACHE_FLAGS.get(kv_q):
+        fields["kvCacheDtype"] = KV_CACHE_FLAGS[kv_q]
+    return fields
 
 
 def suggest_quant_trials(model: ModelSpec, weight_q: str) -> list[tuple[str, str, bool]]:

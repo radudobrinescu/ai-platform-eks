@@ -10,7 +10,7 @@ from . import __doc__ as _PKG_DOC
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
-from .paths import is_valid_instance_type
+from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_prices
 from .recommend import find_options
 from .render import print_human, print_json
@@ -122,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "request/limit), e.g. 120Gi. The auto value (~weights+4Gi) can "
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
+    p.add_argument("--vllm-image", default=None, metavar="IMAGE",
+                   help="This model's vLLM serving image (written as `image` in the manifest), "
+                        "e.g. a vendor build for an architecture no vLLM release supports yet. "
+                        "Default: the model's recipe, else the platform's image.")
     p.add_argument("--extra-arg", action="append", default=None, metavar="ARG",
                    dest="extra_arg",
                    help="Append raw token(s) to the endpoint's extraArgs (verbatim to "
@@ -255,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Always size VRAM for 1 user (minimal fit check). The user count is
     # handled by fleet scaling, not by inflating the per-instance VRAM estimate.
+    if args.vllm_image is not None and not is_valid_image_ref(args.vllm_image):
+        sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
+                 f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
     try:
         args.quant = resolve_weight_quant(model, args.quant)
