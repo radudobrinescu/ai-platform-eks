@@ -1,0 +1,14 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: llama
+  namespace: inference
+spec:
+  model: "org/llama"
+  gpuCount: 1
+  maxModelLen: 8192
+  minVramPerGpuGiB: 44
+  workerMemory: "34Gi"
+  # maxNumSeqs: 64
+  replicas: 1
+  toolCallParser: llama3_json   # auto-detected from LlamaForCausalLM — enables tool calling; remove for chat-only
