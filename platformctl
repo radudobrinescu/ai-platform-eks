@@ -9,6 +9,7 @@
 #   ./platformctl allow-ip [ENV] [--ip CIDR] [--keep]  Allow your current IP on the EKS API (run when your IP changes)
 #   ./platformctl edge    [MODE] [ENV] Choose the public front door: cloudfront | domain | tunnel
 #   ./platformctl new-model MODEL [..] Right-size a model + scaffold its serving YAML (VLLMEndpoint/LLMDEndpoint)
+#   ./platformctl cache-model MODEL [--revision REV] [--no-wait]  Copy a model into the S3 model cache so it is streamed, not downloaded
 #   ./platformctl onboard-team NAME [..] Scaffold an AITeam YAML (namespace + GPU quota + budget + scoped key) for a new team
 #   ./platformctl upgrade [ENV] [--to TAG] [--plan-only] [--yes] [--allow-replace ADDR]...  Upgrade to the newest release, one release at a time (see UPGRADING.md)
 #   ./platformctl down    [ENV] [--purge]  Tear down infra; --purge also deletes the env definition (tfvars + workspaces)
@@ -1099,6 +1100,59 @@ cmd_new_model() {
   exec python3 "${LIB_DIR}/recommend-instance.py" "$@"
 }
 
+# ---- cache-model ----------------------------------------------------------- #
+
+# Copy a Hugging Face model into the streaming layout of the env's S3 model
+# cache, so new-model writes streamFromCache and vLLM streams the weights into
+# GPU memory instead of downloading them. Runs as a Job in the cluster (no local
+# disk, the cloud's network), under the model-cache-writer service account. A
+# rerun keeps what an earlier run copied and verified.
+cmd_cache_model() {
+  local usage="usage: platformctl cache-model <hf-model-id> [--revision REV] [--no-wait]"
+  local model="${1:-}"
+  [ -n "$model" ] && [ "${model#-}" = "$model" ] || die "$usage"
+  shift
+  local revision="main" wait=1
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --revision) [ -n "${2:-}" ] || die "$usage"; revision="$2"; shift 2 ;;
+      --no-wait) wait=0; shift ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      *) die "unknown flag: $1
+$usage" ;;
+    esac
+  done
+  need python3; need kubectl
+  local env cluster bucket manifest name
+  env="$(resolve_env "")" || die "no active environment: run ./platformctl use <env>"
+  pin_region "$env"
+  cluster="$(cluster_of "$env")"
+  _context_is_cluster "$env" "$cluster" \
+    || die "the kubectl context '$env' is not the cluster $cluster: run ./platformctl use $env"
+  bucket="$(model_cache_bucket "$env")"
+  [ -n "$bucket" ] || die "the cluster has no model cache bucket (platform-config modelCacheBucket in namespace inference)"
+  manifest="$(python3 "${LIB_DIR}/cache_model.py" render "$model" --revision "$revision" --bucket "$bucket")" \
+    || die "cannot cache $model@$revision"
+  name="$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(next(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i["kind"]=="Job"))')"
+  # A Job's pod template cannot change: a finished copy of the same model and
+  # revision is replaced, a running one is left alone.
+  if [ -n "$(kubectl --context "$env" -n inference get job "$name" -o jsonpath='{.status.active}' 2>/dev/null || true)" ]; then
+    die "a copy of $model@$revision is already running: kubectl --context $env -n inference logs -f job/$name"
+  fi
+  kubectl --context "$env" -n inference delete job "$name" --ignore-not-found --wait=true >/dev/null
+  printf '%s' "$manifest" | kubectl --context "$env" apply -f - >/dev/null || die "could not start the copy job"
+  log "copying $model@$revision to s3://$bucket/weights/$model/ (Job $name in inference)"
+  if [ "$wait" -eq 0 ]; then
+    echo "  follow it:  kubectl --context $env -n inference logs -f job/$name"
+    return 0
+  fi
+  kubectl --context "$env" -n inference wait --for=condition=Ready pod -l "job-name=$name" --timeout=600s >/dev/null 2>&1 || true
+  kubectl --context "$env" -n inference logs -f "job/$name" || true
+  [ "$(kubectl --context "$env" -n inference get job "$name" -o jsonpath='{.status.succeeded}' 2>/dev/null || true)" = "1" ] \
+    || die "the copy did not finish: kubectl --context $env -n inference describe job $name"
+  ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3."
+}
+
 # ---- onboard-team ---------------------------------------------------------- #
 
 # Scaffold an AITeam manifest into workloads/teams/<name>.yaml — the GitOps
@@ -1700,6 +1754,7 @@ main() {
     allow-ip)  cmd_allow_ip "$@" ;;
     edge)      cmd_edge "$@" ;;
     new-model) cmd_new_model "$@" ;;
+    cache-model) cmd_cache_model "$@" ;;
     onboard-team) cmd_onboard_team "$@" ;;
     upgrade)   cmd_upgrade "$@" ;;
     list-envs|envs) cmd_list_envs "$@" ;;
