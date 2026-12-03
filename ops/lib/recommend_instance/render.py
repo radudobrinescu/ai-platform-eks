@@ -12,7 +12,7 @@ import sys
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .cache import engine_env_lines
+from .cache import extra_env_lines
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, layout_for, recipe_extra_args,
                       recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
@@ -1322,7 +1322,7 @@ def build_endpoint_yaml(
             lines.append(f"    - {_yaml_scalar(a)}")
     # The llm-d kinds have no extraEnv field (their CRDs would refuse it).
     if kind == "VLLMEndpoint":
-        lines += engine_env_lines(vram.weights_gb)
+        lines += extra_env_lines(vram.weights_gb, recipe.extra_env if recipe else ())
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg

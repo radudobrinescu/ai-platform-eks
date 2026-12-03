@@ -27,13 +27,15 @@ ENGINE_READY_TIMEOUT_ENV = "VLLM_ENGINE_READY_TIMEOUT_S"
 ENGINE_READY_TIMEOUT_S = 3600
 
 
-def engine_env_lines(weights_gb: float) -> list[str]:
-    """The manifest's extraEnv block for a model of `weights_gb`, or none."""
-    if weights_gb < STREAM_ADVICE_MIN_GIB:
-        return []
-    return ["  extraEnv:   # environment of the vLLM container",
-            f'    {ENGINE_READY_TIMEOUT_ENV}: "{ENGINE_READY_TIMEOUT_S}"   '
-            f"# large weights: allow an hour to load (vLLM's default is 600 s)"]
+def extra_env_lines(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] = ()) -> list[str]:
+    """The manifest's extraEnv block: the model recipe's variables, and an hour
+    to start for a model of 100 GiB or more of weights. None when empty."""
+    from .render import _yaml_scalar
+    lines = [f"    {k}: {_yaml_scalar(v)}   # from the model's recipe" for k, v in recipe_env]
+    if weights_gb >= STREAM_ADVICE_MIN_GIB and ENGINE_READY_TIMEOUT_ENV not in dict(recipe_env):
+        lines.append(f'    {ENGINE_READY_TIMEOUT_ENV}: "{ENGINE_READY_TIMEOUT_S}"   '
+                     f"# large weights: allow an hour to load (vLLM's default is 600 s)")
+    return ["  extraEnv:   # environment of the vLLM container", *lines] if lines else []
 
 
 def weights_prefix(model_id: str) -> str:

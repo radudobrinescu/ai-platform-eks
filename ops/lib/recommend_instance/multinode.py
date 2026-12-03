@@ -17,7 +17,7 @@ import math
 import sys
 from dataclasses import dataclass
 
-from .cache import engine_env_lines
+from .cache import extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
@@ -161,7 +161,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += engine_env_lines(vram.weights_gb)
+    lines += extra_env_lines(vram.weights_gb, recipe.extra_env if recipe else ())
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
