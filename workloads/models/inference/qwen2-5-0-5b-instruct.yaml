@@ -6,6 +6,7 @@ metadata:
 spec:
   model: "Qwen/Qwen2.5-0.5B-Instruct"
   gpuCount: 1
+  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
   shared: true          # fits with headroom — up to 4 models share the GPU
   maxModelLen: 8192
   minVramPerGpuGiB: 6
