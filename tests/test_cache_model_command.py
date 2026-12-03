@@ -113,7 +113,8 @@ def _function(name: str) -> str:
 class Shell:
     """cmd_cache_model with a fake kubectl that records what it is asked."""
 
-    def __init__(self, tmp_path: Path, *, context_ok=True, bucket="dev-cache", active=""):
+    def __init__(self, tmp_path: Path, *, context_ok=True, bucket="dev-cache", active="", outcome="succeeded",
+                 late_reads=0):
         self.dir = tmp_path
         self.calls = tmp_path / "calls"
         self.applied = tmp_path / "applied.json"
@@ -122,7 +123,11 @@ class Shell:
 echo "$*" >> "{self.calls}"
 case "$*" in
   *"get job"*"status.active"*) printf '{active}' ;;
-  *"get job"*"status.succeeded"*) printf '1' ;;
+  *"get job"*"conditions"*)
+    n=$(cat "{tmp_path}/reads" 2>/dev/null || echo 0); echo $((n + 1)) > "{tmp_path}/reads"
+    if [ "$n" -lt {late_reads} ]; then printf '' ; else
+      case "{outcome}" in succeeded) printf 'SuccessCriteriaMet Complete' ;; failed) printf 'FailureTarget Failed' ;; *) printf '' ;; esac
+    fi ;;
   *"apply -f -"*) cat > "{self.applied}" ;;
 esac
 exit 0
@@ -131,6 +136,7 @@ exit 0
         self.prelude = (f'set -euo pipefail\nLIB_DIR="{ROOT}/ops/lib"\nneed(){{ :; }}\n'
                         'log(){ echo "LOG $*"; }\nok(){ echo "OK $*"; }\nwarn(){ echo "WARN $*" >&2; }\n'
                         'die(){ echo "DIE $*"; exit 1; }\nresolve_env(){ echo dev; }\npin_region(){ :; }\n'
+                        'sleep(){ :; }\n'
                         'cluster_of(){ echo ai-platform-dev; }\n'
                         f'_context_is_cluster(){{ {"true" if context_ok else "false"}; }}\n'
                         f'model_cache_bucket(){{ printf "{bucket}"; }}\n')
@@ -175,6 +181,20 @@ class TestCommand:
         delete = next(i for i, c in enumerate(calls) if "delete job" in c)
         apply = next(i for i, c in enumerate(calls) if "apply -f -" in c)
         assert delete < apply
+
+    def test_a_job_whose_success_is_recorded_late_still_counts(self, tmp_path):
+        # The log stream can end before the Job controller records the outcome.
+        r = Shell(tmp_path, late_reads=3).run("org/m")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "OK" in r.stdout
+
+    def test_a_failed_job_is_reported(self, tmp_path):
+        r = Shell(tmp_path, outcome="failed").run("org/m")
+        assert r.returncode != 0 and "failed" in r.stdout
+
+    def test_a_job_still_retrying_is_reported_as_running_not_failed(self, tmp_path):
+        r = Shell(tmp_path, outcome="none").run("org/m")
+        assert r.returncode != 0 and "not finished yet" in r.stdout and "failed" not in r.stdout
 
     @pytest.mark.parametrize("argv", [[], ["--revision"], ["org/m", "--bogus"]])
     def test_bad_usage_is_refused(self, tmp_path, argv):

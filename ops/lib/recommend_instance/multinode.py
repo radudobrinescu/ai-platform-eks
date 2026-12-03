@@ -1,0 +1,182 @@
+"""Sizing and the manifest for a model served across several nodes.
+
+A MultiNodeEndpoint (platform/config/kro/multinode-endpoint.yaml) runs one
+model on a group of 2 to 4 identical nodes: tensor parallel over a node's
+GPUs, pipeline parallel over the nodes. new-model uses it when no single
+instance type fits the model, or when asked with --nodes N.
+
+Only EFA-capable types are offered (catalog.efa_interfaces): between nodes the
+pipeline stages exchange activations over the network, and without EFA that
+is TCP. Every node of a group is the same type, so the manifest pins it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from dataclasses import dataclass
+
+from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal
+from .model import ModelSpec
+from .precision import FIELD_FLAGS, serving_fields
+from .recipes import recipe_for
+from .vram import VramEstimate
+
+MIN_NODES, MAX_NODES = 2, 4
+# Pipeline stages are not perfectly even: the first holds the embeddings and
+# the last the LM head. Size each node for this share more than 1/N.
+STAGE_IMBALANCE = 1.10
+GIB = 1024 ** 3
+
+
+@dataclass(frozen=True)
+class MultiNodeOption:
+    instance:    Instance
+    nodes:       int
+    per_node_gb: float
+    price_usd_h: float           # the whole group
+
+    @property
+    def total_gpus(self) -> int:
+        return self.instance.num_gpus * self.nodes
+
+
+def options(model: ModelSpec, vram: VramEstimate, *, prices: dict, safety_margin: float,
+            nodes: int | None = None, instance_type: str | None = None) -> list[MultiNodeOption]:
+    """Groups that fit, cheapest first (fewer nodes first at the same price)."""
+    out: list[MultiNodeOption] = []
+    for inst in INSTANCES:
+        if efa_interfaces(inst) == 0 or (instance_type and inst.name != instance_type):
+            continue
+        if nodepool_refusal(inst, "gpu-inference") is not None or model.num_heads % inst.num_gpus:
+            continue
+        for n in ([nodes] if nodes else range(MIN_NODES, MAX_NODES + 1)):
+            per_node = vram.total_gb / n * STAGE_IMBALANCE
+            host_ok = vram.weights_gb / n + 8 <= inst.mem_gb
+            if per_node <= inst.total_vram_gb * (1 - safety_margin) and host_ok:
+                price = (prices or {}).get(inst.name) or inst.price_usd_h
+                out.append(MultiNodeOption(inst, n, per_node, price * n))
+    out.sort(key=lambda o: (o.price_usd_h, o.nodes))
+    return out
+
+
+def check_request(args: argparse.Namespace) -> str | None:
+    """Why --nodes cannot be honoured as asked; None when it can."""
+    if not MIN_NODES <= args.nodes <= MAX_NODES:
+        return f"--nodes {args.nodes}: a model is served across {MIN_NODES} to {MAX_NODES} nodes"
+    if args.tier not in ("auto", "vllm"):
+        return (f"--nodes and --tier {args.tier}: a multi-node model is served by vLLM itself "
+                f"(MultiNodeEndpoint); the llm-d tiers run on one node per replica")
+    if args.instance_type:
+        inst = next((i for i in INSTANCES if i.name == args.instance_type), None)
+        if inst is not None and efa_interfaces(inst) == 0:
+            return (f"--instance-type {args.instance_type} has no EFA: across nodes the model's pipeline "
+                    f"stages talk over the network. Pick a type with EFA, e.g. g6.8xlarge or p5en.48xlarge.")
+    return None
+
+
+def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
+               args: argparse.Namespace) -> tuple[str, str, str, str]:
+    """(name, path, body, commit message) of the MultiNodeEndpoint."""
+    from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
+    from .render import _expand_extra_args, _valid_parser_name, _yaml_scalar, model_name_from_id, tool_call_parser_for
+
+    name = model_name_from_id(model.model_id)
+    if not is_valid_hf_model_id(model.model_id) or not is_valid_model_name(name):
+        sys.exit(f"error: refusing to emit a manifest for {model.model_id!r} (not a safe model id / name).")
+    inst = opt.instance
+    recipe = recipe_for(model.architecture or "")
+    per_gpu = opt.per_node_gb / inst.num_gpus
+    lines = [
+        "apiVersion: kro.run/v1alpha1",
+        "kind: MultiNodeEndpoint",
+        "metadata:",
+        f"  name: {name}",
+        "  namespace: inference",
+        "spec:",
+        f'  model: "{model.model_id}"',
+    ]
+    image = getattr(args, "vllm_image", None) or (recipe.image if recipe else "")
+    if image:
+        origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
+        lines.append(f'  image: "{image}"   # {origin}')
+    lines += [
+        f"  nodes: {opt.nodes}              # one pod per node; pipeline parallel across them",
+        f"  gpuCount: {inst.num_gpus}           # GPUs per node; tensor parallel inside a node",
+        f"  instanceType: {inst.name}   # every node of a group the same type",
+        f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
+        f"  maxModelLen: {args.seq}",
+        f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
+        f'  workerMemory: "{max(16, math.ceil(vram.weights_gb / opt.nodes + 8))}Gi"',
+    ]
+    if recipe and recipe.expert_parallel:
+        lines.append("  expertParallel: true   # from the model's recipe")
+    if getattr(args, "stream_from_cache", False):
+        lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
+    elif vram.weights_gb * 1.15 > 1000:
+        lines.append(f'  hfCacheSize: "{math.ceil(vram.weights_gb * 1.15)}Gi"   # each node stages the whole checkpoint')
+    override = getattr(args, "tool_call_parser", None)
+    if override is not None:
+        parser = "" if override.strip().lower() in ("", "none") else _valid_parser_name(override.strip(), "--tool-call-parser")
+    elif recipe and recipe.tool_call_parser:
+        parser = recipe.tool_call_parser
+    else:
+        parser = tool_call_parser_for(model.architecture)
+    if parser:
+        lines.append(f"  toolCallParser: {parser}")
+    if recipe and recipe.reasoning_parser:
+        lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
+    extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
+    for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
+        if FIELD_FLAGS[fname] not in extra:
+            lines.append(f"  {fname}: {value}")
+    rec_extra = list(recipe.extra_args) if recipe else []
+    for i in range(0, len(rec_extra), 2):
+        if rec_extra[i] not in extra:
+            extra = [*extra, *rec_extra[i:i + 2]]
+    if extra:
+        lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
+        lines += [f"    - {_yaml_scalar(a)}" for a in extra]
+    path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
+    return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
+
+
+def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
+                         args: argparse.Namespace, forced: bool, prices: dict | None = None) -> None:
+    from .render import _deploy_command, print_alternatives, single_node_alternatives
+    from .ux import _fmt_monthly, _palette, _should_use_colour
+    C = _palette(_should_use_colour(args))
+    inst = opt.instance
+    why = "as asked (--nodes)" if forced else "no single instance type holds it"
+    print(f"\n  {C.BOLD}✓ MULTI-NODE{C.RESET} ({why}): {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} — "
+          f"{opt.total_gpus}× {inst.gpu}, TP{inst.num_gpus} x PP{opt.nodes}, "
+          f"{efa_interfaces(inst)} EFA interface(s) per node")
+    print(f"    ${opt.price_usd_h:,.2f}/hr for the group  ·  ~{_fmt_monthly(opt.price_usd_h)}/month")
+    print(f"    Needs ~{vram.total_gb:,.0f} GiB ({vram.weights_gb:,.0f} GiB weights); "
+          f"~{opt.per_node_gb:,.0f} GiB per node of {inst.total_vram_gb:,} GiB")
+    if inst.needs_capacity_block:
+        print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
+              f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")
+    if getattr(args, "stream_from_cache", False):
+        print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
+    elif dedicated_nodepool(inst) == "gpu-large":
+        print(f"    {C.DIM}weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
+    else:
+        print(f"    {C.YELLOW}weights: each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its EBS "
+              f"volume, so tfvar gpu_node_volume_size_gib must hold it (default 200). Better: "
+              f"./platformctl cache-model {model.model_id}, then run new-model again to stream it.{C.RESET}")
+    if getattr(args, "users", 1) > 1:
+        print(f"    {C.DIM}One group (replicas: 1); raise replicas (up to 3, one per zone) for more users.{C.RESET}")
+    if not forced:
+        # A smaller precision or context may fit one node, usually for less.
+        shown = single_node_alternatives(model, args, prices)
+        if shown:
+            print_alternatives(shown, model, C, heading="Or on one node:")
+    name, path, body, _ = build_yaml(model, vram, opt, args)
+    print(f"\n{C.BOLD}You'll deploy this{C.RESET} {C.DIM}→ {path}{C.RESET}")
+    for ln in body.rstrip().splitlines():
+        print(f"  {C.DIM}│{C.RESET} {ln}")
+    print(f"\n{C.BOLD}Deploy it:{C.RESET}  "
+          f"{C.CYAN}./platformctl new-model {_deploy_command(args, model.model_id)} --deploy{C.RESET}")
+    print(f"  {C.DIM}Remove it later:  ./platformctl new-model --undeploy {name}{C.RESET}")

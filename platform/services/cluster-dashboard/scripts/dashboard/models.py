@@ -18,6 +18,7 @@ SERVING_KINDS = (
     ("vllmendpoints", "vllm"),
     ("llmdendpoints", "llm-d"),
     ("llmddisaggendpoints", "llm-d-disagg"),
+    ("multinodeendpoints", "multi-node"),
 )
 # Karpenter warning reasons that explain a GPU deploy stuck on capacity.
 PROVISION_HINTS = ("capacity", "fulfill", "launch", "zonal", "quota")
@@ -187,6 +188,14 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
     pp = int(spec.get("pipelineParallelSize", 1) or 1)
     if tp == 0:
         tp = gpu_count if pp == 1 else 1
+    nodes = None
+    if mode == "multi-node":
+        # gpuCount is per node; a group spans `nodes` of them. Tensor parallel
+        # defaults to a node's GPUs, pipeline parallel to the node count.
+        nodes = _int_or(spec.get("nodes"), 2)
+        tp = _int_or(spec.get("tensorParallelSize"), 0) or gpu_count
+        pp = _int_or(spec.get("pipelineParallelSize"), 0) or nodes
+        gpu_count *= nodes
     prefill_n = decode_n = min_replicas = cold_start = None
     scaled_to_zero = False
     if mode == "llm-d-disagg":
@@ -216,7 +225,7 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
                 break
     return {
         "name": ep["metadata"]["name"], "model": spec.get("model", ""), "mode": mode,
-        "shared": bool(spec.get("shared", False)), "gpuCount": gpu_count, "tp": tp, "pp": pp,
+        "shared": bool(spec.get("shared", False)), "gpuCount": gpu_count, "tp": tp, "pp": pp, "nodes": nodes,
         "replicas": replicas, "availableReplicas": avail, "minReplicas": min_replicas, "ready": ready,
         "scaledToZero": scaled_to_zero, "coldStartSec": cold_start,
         # `modelStatus` is kept for the current UI; `status` is the same value.

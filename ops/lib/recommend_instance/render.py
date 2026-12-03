@@ -280,12 +280,26 @@ def _diagnose_no_fit(
     else:
         print(f"{largest_line}  {C.YELLOW}→ has room; blocked by host RAM or "
               f"a parallelism constraint{C.RESET}")
-    print(f"  {C.DIM}Each model serves on one node (≤8 GPUs). The llm-d tier adds "
-          f"replicas for throughput, not model sharding — so multiple instances "
-          f"won't fit a bigger model; multi-node model parallelism is out of "
-          f"scope. " + ("Pick a smaller checkpoint." if model.checkpoint_quant_method
-                        else "Use a smaller precision or a smaller checkpoint.") + f"{C.RESET}")
+    print(f"  {C.DIM}No single node holds it, and no group of up to 4 nodes with EFA "
+          f"(MultiNodeEndpoint) either. " + ("Pick a smaller checkpoint." if model.checkpoint_quant_method
+                                             else "Use a smaller precision or a smaller checkpoint.") + f"{C.RESET}")
 
+    shown = single_node_alternatives(model, args, prices)
+
+    if shown:
+        print_alternatives(shown, model, C, heading="What would fit:")
+    else:
+        print(f"\n  {C.YELLOW}{'As stored' if model.checkpoint_quant_method else 'Even int4'} "
+              f"on the largest node ({largest_total:,.0f} GB) can't hold this model, nor a group of up to "
+              f"4 nodes.{C.RESET} Point at a smaller or an already-quantized checkpoint.")
+    print()
+
+
+def single_node_alternatives(model: ModelSpec, args: argparse.Namespace,
+                             prices: dict[str, float | None] | None) -> list[tuple[str, "Option", float, bool]]:
+    """Smaller precisions and a shorter context that make the model fit one
+    node: (flags, cheapest option, GiB needed, deployable from this checkpoint)."""
+    prices = prices or {}
     # What WOULD fit — try the highest-leverage knobs and report the cheapest
     # fitting instance for each (ignoring the price ceiling: fit first).
     def _fits(quant: str, seq: int):
@@ -313,29 +327,27 @@ def _diagnose_no_fit(
         opt, gb = _fits(quant, seq)
         if opt is not None:
             shown.append((flags, opt, gb, ok))
+    return shown
 
-    if shown:
-        print(f"\n  {C.BOLD}What would fit:{C.RESET}")
-        for flags, o, gb, ok in shown:
-            strat = f", {o.parallelism_label}" if o.parallelism_label else ""
-            note = "" if ok else f"  {C.YELLOW}(needs an int4 checkpoint of this model, e.g. AWQ/GPTQ){C.RESET}"
-            print(f"    {C.GREEN}✓{C.RESET} {flags:<26} {C.DIM}→{C.RESET} {gb:,.0f} GB "
-                  f"{C.DIM}→{C.RESET} {o.instance.name} "
-                  f"({o.total_gpus}× {o.instance.gpu}{strat})  "
-                  f"{C.BOLD}${o.price_usd_h:.2f}/hr{C.RESET}{note}")
-        deployable = next((flags for flags, _o, _gb, ok in shown if ok), None)
-        if deployable:
-            print(f"\n  {C.BOLD}Re-run:{C.RESET} {C.CYAN}./platformctl new-model "
-                  f"{model.model_id} {deployable}{C.RESET}")
-        else:
-            print(f"\n  {C.BOLD}Next:{C.RESET} find an int4 checkpoint of this model (AWQ/GPTQ) "
-                  f"and run new-model on it.")
+
+def print_alternatives(shown: list[tuple[str, "Option", float, bool]], model: ModelSpec, C: type,
+                       heading: str) -> None:
+    """The single-node alternatives, and the flag to re-run with."""
+    print(f"\n  {C.BOLD}{heading}{C.RESET}")
+    for flags, o, gb, ok in shown:
+        strat = f", {o.parallelism_label}" if o.parallelism_label else ""
+        note = "" if ok else f"  {C.YELLOW}(needs an int4 checkpoint of this model, e.g. AWQ/GPTQ){C.RESET}"
+        print(f"    {C.GREEN}✓{C.RESET} {flags:<26} {C.DIM}→{C.RESET} {gb:,.0f} GB "
+              f"{C.DIM}→{C.RESET} {o.instance.name} "
+              f"({o.total_gpus}× {o.instance.gpu}{strat})  "
+              f"{C.BOLD}${o.price_usd_h:.2f}/hr{C.RESET}{note}")
+    deployable = next((flags for flags, _o, _gb, ok in shown if ok), None)
+    if deployable:
+        print(f"\n  {C.BOLD}Re-run:{C.RESET} {C.CYAN}./platformctl new-model "
+              f"{model.model_id} {deployable}{C.RESET}")
     else:
-        print(f"\n  {C.YELLOW}{'As stored' if model.checkpoint_quant_method else 'Even int4'} "
-              f"on the largest node ({largest_total:,.0f} GB) can't hold this model.{C.RESET} It needs multi-node serving, which "
-              f"this single-node platform doesn't cover — or point at a smaller / "
-              f"already-quantized checkpoint.")
-    print()
+        print(f"\n  {C.BOLD}Next:{C.RESET} find an int4 checkpoint of this model (AWQ/GPTQ) "
+              f"and run new-model on it.")
 
 
 def _int4_savings_hint(

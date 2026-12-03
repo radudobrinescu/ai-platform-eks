@@ -103,7 +103,7 @@ def test_new_model_is_told_the_clusters_kubernetes_version(tmp_path: Path) -> No
     helpers = _function("resolve_env") + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
               f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
-              'model_cache_bucket(){ :; }\n'   # the cache bucket has tests of its own
+              'model_cache_bucket(){ :; }\npin_region(){ :; }\n'   # tested on their own
               + helpers + _function("cmd_new_model") + "cmd_new_model org/m\n")
     env = {**os.environ, "PLATFORM_ENV": "dev"}
     env.pop("PLATFORM_KUBERNETES_VERSION", None)

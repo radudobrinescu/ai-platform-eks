@@ -221,9 +221,12 @@ def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
               f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
               'resolve_env(){ echo dev; }\ntfvar_kubernetes_version(){ :; }\ncluster_of(){ echo ai-platform-dev; }\n'
-              '_context_is_cluster(){ [ "$1" = dev ] && [ "$2" = ai-platform-dev ]; }\n'
+              'pin_region(){ export AWS_REGION=eu-central-1; }\n'
+              # The context check compares the cluster's region with AWS_REGION:
+              # it must be the env's, not whatever the shell had.
+              '_context_is_cluster(){ [ "$1" = dev ] && [ "$2" = ai-platform-dev ] && [ "$AWS_REGION" = eu-central-1 ]; }\n'
               + _function("model_cache_bucket") + _function("cmd_new_model") + "cmd_new_model org/m\n")
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AWS_REGION": "us-east-1"}
     env.pop("PLATFORM_MODEL_CACHE_BUCKET", None)
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
     assert r.returncode == 0, r.stdout + r.stderr

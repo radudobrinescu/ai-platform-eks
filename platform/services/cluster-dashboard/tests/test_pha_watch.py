@@ -257,7 +257,7 @@ def test_stuck_scan_reuses_one_connection_and_closes_it(pha_watch, monkeypatch):
     custom = Custom()
     opened, _, _ = _scan(watch, monkeypatch, custom, cycles=3)
     assert len(opened) == 1 and opened[0].closed
-    assert custom.calls == 3 * 4                     # 3 endpoint kinds + AITeams per scan
+    assert custom.calls == 3 * 5                     # 4 endpoint kinds + AITeams per scan
 
 
 def test_stuck_scan_replaces_a_broken_connection(pha_watch, monkeypatch):
