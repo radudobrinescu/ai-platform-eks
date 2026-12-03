@@ -8,11 +8,11 @@ import sys
 
 from . import __doc__ as _PKG_DOC
 from . import cache, multinode
-from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
+from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
-from .pricing import detect_region, resolve_prices
+from .pricing import detect_region, resolve_offerings, resolve_prices
 from .recommend import find_options
 from .render import print_human, print_json
 from .scaling import (
@@ -310,6 +310,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args.region = detect_region(args.region)
     prices, price_src = resolve_prices(args.region, args.refresh_prices, args.verbose)
+    # Only what the region offers is recommended (None: unknown, nothing left out).
+    offered = resolve_offerings(args.region, args.refresh_prices, args.verbose)
+    set_region_offerings(offered)
+    if args.instance_type and offered is not None and args.instance_type not in offered:
+        sys.exit(f"error: --instance-type {args.instance_type} is not offered in {args.region} "
+                 f"(EC2 DescribeInstanceTypeOfferings). Pick a type the region offers, or another region "
+                 f"(--region, or the environment's region in its tfvars).")
 
     # Always size VRAM for 1 user (minimal fit check). The user count is
     # handled by fleet scaling, not by inflating the per-instance VRAM estimate.

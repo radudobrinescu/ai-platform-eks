@@ -17,7 +17,7 @@ import math
 import sys
 from dataclasses import dataclass
 
-from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal
+from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
 from .recipes import recipe_for
@@ -51,7 +51,7 @@ def options(model: ModelSpec, vram: VramEstimate, *, prices: dict, safety_margin
     """Groups that fit, cheapest first (fewer nodes first at the same price)."""
     out: list[MultiNodeOption] = []
     for inst in INSTANCES:
-        if efa_interfaces(inst) == 0 or (instance_type and inst.name != instance_type):
+        if efa_interfaces(inst) == 0 or (instance_type and inst.name != instance_type) or not region_offers(inst):
             continue
         if nodepool_refusal(inst, "gpu-inference") is not None or model.num_heads % inst.num_gpus:
             continue
@@ -162,6 +162,11 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     if inst.needs_capacity_block:
         print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
               f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")
+    recipe = recipe_for(model.architecture or "")
+    if recipe is not None:
+        print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
+              f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "
+              f"region with a single node that holds it (./platformctl capacity <type>).{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":

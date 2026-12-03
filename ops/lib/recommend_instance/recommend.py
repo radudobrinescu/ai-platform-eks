@@ -14,6 +14,7 @@ from .catalog import (
     _quant_compat_warning,
     nodepool_refusal,
 )
+from .catalog import region_offers
 from .model import ModelSpec
 from .precision import weight_bytes
 from .throughput import per_user_tok_s, single_stream_decode_tok_s
@@ -245,6 +246,8 @@ def find_options(
     options: list[Option] = []
 
     for inst in INSTANCES:
+        if not region_offers(inst):
+            continue    # the region in use does not offer it
         configs = _valid_parallelism_configs(inst, num_heads, tp_pin)
         if not configs:
             continue

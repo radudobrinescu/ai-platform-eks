@@ -22,3 +22,21 @@ for rel in (
     p = os.path.join(REPO_ROOT, rel)
     if p not in sys.path:
         sys.path.insert(0, p)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_ec2_offerings(monkeypatch):
+    """new-model reads the region's instance-type offerings from EC2. No test
+    may reach AWS by accident: every test starts with "unknown" (None) and the
+    region filter off; a test that wants a region list sets its own."""
+    try:
+        from recommend_instance import catalog, cli
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(cli, "resolve_offerings", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(catalog, "_REGION_OFFERINGS", None, raising=False)
+    yield

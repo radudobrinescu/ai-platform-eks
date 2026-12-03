@@ -290,6 +290,22 @@ EFA_INTERFACES = {
 }
 
 
+# The instance types the region in use offers (EC2 DescribeInstanceTypeOfferings),
+# set once per run by the CLI; None = unknown, nothing is left out. Every
+# candidate search consults region_offers().
+_REGION_OFFERINGS: frozenset[str] | None = None
+
+
+def set_region_offerings(names: frozenset[str] | None) -> None:
+    global _REGION_OFFERINGS
+    _REGION_OFFERINGS = frozenset(names) if names is not None else None
+
+
+def region_offers(inst: Instance) -> bool:
+    """False only when the region's list is known and lacks `inst`."""
+    return _REGION_OFFERINGS is None or inst.name in _REGION_OFFERINGS
+
+
 def efa_interfaces(inst: Instance) -> int:
     return EFA_INTERFACES.get(inst.name, 0)
 

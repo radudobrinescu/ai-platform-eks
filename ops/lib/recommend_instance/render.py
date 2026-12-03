@@ -9,7 +9,7 @@ import re
 import shlex
 import sys
 
-from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal
+from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .recipes import layout_for, recipe_for
@@ -257,7 +257,8 @@ def _diagnose_no_fit(
     prices = prices or {}
     need = estimate_vram(model, args.quant, args.kv_quant, args.seq, args.batch, 1,
                          avg_context_len=args.avg_context).total_gb
-    largest = max(INSTANCES, key=lambda i: i.vram_gb * i.num_gpus)
+    offered = [i for i in INSTANCES if region_offers(i)] or list(INSTANCES)
+    largest = max(offered, key=lambda i: i.vram_gb * i.num_gpus)
     largest_total = largest.vram_gb * largest.num_gpus
 
     tags = []
