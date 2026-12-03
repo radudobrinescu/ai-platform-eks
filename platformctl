@@ -10,6 +10,7 @@
 #   ./platformctl edge    [MODE] [ENV] Choose the public front door: cloudfront | domain | tunnel
 #   ./platformctl new-model MODEL [..] Right-size a model + scaffold its serving YAML (VLLMEndpoint/LLMDEndpoint)
 #   ./platformctl cache-model MODEL [--revision REV] [--no-wait]  Copy a model into the S3 model cache so it is streamed, not downloaded
+#   ./platformctl capacity TYPE [--count N] [--hours H] [--ends-within-days D]  Capacity Block offerings + reservations for a GPU type (read-only)
 #   ./platformctl onboard-team NAME [..] Scaffold an AITeam YAML (namespace + GPU quota + budget + scoped key) for a new team
 #   ./platformctl upgrade [ENV] [--to TAG] [--plan-only] [--yes] [--allow-replace ADDR]...  Upgrade to the newest release, one release at a time (see UPGRADING.md)
 #   ./platformctl down    [ENV] [--purge]  Tear down infra; --purge also deletes the env definition (tfvars + workspaces)
@@ -1153,6 +1154,21 @@ $usage" ;;
   ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3."
 }
 
+# ---- capacity -------------------------------------------------------------- #
+
+# Capacity Block offerings and existing reservations for a GPU instance type, in
+# the active env's region, marked against the cluster's subnets. Read-only.
+cmd_capacity() {
+  need python3
+  [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ] \
+    || die "usage: platformctl capacity <instance-type> [--count N] [--hours H] [--ends-within-days D]"
+  local env
+  env="$(resolve_env "")" || die "no active environment: run ./platformctl use <env>"
+  pin_region "$env"
+  [ -n "${AWS_REGION:-}" ] || die "no region for $env (region in its tfvars)"
+  python3 "${LIB_DIR}/capacity.py" "$@" --region "$AWS_REGION" --cluster "$(cluster_of "$env")"
+}
+
 # ---- onboard-team ---------------------------------------------------------- #
 
 # Scaffold an AITeam manifest into workloads/teams/<name>.yaml — the GitOps
@@ -1755,6 +1771,7 @@ main() {
     edge)      cmd_edge "$@" ;;
     new-model) cmd_new_model "$@" ;;
     cache-model) cmd_cache_model "$@" ;;
+    capacity) cmd_capacity "$@" ;;
     onboard-team) cmd_onboard_team "$@" ;;
     upgrade)   cmd_upgrade "$@" ;;
     list-envs|envs) cmd_list_envs "$@" ;;
