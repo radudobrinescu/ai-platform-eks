@@ -70,6 +70,11 @@ spec:
       quantization:         "string"                          # --quantization (e.g. fp8: vLLM quantizes an unquantized checkpoint while loading)
       kvCacheDtype:         "string"                          # --kv-cache-dtype (e.g. fp8)
       reasoningParser:      "string"                          # --reasoning-parser (model-family specific)
+      # Load the weights from the platform's S3 cache, streamed straight into GPU
+      # memory by vLLM's Run:ai Model Streamer, instead of downloading them to the
+      # node's disk. The model must be in the cache first: platformctl cache-model.
+      # Ignored on a cluster without a model cache bucket.
+      streamFromCache:      "boolean | default=false"
       # Extra environment variables for the vLLM container (e.g. day-0 model
       # kernels toggles like VLLM_ENABLE_K3_LATENT_MOE_TAIL_FUSION). Delivered
       # via a per-endpoint ConfigMap + envFrom; explicit `env` entries (HF_TOKEN,
@@ -216,7 +221,7 @@ spec:
                   # append cleanly — an empty toolCallParser / extraArgs adds
                   # nothing, so existing endpoints are unaffected.
                   args: >-
-                    ${[schema.spec.model,
+                    ${[(schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? "s3://" + platformConfig.data.?modelCacheBucket.orValue("") + "/weights/" + schema.spec.model : schema.spec.model),
                        "--served-model-name", schema.spec.model,
                        "--tensor-parallel-size", string(schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : schema.spec.gpuCount),
                        "--pipeline-parallel-size", string(schema.spec.pipelineParallelSize),
@@ -229,6 +234,7 @@ spec:
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
+                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] : [])
                     + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN

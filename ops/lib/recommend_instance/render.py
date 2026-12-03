@@ -1174,6 +1174,8 @@ def build_endpoint_yaml(
         lines.append(f"  dataParallelSize: {layout.dp}   # from the model's recipe")
     if recipe and recipe.expert_parallel:
         lines.append("  expertParallel: true   # from the model's recipe")
+    if getattr(args, "stream_from_cache", False):
+        lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
     # Pipeline parallelism: IE/vLLM only (the llm-d RGD is single-node TP).
     if best.pp_degree > 1 and not is_llmd_family:
         lines.append(f"  pipelineParallelSize: {best.pp_degree}")
@@ -1249,7 +1251,7 @@ def build_endpoint_yaml(
         # cache sync) — the RGD default is 100Gi, so oversize it explicitly for
         # big models (weights + 15% for tokenizer/config/partial-download slack).
         hf_cache_gib = math.ceil(vram.weights_gb * 1.15)
-        if hf_cache_gib > 100:
+        if hf_cache_gib > 100 and not getattr(args, "stream_from_cache", False):
             lines.append(f'  hfCacheSize: "{hf_cache_gib}Gi"  # model weights are '
                          f'~{vram.weights_gb:,.0f} GiB — also ensure the node volume fits '
                          f'(tfvar gpu_node_volume_size_gib)')
@@ -1353,6 +1355,10 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
     _print_recipe(model, best, scaling, C)
+    if getattr(args, "stream_from_cache", False):
+        print(f"{C.DIM}  weights: streamed from the S3 model cache (streamFromCache), not downloaded.{C.RESET}")
+    elif getattr(args, "cache_note", ""):
+        print(f"{C.YELLOW}  weights: {args.cache_note}{C.RESET}")
     override = getattr(args, "tool_call_parser", None)
     if override is not None:
         ov = override.strip()

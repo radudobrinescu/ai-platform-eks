@@ -7,6 +7,7 @@ import os
 import sys
 
 from . import __doc__ as _PKG_DOC
+from . import cache
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -126,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="This model's vLLM serving image (written as `image` in the manifest), "
                         "e.g. a vendor build for an architecture no vLLM release supports yet. "
                         "Default: the model's recipe, else the platform's image.")
+    p.add_argument("--no-stream", action="store_true",
+                   help="Download the weights even when the model is in the S3 model cache "
+                        "(default: a cached model is streamed from S3 into GPU memory).")
     p.add_argument("--extra-arg", action="append", default=None, metavar="ARG",
                    dest="extra_arg",
                    help="Append raw token(s) to the endpoint's extraArgs (verbatim to "
@@ -183,6 +187,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-cost", type=float, default=None, metavar="USD_PER_TOKEN",
                    help="With --source bedrock: override output $/token. See --input-cost.")
     return p
+
+
+def _cache_decision(model, vram, args) -> tuple[bool, str]:
+    """(stream from the S3 cache?, a note for the user). Streams only a model
+    whose complete copy is in the cluster's cache bucket."""
+    bucket = cache.cache_bucket()
+    if not bucket or args.no_stream:
+        return False, ""
+    state = cache.weights_cached(bucket, model.model_id)
+    if state:
+        return True, ""
+    if state is None:
+        return False, (f"could not check the model cache s3://{bucket} (AWS credentials?); "
+                       f"the weights are downloaded.")
+    if vram.weights_gb >= cache.STREAM_ADVICE_MIN_GIB:
+        return False, (f"{vram.weights_gb:,.0f} GiB are downloaded on every start. To stream them from S3 "
+                       f"instead: ./platformctl cache-model {model.model_id}, then run new-model again.")
+    return False, ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     vram  = estimate_vram(model, args.quant, args.kv_quant, args.seq,
                           args.batch, 1,
                           avg_context_len=args.avg_context)
+    args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
     opts  = find_options(
         total_need_gb=vram.total_gb,
         num_heads=model.num_heads,

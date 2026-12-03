@@ -1067,16 +1067,34 @@ _edge_set_tfvar() {
 
 # ---- new-model ------------------------------------------------------------- #
 
+# The env's S3 model cache bucket, from its platform-config ConfigMap. Read
+# only through the kubectl context named after the env, and only when that
+# context is the env's cluster; empty otherwise (no cluster, no access).
+model_cache_bucket() {
+  local env="$1"
+  command -v kubectl >/dev/null 2>&1 || return 0
+  _context_is_cluster "$env" "$(cluster_of "$env")" || return 0
+  kubectl --context "$env" get configmap platform-config -n inference \
+    -o jsonpath='{.data.modelCacheBucket}' --request-timeout=10s 2>/dev/null || true
+}
+
 cmd_new_model() {
   need python3
   [ "$#" -ge 1 ] || die "usage: platformctl new-model <hf-model-id> [flags]
   e.g. platformctl new-model Qwen/Qwen2.5-3B-Instruct --seq 8192 --users 4"
   # The cluster's Kubernetes version decides which GPU families its NodePools
   # admit (g7 needs 1.37), so the sizing offers only what Karpenter can launch.
-  local env version
-  if [ -z "${PLATFORM_KUBERNETES_VERSION:-}" ] && env="$(resolve_env "" 2>/dev/null)"; then
-    version="$(tfvar_kubernetes_version "$env")"
-    [ -z "$version" ] || export PLATFORM_KUBERNETES_VERSION="$version"
+  # Its model cache bucket tells whether the weights can be streamed from S3.
+  local env version bucket
+  if env="$(resolve_env "" 2>/dev/null)"; then
+    if [ -z "${PLATFORM_KUBERNETES_VERSION:-}" ]; then
+      version="$(tfvar_kubernetes_version "$env")"
+      [ -z "$version" ] || export PLATFORM_KUBERNETES_VERSION="$version"
+    fi
+    if [ -z "${PLATFORM_MODEL_CACHE_BUCKET:-}" ]; then
+      bucket="$(model_cache_bucket "$env")"
+      [ -z "$bucket" ] || export PLATFORM_MODEL_CACHE_BUCKET="$bucket"
+    fi
   fi
   exec python3 "${LIB_DIR}/recommend-instance.py" "$@"
 }
