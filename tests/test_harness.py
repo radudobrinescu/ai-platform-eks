@@ -37,9 +37,9 @@ class TestRegistry:
         assert want, "could not parse domains from COMPATIBILITY.md"
         assert want <= set(checks.DOMAINS), f"domains without a check: {want - set(checks.DOMAINS)}"
 
-    def test_twenty_five_unique_checks(self):
+    def test_twenty_seven_unique_checks(self):
         names = [n for _, n, _, _ in checks.CHECKS]
-        assert len(names) == 25 and len(set(names)) == 25
+        assert len(names) == 27 and len(set(names)) == 27
         assert all(callable(fn) for _, _, fn, _ in checks.CHECKS)
 
     def test_gpu_check_runs_before_its_dependents(self):
@@ -182,7 +182,8 @@ class TestOnlyMainInterfaces:
         return calls
 
     def test_commands_used(self):
-        assert self._platformctl_calls() == {"up", "down", "new-model", "onboard-team", "upgrade"}
+        # cache-model: the streaming check fills the S3 model cache as a forker would.
+        assert self._platformctl_calls() == {"up", "down", "new-model", "onboard-team", "upgrade", "cache-model"}
 
     def test_commands_exist_on_main(self, subject_root):
         with open(os.path.join(subject_root, "platformctl"), encoding="utf-8") as fh:
@@ -1188,3 +1189,130 @@ def test_crash_logs_never_carry_credentials(raw, hidden):
     import checks
     out = checks.scrub_log(raw)
     assert hidden not in out and "***" in out
+
+
+# --------------------------------------------------------------------------- #
+# Model coverage: streaming from the S3 cache, a model across two nodes        #
+# --------------------------------------------------------------------------- #
+
+class _Files:
+    """A subject with these files (relative path -> text)."""
+
+    def __init__(self, files: dict):
+        self.files, self.calls = dict(files), []
+
+    def read(self, rel):
+        if rel not in self.files:
+            raise FileNotFoundError(rel)
+        return self.files[rel]
+
+    def platformctl(self, *args, input_=None):
+        self.calls.append(args)
+        return 0
+
+    def find_model_file(self, name, under="workloads"):
+        return next((p for p in self.files if p.endswith(f"/{name}.yaml")), None)
+
+
+def test_the_new_checks_run_after_the_gpu_check_and_only_where_the_subject_has_them():
+    import checks
+    names = [n for _d, n, _f, _w in checks.CHECKS]
+    gpu = names.index("vllmendpoint-gpu-chat")
+    assert gpu < names.index("vllmendpoint-streamed-from-s3") < names.index("karpenter-nodeclaim-ready")
+    assert gpu < names.index("multinodeendpoint-two-node-chat")
+    gates = {n: w for _d, n, _f, w in checks.CHECKS}
+    old = checks.Ctx(subject=_Files({"platform/config/kro/vllm-endpoint.yaml": "model: string"}), cluster="x")
+    new = checks.Ctx(subject=_Files({"platform/config/kro/vllm-endpoint.yaml": "streamFromCache: x",
+                                     "platform/config/kro/multinode-endpoint.yaml": "kind: MultiNodeEndpoint"}),
+                     cluster="x")
+    assert "no S3 streaming" in gates["vllmendpoint-streamed-from-s3"](old)
+    assert gates["vllmendpoint-streamed-from-s3"](new) is None
+    assert "no MultiNodeEndpoint" in gates["multinodeendpoint-two-node-chat"](old)
+    assert gates["multinodeendpoint-two-node-chat"](new) is None
+
+
+class _Live:
+    """What the streaming and multi-node checks see of the cluster."""
+
+    def __init__(self, monkeypatch, files, *, pods=(), nodes=None, log="", chat=200):
+        import checks
+        self.checks, self.undeployed = checks, []
+        subject = _Files(files)
+        self.ctx = checks.Ctx(subject=subject, cluster="x")
+        self.ctx.litellm_key = lambda: "sk"
+        monkeypatch.setattr(checks, "log", lambda *_: None)
+        monkeypatch.setattr(checks, "deploy_model", lambda c, name, *a, **k: self._deploy(name, a))
+        monkeypatch.setattr(checks, "undeploy_model", lambda c, name: self.undeployed.append(name))
+        monkeypatch.setattr(checks, "wait_endpoint_ready", lambda c, kind, name: None)
+        monkeypatch.setattr(checks, "wait_alias", lambda c, alias, t: alias)
+        monkeypatch.setattr(checks, "chat_via_service", lambda key, model, attempts=3: (chat, "ok"))
+        monkeypatch.setattr(checks, "pod_log", lambda ns, pod, container="vllm": log)
+
+        def kubectl_json(*args):
+            if args[:2] == ("get", "pods"):
+                return {"items": list(pods)}
+            if args[:2] == ("get", "node"):
+                return (nodes or {})[args[2]]
+            return {}
+        monkeypatch.setattr(checks, "kubectl_json", kubectl_json)
+        self.deployed: list = []
+
+    def _deploy(self, name, args):
+        self.deployed.append((name, args))
+        return True
+
+
+STREAM_FILE = "workloads/models/inference/smollm2-360m-instruct.yaml"
+
+
+def test_the_streaming_check_caches_deploys_and_requires_the_streamer(monkeypatch):
+    live = _Live(monkeypatch, {STREAM_FILE: "spec:\n  streamFromCache: true\n"},
+                 pods=[{"metadata": {"name": "smollm2-360m-instruct-vllm-1"}}],
+                 log="Loading safetensors using Runai Model Streamer: 100%")
+    ok, detail = live.checks.chk_streamed_model(live.ctx)
+    assert ok, detail
+    assert live.ctx.subject.calls[0] == ("cache-model", live.checks.STREAM_SMOKE_MODEL)
+    assert live.undeployed == ["smollm2-360m-instruct"]
+
+
+@pytest.mark.parametrize("manifest, log, why", [
+    ("spec:\n  replicas: 1\n", "Runai Model Streamer", "did not write streamFromCache"),
+    ("spec:\n  streamFromCache: true\n", "Downloading from HF", "streamer"),
+])
+def test_the_streaming_check_fails_when_the_model_was_not_streamed(monkeypatch, manifest, log, why):
+    live = _Live(monkeypatch, {STREAM_FILE: manifest}, pods=[{"metadata": {"name": "p"}}], log=log)
+    ok, detail = live.checks.chk_streamed_model(live.ctx)
+    assert not ok and why in detail
+    assert live.undeployed == ["smollm2-360m-instruct"], "the model is removed whatever happened"
+
+
+def _node(zone, efa):
+    return {"metadata": {"labels": {"topology.kubernetes.io/zone": zone}},
+            "status": {"allocatable": {"vpc.amazonaws.com/efa": str(efa)}}}
+
+
+def _group(*nodes):
+    return [{"metadata": {"name": f"m-mn-0{'-' + str(i) if i else ''}"}, "spec": {"nodeName": n},
+             "status": {"containerStatuses": [{"name": "vllm", "ready": True}]}} for i, n in enumerate(nodes)]
+
+
+def test_the_multinode_check_needs_two_ready_pods_in_one_zone_with_efa(monkeypatch):
+    live = _Live(monkeypatch, {}, pods=_group("n1", "n2"), nodes={"n1": _node("z-b", 1), "n2": _node("z-b", 1)})
+    ok, detail = live.checks.chk_multinode_model(live.ctx)
+    assert ok, detail
+    name, args = live.deployed[0]
+    assert "--nodes" in args and args[args.index("--nodes") + 1] == "2"
+    assert args[args.index("--instance-type") + 1] == live.checks.MULTINODE_INSTANCE_TYPE
+    assert live.undeployed == [name]
+
+
+@pytest.mark.parametrize("pods, nodes, why", [
+    (_group("n1"), {"n1": _node("z-b", 1)}, "2 pods"),
+    (_group("n1", "n2"), {"n1": _node("z-a", 1), "n2": _node("z-b", 1)}, "one zone"),
+    (_group("n1", "n2"), {"n1": _node("z-b", 1), "n2": _node("z-b", 0)}, "EFA"),
+])
+def test_the_multinode_check_fails_on_a_wrong_group(monkeypatch, pods, nodes, why):
+    live = _Live(monkeypatch, {}, pods=pods, nodes=nodes)
+    ok, detail = live.checks.chk_multinode_model(live.ctx)
+    assert not ok and why in detail
+    assert live.undeployed, "the model is removed whatever happened"

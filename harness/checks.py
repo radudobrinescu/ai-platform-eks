@@ -55,6 +55,14 @@ GPU_SMOKE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 # tier refused with "already deployed" in both upgrade jobs of v2026.11.4's E2E.
 # Same architecture family (Qwen2ForCausalLM), similar size, own chat template.
 LLMD_SMOKE_MODEL = "Qwen/Qwen2-0.5B-Instruct"
+# Streamed from the S3 model cache (platformctl cache-model + streamFromCache):
+# small, ungated, one safetensors file, a chat template; not a model another
+# check deploys, so the two never share a name.
+STREAM_SMOKE_MODEL = "HuggingFaceTB/SmolLM2-360M-Instruct"
+# Served across two nodes (MultiNodeEndpoint): small, ungated, 12 attention
+# heads. g6.8xlarge is the cheapest GPU type with EFA (1x L4, 1 interface).
+MULTINODE_SMOKE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+MULTINODE_INSTANCE_TYPE = "g6.8xlarge"
 BEDROCK_SMOKE_MODEL = "nova-lite"
 BEDROCK_SMOKE_ALIAS = "e2e-smoke-nova-lite"
 BEDROCK_ATTR_ALIAS = "e2e-attr-nova-lite"
@@ -709,6 +717,89 @@ GPU_NODE_GONE_TIMEOUT = 900          # Karpenter removes an empty node after 5 m
 COLD_REQUEST_TIMEOUT = 900           # router hold (10 min) + answer; LiteLLM gives it 12 min
 
 
+def pod_log(ns: str, pod: str, container: str = "vllm") -> str:
+    return sh(["kubectl", "logs", "-n", ns, pod, "-c", container], check=False).stdout
+
+
+def _subject_has(c: Ctx, rel: str, text: str = "") -> bool:
+    try:
+        return text in c.subject.read(rel)
+    except OSError:
+        return False
+
+
+def _only_streaming(c: Ctx) -> str | None:
+    return None if _subject_has(c, "platform/config/kro/vllm-endpoint.yaml", "streamFromCache") else \
+        "the subject has no S3 streaming (streamFromCache)"
+
+
+def _only_multinode(c: Ctx) -> str | None:
+    return None if _subject_has(c, "platform/config/kro/multinode-endpoint.yaml") else \
+        "the subject has no MultiNodeEndpoint"
+
+
+def chk_streamed_model(c: Ctx):
+    """platformctl cache-model copies a small model into the S3 cache; new-model
+    then writes streamFromCache, vLLM loads the weights with the Run:ai Model
+    Streamer, and LiteLLM answers."""
+    name = model_name_from_id(STREAM_SMOKE_MODEL)
+    if c.subject.platformctl("cache-model", STREAM_SMOKE_MODEL) != 0:
+        return False, f"platformctl cache-model {STREAM_SMOKE_MODEL} failed"
+    created = deploy_model(c, name, STREAM_SMOKE_MODEL, "--tier", "vllm", "--users", "1", "--seq", "2048")
+    try:
+        rel = c.subject.find_model_file(name)
+        if not rel or "streamFromCache: true" not in c.subject.read(rel):
+            return False, f"new-model did not write streamFromCache for {name}, which is in the cache"
+        wait_endpoint_ready(c, "vllmendpoint", name)
+        pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l", f"app.kubernetes.io/name={name}").get("items", [])
+        logs = "".join(pod_log(NS_INFERENCE, p["metadata"]["name"]) for p in pods)
+        if "Runai Model Streamer" not in logs:
+            return False, f"{name} is Ready but the streamer did not load its weights (no Run:ai Model Streamer in its log)"
+        wait_alias(c, name, c.timeouts["bedrock"])
+        code, body = chat_via_service(c.litellm_key(), name)
+        return code == 200, (f"{name} cached, streamed from S3 and answered; chat HTTP {code}"
+                             + ("" if code == 200 else f": {body[:160]}"))
+    finally:
+        if created:
+            undeploy_model(c, name)
+
+
+def chk_multinode_model(c: Ctx):
+    """A small model across two EFA nodes (MultiNodeEndpoint): both pods of the
+    group ready, in one zone, each node advertising EFA, and LiteLLM answers
+    through the group's leader."""
+    name = model_name_from_id(MULTINODE_SMOKE_MODEL)
+    created = deploy_model(c, name, MULTINODE_SMOKE_MODEL, "--nodes", "2",
+                           "--instance-type", MULTINODE_INSTANCE_TYPE, "--seq", "2048")
+    try:
+        try:
+            wait_endpoint_ready(c, "multinodeendpoint", name)
+        except TimeoutError as e:
+            short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
+            return False, f"{e}" + (f"; the cloud had no {MULTINODE_INSTANCE_TYPE} capacity: {short}" if short else "")
+        pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
+                            f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
+        ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
+                                         for s in (p.get("status") or {}).get("containerStatuses") or [])]
+        if len(ready) != 2:
+            return False, f"{name}: {len(ready)} of 2 pods of the group ready"
+        nodes = [kubectl_json("get", "node", (p.get("spec") or {}).get("nodeName", "")) for p in ready]
+        zones = {((n.get("metadata") or {}).get("labels") or {}).get("topology.kubernetes.io/zone") for n in nodes}
+        if len(zones) != 1:
+            return False, f"{name}: the group spans zones {sorted(z or '?' for z in zones)}, not one zone"
+        efa = [int(((n.get("status") or {}).get("allocatable") or {}).get("vpc.amazonaws.com/efa", "0") or 0)
+               for n in nodes]
+        if min(efa) < 1:
+            return False, f"{name}: a node of the group advertises no EFA device (vpc.amazonaws.com/efa {efa})"
+        wait_alias(c, name, c.timeouts["bedrock"])
+        code, body = chat_via_service(c.litellm_key(), name)
+        return code == 200, (f"{name} on 2x {MULTINODE_INSTANCE_TYPE} in {zones.pop()}, EFA on both nodes; "
+                             f"chat HTTP {code}" + ("" if code == 200 else f": {body[:160]}"))
+    finally:
+        if created:
+            undeploy_model(c, name)
+
+
 def subject_scales_to_zero(c: Ctx) -> bool:
     try:
         return "scaleToZeroAfterSeconds" in c.subject.read("platform/config/kro/llmd-endpoint.yaml")
@@ -1194,6 +1285,8 @@ CHECKS: list[tuple[str, str, object, object]] = [
     ("gateway",   "sso-openwebui-chat-cost-attributed", chk_sso_cost_attribution,              None),
     ("gitops",    "argocd-ui-identity-center-redirect", chk_argocd_sso,                        _only_managed),
     ("inference", "vllmendpoint-gpu-chat",          chk_gpu_model_roundtrip, None),
+    ("inference", "vllmendpoint-streamed-from-s3",  chk_streamed_model,     _only_streaming),
+    ("inference", "multinodeendpoint-two-node-chat", chk_multinode_model,   _only_multinode),
     ("infra",     "karpenter-nodeclaim-ready",      chk_karpenter_nodeclaim, None),
     ("inference", "dcgm-gpu-metrics",               chk_dcgm_metrics,       None),
     ("inference", "autoscaling-scrape-targets-up",  chk_scrape_targets,     None),
