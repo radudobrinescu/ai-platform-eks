@@ -22,7 +22,7 @@ import yaml
 
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
-from recommend_instance.recipes import RECIPES, gpu_name
+from recommend_instance.recipes import gpu_name
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint", "multinode-endpoint")
@@ -146,10 +146,26 @@ class TestNewModel:
         code, out, err = new_model([], ergo(), STOCKHOLM)
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
-        assert spec["gpuNames"] == sorted({gpu_name(g) for g in RECIPES["ErgoForCausalLM"].layouts}) == ["b300", "h200"]
-        assert "instanceType" not in spec, "Karpenter still chooses the instance"
+        # One type: the recipe's flags depend on it (H200: Marlin; B300: DeepGEMM).
         best = re.search(r"(FITS[^:]*|✓[^:]*): (\S+)", out).group(2)
-        assert gpu_name(next(i.gpu for i in catalog.INSTANCES if i.name == best)) in spec["gpuNames"]
+        assert spec["gpuNames"] == [gpu_name(next(i.gpu for i in catalog.INSTANCES if i.name == best))] == ["h200"]
+        assert "instanceType" not in spec, "Karpenter still chooses the instance"
+
+    def test_the_layouts_flags_and_environment_come_with_it(self, new_model):
+        _, out, _ = new_model([], ergo(), STOCKHOLM)
+        spec = _manifest(out)["spec"]
+        extra = spec["extraArgs"]
+        assert extra[extra.index("--moe-backend") + 1] == "marlin", "Ergo's routing needs Marlin experts on H200"
+        assert extra[extra.index("--all2all-backend") + 1] == "allgather_reducescatter"
+        env = spec["extraEnv"]
+        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "1800" and env["NCCL_CUMEM_ENABLE"] == "1"
+        assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:"), "the recipe's own env stays"
+        assert "deep_gemm_mega_moe" not in extra, "not the B300 layout's"
+
+    def test_on_b300_its_own_flags(self, new_model):
+        _, out, _ = new_model(["--instance-type", "p6-b300.48xlarge"], ergo(), frozenset(i.name for i in catalog.INSTANCES))
+        extra = _manifest(out)["spec"]["extraArgs"]
+        assert extra[extra.index("--moe-backend") + 1] == "deep_gemm_mega_moe" and "marlin" not in extra
 
     def test_without_a_documented_type_here_any_type_that_fits_is_used_and_said(self, new_model):
         code, out, _ = new_model([], ergo(), PARIS)

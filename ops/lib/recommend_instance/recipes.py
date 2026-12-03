@@ -21,10 +21,13 @@ from typing import Mapping
 
 @dataclass(frozen=True)
 class Layout:
-    """Parallelism on one node: tensor parallel x data parallel = GPUs."""
+    """Parallelism on one node (tensor parallel x data parallel = GPUs), with
+    the flags and environment the recipe gives this GPU type."""
 
     tp: int
     dp: int = 1
+    extra_args: tuple[str, ...] = ()
+    env:        tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,9 +67,30 @@ _ERGO = Recipe(
     # forward compatibility needs these libraries at least as new as the driver.
     extra_env=(("LD_LIBRARY_PATH", "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:"
                                    "/usr/local/nvidia/lib"),),
+    # The presets h200_dep2_tp4 and b300_tp8, as the recipe page lists them
+    # (args, env; checked 2026-12-03). Not taken: the H200 preset's
+    # --data-parallel-size-local / --data-parallel-multi-port-external-lb, which
+    # serve one API server per DP rank behind vllm-router (see notes).
     layouts=MappingProxyType({
-        "H200 141GB": Layout(tp=4, dp=2),    # "attention TP4 and DP2, routed experts EP8 on Marlin"
-        "B300 288GB": Layout(tp=8),          # "attention TP8 and the routed experts EP8"
+        # "attention TP4 and DP2, routed experts EP8 on Marlin". Without
+        # --moe-backend marlin vLLM picks an MXFP4 MoE kernel Ergo's routing
+        # rejects ("needs DeepGEMM, Marlin or Triton experts", live 2026-12-03).
+        "H200 141GB": Layout(
+            tp=4, dp=2,
+            extra_args=("--moe-backend", "marlin", "--all2all-backend", "allgather_reducescatter",
+                        "--attention-backend", "FLASHINFER", "--max-num-seqs", "32"),
+            env=(("VLLM_USE_RUST_FRONTEND", "1"), ("VLLM_ENGINE_READY_TIMEOUT_S", "1800"),
+                 ("NCCL_CUMEM_ENABLE", "1"), ("VLLM_ALLREDUCE_USE_SYMM_MEM", "0"))),
+        # "attention TP8 and the routed experts EP8" on DeepGEMM MegaMoE.
+        "B300 288GB": Layout(
+            tp=8,
+            extra_args=("--moe-backend", "deep_gemm_mega_moe", "--attention-backend", "FLASHINFER",
+                        "--kv-cache-dtype", "fp8", "--kv-cache-dtype-skip-layers", "sliding_window",
+                        "--enable-batch-sharded-sampling", "--max-num-seqs", "64",
+                        "--max-num-batched-tokens", "8192"),
+            env=(("VLLM_USE_RUST_FRONTEND", "1"), ("VLLM_ENGINE_READY_TIMEOUT_S", "1800"),
+                 ("VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS", "2048"), ("VLLM_ENABLE_GEMM_RS", "1"),
+                 ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"))),
     }),
     notes=(
         "On H200 the guide runs one API server per data-parallel rank behind vllm-router; "
@@ -129,9 +153,29 @@ def flag_names(argv: list[str]) -> set[str]:
     return {a.split("=", 1)[0] for a in argv if a.startswith("--")}
 
 
-def recipe_extra_args(recipe: Recipe | None, user_flags: set[str]) -> list[str]:
-    """The recipe's raw flags (flag, value pairs) the user does not pass."""
+def _flag_groups(tokens: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """("--a", "1", "--switch", "--b", "x") -> [("--a", "1"), ("--switch",), ("--b", "x")]."""
+    groups: list[list[str]] = []
+    for tok in tokens:
+        if tok.startswith("--") or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    return [tuple(g) for g in groups]
+
+
+def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layout | None = None) -> list[str]:
+    """The recipe's raw flags, and its layout's, that the user does not pass."""
     if recipe is None:
         return []
-    pairs = zip(recipe.extra_args[0::2], recipe.extra_args[1::2])
-    return [tok for flag, value in pairs if flag not in user_flags for tok in (flag, value)]
+    tokens = recipe.extra_args + (layout.extra_args if layout else ())
+    return [t for g in _flag_groups(tokens) if g[0] not in user_flags for t in g]
+
+
+def recipe_env(recipe: Recipe | None, layout: Layout | None = None) -> tuple[tuple[str, str], ...]:
+    """The recipe's environment, then its layout's (a layout's value wins)."""
+    if recipe is None:
+        return ()
+    env = dict(recipe.extra_env)
+    env.update(dict(layout.env) if layout else {})
+    return tuple(env.items())
