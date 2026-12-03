@@ -8,7 +8,7 @@ spec:
   image: "vllm/vllm-openai:v0.34.0"   # set via --vllm-image
   nodes: 2              # one pod per node; pipeline parallel across them
   gpuCount: 1           # GPUs per node; tensor parallel inside a node
-  instanceType: g6.8xlarge   # every node of a group the same type
+  instanceType: g6e.8xlarge   # every node of a group the same type
   efaPerNode: 1         # all the type's EFA interfaces
   maxModelLen: 8192
   minVramPerGpuGiB: 3
