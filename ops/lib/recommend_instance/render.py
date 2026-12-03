@@ -13,7 +13,8 @@ from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_node
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .cache import extra_env_lines
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, layout_for, recipe_extra_args,
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
+                      recipe_extra_args,
                       recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
@@ -1208,8 +1209,11 @@ def build_endpoint_yaml(
 
     lines.append(f"  maxModelLen: {max_len}")
     lines.append(f"  minVramPerGpuGiB: {min_vram_gib}")
-    if getattr(args, "gpu_names", ()):
-        lines.append(f"  gpuNames: [{', '.join(args.gpu_names)}]   # the GPU types the model's recipe documents")
+    # The recipe's flags depend on the GPU type: the manifest keeps Karpenter
+    # on the type whose layout it carries (any instance of it, Spot or not).
+    chosen_gpu = gpu_name(inst.gpu) if inst is not None else ""
+    if chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
+        lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
     wm_override = getattr(args, "worker_memory", None)
     if wm_override:
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
@@ -1314,17 +1318,19 @@ def build_endpoint_yaml(
     # JSON-array values are expanded in order; other values stay literal.
     # The fields that make vLLM serve what was sized, unless the user passes
     # the same flag raw.
+    emitted: set[str] = set()
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
+            emitted.add(FIELD_FLAGS[fname])
+    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
     # The llm-d kinds have no extraEnv field (their CRDs would refuse it).
     if kind == "VLLMEndpoint":
-        lines += extra_env_lines(vram.weights_gb, recipe.extra_env if recipe else ())
+        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1364,9 +1370,9 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
               f"Documented for: {', '.join(recipe.layouts) or 'none'}.{C.RESET}")
-    if getattr(args, "gpu_names", ()):
-        print(f"{C.DIM}    GPU types: {', '.join(args.gpu_names)}, as documented; Karpenter chooses among them "
-              f"(gpuNames).{C.RESET}")
+    if gpu_name(chosen.instance.gpu) in getattr(args, "gpu_names", ()):
+        print(f"{C.DIM}    GPU type: {gpu_name(chosen.instance.gpu)}, the layout's (gpuNames); Karpenter picks "
+              f"the instance.{C.RESET}")
     if getattr(args, "gpu_note", ""):
         print(f"{C.YELLOW}    {args.gpu_note}{C.RESET}")
     for note in recipe.notes:
