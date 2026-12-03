@@ -1,0 +1,25 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: ergo
+  namespace: inference
+spec:
+  model: "Amazon-FMR/Ergo"
+  image: "vllm/vllm-openai:amazon-fmr-ergo"   # from the model's recipe
+  gpuCount: 8
+  tensorParallelSize: 4
+  dataParallelSize: 2   # from the model's recipe
+  expertParallel: true   # from the model's recipe
+  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
+  maxModelLen: 8192
+  minVramPerGpuGiB: 112
+  workerMemory: "588Gi"
+  # maxNumSeqs: 64
+  replicas: 1
+  toolCallParser: ergo   # from the model's recipe — enables tool calling; remove for chat-only
+  reasoningParser: ergo   # from the model's recipe
+  extraArgs:   # raw vLLM flags appended to `vllm serve`
+    - "--tool-strict-level"
+    - "function"
+  extraEnv:   # environment of the vLLM container
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"   # large weights: allow an hour to load (vLLM's default is 600 s)
