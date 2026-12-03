@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
-from .recipes import recipe_for
+from .recipes import EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, recipe_extra_args, recipe_for
 from .vram import VramEstimate
 
 MIN_NODES, MAX_NODES = 2, 4
@@ -66,18 +66,38 @@ def options(model: ModelSpec, vram: VramEstimate, *, prices: dict, safety_margin
 
 
 def check_request(args: argparse.Namespace) -> str | None:
-    """Why --nodes cannot be honoured as asked; None when it can."""
-    if not MIN_NODES <= args.nodes <= MAX_NODES:
-        return f"--nodes {args.nodes}: a model is served across {MIN_NODES} to {MAX_NODES} nodes"
+    """Why a group of nodes cannot be served as asked; None when it can.
+
+    Applies to --nodes and to the automatic fallback alike: a flag the
+    MultiNodeEndpoint cannot honour is refused, never dropped."""
+    nodes = getattr(args, "nodes", None)
+    asked = f"--nodes {nodes}" if nodes is not None else "this model needs several nodes, and"
+    if nodes is not None and not MIN_NODES <= nodes <= MAX_NODES:
+        return f"--nodes {nodes}: a model is served across {MIN_NODES} to {MAX_NODES} nodes"
     if args.tier not in ("auto", "vllm"):
-        return (f"--nodes and --tier {args.tier}: a multi-node model is served by vLLM itself "
+        return (f"{asked} --tier {args.tier}: a multi-node model is served by vLLM itself "
                 f"(MultiNodeEndpoint); the llm-d tiers run on one node per replica")
+    if getattr(args, "min_replicas", None) is not None:
+        return (f"{asked} --min-replicas: a multi-node model runs as one group with a fixed replica "
+                f"count and does not scale to zero (llm-d tier only, one node per replica)")
+    if getattr(args, "tp", None) is not None:
+        return (f"{asked} --tp {args.tp}: across nodes tensor parallelism is each node's GPU count "
+                f"and pipeline parallelism the node count; pick the GPUs with --instance-type instead")
     if args.instance_type:
         inst = next((i for i in INSTANCES if i.name == args.instance_type), None)
         if inst is not None and efa_interfaces(inst) == 0:
             return (f"--instance-type {args.instance_type} has no EFA: across nodes the model's pipeline "
                     f"stages talk over the network. Pick a type with EFA, e.g. g6.8xlarge or p5en.48xlarge.")
     return None
+
+
+def worker_memory(vram: VramEstimate, opt: MultiNodeOption, args: argparse.Namespace) -> str:
+    """The pod's memory request: --worker-memory, else this node's share of the weights + 8 GiB."""
+    override = getattr(args, "worker_memory", None)
+    if override:
+        from .render import _valid_quantity
+        return _valid_quantity(override, "--worker-memory")
+    return f"{max(16, math.ceil(vram.weights_gb / opt.nodes + 8))}Gi"
 
 
 def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
@@ -112,9 +132,11 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
         f"  maxModelLen: {args.seq}",
         f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
-        f'  workerMemory: "{max(16, math.ceil(vram.weights_gb / opt.nodes + 8))}Gi"',
+        f'  workerMemory: "{worker_memory(vram, opt, args)}"',
     ]
-    if recipe and recipe.expert_parallel:
+    extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
+    user_flags = flag_names(extra)
+    if recipe and recipe.expert_parallel and EXPERT_PARALLEL_FLAG not in user_flags:
         lines.append("  expertParallel: true   # from the model's recipe")
     if getattr(args, "stream_from_cache", False):
         lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
@@ -129,16 +151,12 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         parser = tool_call_parser_for(model.architecture)
     if parser:
         lines.append(f"  toolCallParser: {parser}")
-    if recipe and recipe.reasoning_parser:
+    if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:
         lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
-    extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
-        if FIELD_FLAGS[fname] not in extra:
+        if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    rec_extra = list(recipe.extra_args) if recipe else []
-    for i in range(0, len(rec_extra), 2):
-        if rec_extra[i] not in extra:
-            extra = [*extra, *rec_extra[i:i + 2]]
+    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
@@ -157,6 +175,9 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
           f"{opt.total_gpus}× {inst.gpu}, TP{inst.num_gpus} x PP{opt.nodes}, "
           f"{efa_interfaces(inst)} EFA interface(s) per node")
     print(f"    ${opt.price_usd_h:,.2f}/hr for the group  ·  ~{_fmt_monthly(opt.price_usd_h)}/month")
+    if opt.price_usd_h > args.max_price:
+        print(f"    {C.YELLOW}Note: exceeds --max-price ${args.max_price:.2f}/hr "
+              f"(no group of nodes holds the model for less).{C.RESET}")
     print(f"    Needs ~{vram.total_gb:,.0f} GiB ({vram.weights_gb:,.0f} GiB weights); "
           f"~{opt.per_node_gb:,.0f} GiB per node of {inst.total_vram_gb:,} GiB")
     if inst.needs_capacity_block:

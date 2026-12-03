@@ -195,10 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
     """Recommend (and with --deploy, commit) a MultiNodeEndpoint."""
-    if forced:
-        problem = multinode.check_request(args)
-        if problem:
-            sys.exit(f"error: {problem}")
+    problem = multinode.check_request(args)
+    if problem:
+        sys.exit(f"error: {problem}")
     found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
                               nodes=args.nodes, instance_type=args.instance_type)
     if not found:
@@ -208,7 +207,11 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
     opt = found[0]
     if args.json:
         import json
-        print(json.dumps({"model": args.model, "multinode": {
+        print(json.dumps({"model": args.model,
+                          "request": {"weight_quant": args.quant, "kv_quant": args.kv_quant, "seq_len": args.seq,
+                                      "deploy_problem": deploy_problem(model, args.quant, args.kv_quant)},
+                          "serving": {"tier": "vllm", "kind": "MultiNodeEndpoint", "min_replicas": None},
+                          "multinode": {
             "instance_type": opt.instance.name, "nodes": opt.nodes, "gpus": opt.total_gpus,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
             "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))

@@ -12,7 +12,8 @@ import sys
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .recipes import layout_for, recipe_for
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, layout_for, recipe_extra_args,
+                      recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -257,7 +258,11 @@ def _diagnose_no_fit(
     prices = prices or {}
     need = estimate_vram(model, args.quant, args.kv_quant, args.seq, args.batch, 1,
                          avg_context_len=args.avg_context).total_gb
-    offered = [i for i in INSTANCES if region_offers(i)] or list(INSTANCES)
+    offered = [i for i in INSTANCES if region_offers(i)]
+    if not offered:
+        print(f"\n  {C.YELLOW}{args.region} offers none of the catalog's GPU instance types. "
+              f"Pick another region (--region, or the environment's region in its tfvars).{C.RESET}")
+        return
     largest = max(offered, key=lambda i: i.vram_gb * i.num_gpus)
     largest_total = largest.vram_gb * largest.num_gpus
 
@@ -384,7 +389,8 @@ def _int4_savings_hint(
     where = "on the same GPU" if same_gpu else f"on {alt.instance.name} ({alt.instance.gpu})"
     return (f"{C.CYAN}--quant int4{C.RESET} fits {where} at "
             f"{C.BOLD}${alt.price_usd_h:.2f}/hr{C.RESET} — {save_pct:.0f}% cheaper "
-            f"(~{saved_mo}/mo saved){C.DIM}; ~1-2% quality loss on benchmarks{C.RESET}")
+            f"(~{saved_mo}/mo saved){C.DIM}; ~1-2% quality loss on benchmarks{C.RESET}"
+            f"  {C.YELLOW}(needs an int4 checkpoint of this model, e.g. AWQ/GPTQ){C.RESET}")
 
 
 HF_TOKEN_PLACEHOLDER = "<your-hf-token>"
@@ -1178,14 +1184,19 @@ def build_endpoint_yaml(
     # A recipe's documented layout for this GPU type, when it fills the node
     # the recommender picked (and needs no pipeline parallelism).
     inst = getattr(best, "instance", None)
-    layout = (layout_for(recipe, inst.gpu, best.total_gpus)
+    layout = (layout_for(recipe, inst.gpu, best.total_gpus, getattr(args, "tp", None))
               if recipe and inst is not None and best.pp_degree == 1 else None)
     tp = layout.tp if layout else best.tp_degree
     if tp > 1:
         lines.append(f"  tensorParallelSize: {tp}")
     if layout and layout.dp > 1:
         lines.append(f"  dataParallelSize: {layout.dp}   # from the model's recipe")
-    if recipe and recipe.expert_parallel:
+    # Flags the user passes raw win over the fields that would emit them.
+    extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
+    user_flags = flag_names(extra)
+    # Expert parallelism spreads experts over GPUs: meaningless on one GPU.
+    if (recipe and recipe.expert_parallel and best.total_gpus > 1
+            and EXPERT_PARALLEL_FLAG not in user_flags):
         lines.append("  expertParallel: true   # from the model's recipe")
     if getattr(args, "stream_from_cache", False):
         lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
@@ -1294,22 +1305,17 @@ def build_endpoint_yaml(
         origin = f"auto-detected from {model.architecture}"
     if parser:
         lines.append(f"  toolCallParser: {parser}   # {origin} — enables tool calling; remove for chat-only")
-    if recipe and recipe.reasoning_parser:
+    if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:
         lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
 
     # extraArgs: raw --extra-arg tokens appended verbatim to `vllm serve`.
     # JSON-array values are expanded in order; other values stay literal.
-    extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     # The fields that make vLLM serve what was sized, unless the user passes
     # the same flag raw.
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
-        if FIELD_FLAGS[fname] not in extra:
+        if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    # The recipe's own flags, unless the user passes them.
-    rec_extra = list(recipe.extra_args) if recipe else []
-    for i in range(0, len(rec_extra), 2):
-        if rec_extra[i] not in extra:
-            extra = [*extra, *rec_extra[i:i + 2]]
+    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
@@ -1331,7 +1337,7 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
 
 
 def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommendation] | None,
-                  C: type) -> None:
+                  C: type, args: argparse.Namespace | None = None) -> None:
     """Which recipe was applied, where it comes from, and what it leaves out."""
     recipe = recipe_for(model.architecture)
     if recipe is None:
@@ -1344,7 +1350,7 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
                if recipe.tool_call_parser or recipe.reasoning_parser else "",
                " ".join(recipe.extra_args)]
     print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
-    layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus)
+    layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus, getattr(args, "tp", None))
               if chosen.pp_degree == 1 else None)
     if layout is not None:
         dp = f" x DP{layout.dp}" if layout.dp > 1 else ""
@@ -1370,7 +1376,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     if problem:
         print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
-    _print_recipe(model, best, scaling, C)
+    _print_recipe(model, best, scaling, C, args)
     chosen = scaling[0].option if scaling else best
     if dedicated_nodepool(chosen.instance) == "gpu-large":
         print(f"{C.DIM}  node pool: gpu-large ({chosen.instance.name}) — local NVMe as scratch for the weights; "
@@ -1467,6 +1473,8 @@ def print_json(
             "kv_quant":     args.kv_quant,
             "seq_len":      args.seq,
             "batch_size":   args.batch,
+            # Set when the sizing is a what-if this checkpoint cannot be served as.
+            "deploy_problem": deploy_problem(model, args.quant, args.kv_quant),
             "users":        args.users,
             "tp_pin":       args.tp,
             "region":       args.region,

@@ -63,9 +63,10 @@ def resolve_offerings(region: str, refresh: bool, verbose: bool, client=None) ->
                 LocationType="region",
                 Filters=[{"Name": "instance-type", "Values": names[start:start + 20]}])
             offered |= {o["InstanceType"] for o in resp.get("InstanceTypeOfferings") or []}
-    except Exception as e:  # noqa: BLE001 — unknown is safe: nothing is left out
-        if verbose:
-            print(f"  ! could not read the instance types {region} offers: {e}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 — unknown: nothing is left out, and the user is told
+        detail = f": {e}" if verbose else " (--verbose for why)"
+        print(f"  ! could not read which instance types {region} offers{detail}; the recommendation "
+              f"may name a type the region lacks (needs ec2:DescribeInstanceTypeOfferings).", file=sys.stderr)
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

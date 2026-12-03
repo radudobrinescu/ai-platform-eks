@@ -1096,10 +1096,9 @@ cmd_new_model() {
       version="$(tfvar_kubernetes_version "$env")"
       [ -z "$version" ] || export PLATFORM_KUBERNETES_VERSION="$version"
     fi
-    if [ -z "${PLATFORM_MODEL_CACHE_BUCKET:-}" ]; then
-      bucket="$(model_cache_bucket "$env")"
-      [ -z "$bucket" ] || export PLATFORM_MODEL_CACHE_BUCKET="$bucket"
-    fi
+    # The env's own bucket wins over one left in the shell by another env.
+    bucket="$(model_cache_bucket "$env")"
+    [ -z "$bucket" ] || export PLATFORM_MODEL_CACHE_BUCKET="$bucket"
   fi
   exec python3 "${LIB_DIR}/recommend-instance.py" "$@"
 }

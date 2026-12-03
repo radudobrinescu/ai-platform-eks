@@ -63,6 +63,10 @@ _ERGO = Recipe(
     ),
 )
 
+# The vLLM flags the recipe's endpoint fields turn into.
+EXPERT_PARALLEL_FLAG = "--enable-expert-parallel"
+REASONING_PARSER_FLAG = "--reasoning-parser"
+
 RECIPES: Mapping[str, Recipe] = MappingProxyType({r.architecture: r for r in (_ERGO,)})
 
 
@@ -70,9 +74,25 @@ def recipe_for(architecture: str) -> Recipe | None:
     return RECIPES.get(architecture)
 
 
-def layout_for(recipe: Recipe, gpu: str, total_gpus: int) -> Layout | None:
-    """The recipe's layout for `gpu`, when it fills exactly `total_gpus`."""
+def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = None) -> Layout | None:
+    """The recipe's layout for `gpu`, when it fills exactly `total_gpus` and
+    agrees with an explicit --tp (an explicit flag wins over the recipe)."""
     layout = recipe.layouts.get(gpu)
     if layout is None or layout.tp * layout.dp != total_gpus:
         return None
+    if tp_pin is not None and layout.tp != tp_pin:
+        return None
     return layout
+
+
+def flag_names(argv: list[str]) -> set[str]:
+    """The vLLM flags named in raw arguments: `--a=1` and `--a 1` both name --a."""
+    return {a.split("=", 1)[0] for a in argv if a.startswith("--")}
+
+
+def recipe_extra_args(recipe: Recipe | None, user_flags: set[str]) -> list[str]:
+    """The recipe's raw flags (flag, value pairs) the user does not pass."""
+    if recipe is None:
+        return []
+    pairs = zip(recipe.extra_args[0::2], recipe.extra_args[1::2])
+    return [tok for flag, value in pairs if flag not in user_flags for tok in (flag, value)]

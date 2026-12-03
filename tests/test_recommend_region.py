@@ -145,6 +145,9 @@ class TestOfferings:
         assert pricing.resolve_offerings("eu-north-1", refresh=False, verbose=False,
                                          client=_EC2(names=["p5.48xlarge"])) == {"p5.48xlarge"}
 
-    def test_the_cli_is_isolated_from_aws_in_every_test(self):
-        # tests/conftest.py stubs it, so no other test reaches EC2 by accident.
-        assert cli.resolve_offerings("eu-central-1", False, False) is None
+    def test_the_cli_reads_the_list_through_pricing(self):
+        # tests/conftest.py replaces cli.resolve_offerings so no test reaches EC2;
+        # this checks that the replaced name is the one main() uses.
+        import inspect
+        assert "resolve_offerings(args.region" in inspect.getsource(cli.main)
+        assert pricing.resolve_offerings is not cli.resolve_offerings, "conftest's stub is in place"
