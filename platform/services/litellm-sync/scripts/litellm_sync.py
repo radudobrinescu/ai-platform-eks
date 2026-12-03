@@ -74,6 +74,7 @@ from sync_params import (  # noqa: F401 - re-exported: tests and readers find th
     KIND_NAME,
     KINDS,
     SERVING_GROUP,
+    SERVING_KINDS,
     _litellm_params_for,
     _model_alias,
     _params_drifted,

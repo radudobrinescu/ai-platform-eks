@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "argocd/bootstrap"
 REPO = "https://example.com/org/workloads.git"
 MODEL_KINDS = {("kro.run", "VLLMEndpoint"), ("kro.run", "LLMDEndpoint"),
-               ("kro.run", "LLMDDisaggEndpoint"), ("bedrock.ai-platform", "BedrockModel")}
+               ("kro.run", "LLMDDisaggEndpoint"), ("kro.run", "MultiNodeEndpoint"),
+               ("bedrock.ai-platform", "BedrockModel")}
 
 
 def _docs(name: str) -> list[dict]:

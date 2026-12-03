@@ -184,7 +184,9 @@ def watch_loop(agent: Agent, label: str, conn_factory: Callable, lister: Callabl
 # (plural, kind, rule): endpoints in `inference`.
 ENDPOINTS = (("vllmendpoints", "VLLMEndpoint", triggers.stuck_vllm),
              ("llmdendpoints", "LLMDEndpoint", triggers.stuck_llmd),
-             ("llmddisaggendpoints", "LLMDDisaggEndpoint", triggers.stuck_llmd))
+             ("llmddisaggendpoints", "LLMDDisaggEndpoint", triggers.stuck_llmd),
+             # Ready like a VLLMEndpoint: status.ready once a group serves.
+             ("multinodeendpoints", "MultiNodeEndpoint", triggers.stuck_vllm))
 
 
 def _list(custom, namespace: str, plural: str) -> list[dict]:
