@@ -13,6 +13,7 @@ from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
+from .recipes import recipe_for, restrict_to_documented
 from .recommend import find_options
 from .render import print_human, print_json
 from .scaling import (
@@ -200,6 +201,10 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
         sys.exit(f"error: {problem}")
     found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
                               nodes=args.nodes, instance_type=args.instance_type)
+    args.gpu_names, args.gpu_note = (), ""
+    if not args.instance_type:
+        found, args.gpu_names, args.gpu_note = restrict_to_documented(
+            recipe_for(model.architecture or ""), found, lambda o: o.instance.gpu)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
@@ -354,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
         kv_q=args.kv_quant,
         users=1,
     )
+    # A model with a recipe runs on the GPU types it documents (Karpenter then
+    # chooses among them); an explicit --instance-type wins.
+    args.gpu_names, args.gpu_note = (), ""
+    if not args.instance_type:
+        opts, args.gpu_names, args.gpu_note = restrict_to_documented(
+            recipe_for(model.architecture or ""), opts, lambda o: o.instance.gpu)
     best  = opts[0] if opts else None
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:

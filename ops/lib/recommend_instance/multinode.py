@@ -133,6 +133,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
         f"  maxModelLen: {args.seq}",
         f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
+        *([f"  gpuNames: [{', '.join(args.gpu_names)}]   # the GPU types the model's recipe documents"]
+          if getattr(args, "gpu_names", ()) else []),
         f'  workerMemory: "{worker_memory(vram, opt, args)}"',
     ]
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
@@ -190,6 +192,11 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
               f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "
               f"region with a single node that holds it (./platformctl capacity <type>).{C.RESET}")
+    if getattr(args, "gpu_names", ()):
+        print(f"    {C.DIM}GPU types: {', '.join(args.gpu_names)}, as the model's recipe documents; Karpenter "
+              f"chooses among them (gpuNames).{C.RESET}")
+    if getattr(args, "gpu_note", ""):
+        print(f"    {C.YELLOW}{args.gpu_note}{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":

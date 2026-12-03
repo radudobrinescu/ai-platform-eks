@@ -97,6 +97,33 @@ def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = N
     return layout
 
 
+def gpu_name(catalog_gpu: str) -> str:
+    """Karpenter's karpenter.k8s.aws/instance-gpu-name for a catalog GPU label:
+    EC2's GPU name, lower case ("H200 141GB" -> "h200", "B300 288GB" -> "b300")."""
+    return catalog_gpu.split()[0].lower()
+
+
+def documented_gpus(recipe: "Recipe | None") -> tuple[str, ...]:
+    """The GPU types (Karpenter names) the recipe documents a layout for."""
+    return tuple(sorted({gpu_name(g) for g in recipe.layouts})) if recipe else ()
+
+
+def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, tuple[str, ...], str]:
+    """(options on the recipe's GPU types, those types for the manifest, a note).
+
+    A recipe that documents GPU types keeps the recommendation, and Karpenter,
+    on them. When none of them fits or is offered, every fitting type stays,
+    the manifest sets no gpuNames, and the note says so."""
+    names = documented_gpus(recipe)
+    if not names or not options:
+        return options, (), ""
+    kept = [o for o in options if gpu_name(gpu_of(o)) in names]
+    if kept:
+        return kept, names, ""
+    return options, (), (f"none of the GPU types the model's recipe documents ({', '.join(names)}) fits here or "
+                         f"is offered in this region: any type that fits is used, untested for this model.")
+
+
 def flag_names(argv: list[str]) -> set[str]:
     """The vLLM flags named in raw arguments: `--a=1` and `--a 1` both name --a."""
     return {a.split("=", 1)[0] for a in argv if a.startswith("--")}

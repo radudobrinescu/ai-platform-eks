@@ -1208,6 +1208,8 @@ def build_endpoint_yaml(
 
     lines.append(f"  maxModelLen: {max_len}")
     lines.append(f"  minVramPerGpuGiB: {min_vram_gib}")
+    if getattr(args, "gpu_names", ()):
+        lines.append(f"  gpuNames: [{', '.join(args.gpu_names)}]   # the GPU types the model's recipe documents")
     wm_override = getattr(args, "worker_memory", None)
     if wm_override:
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
@@ -1362,6 +1364,11 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
               f"Documented for: {', '.join(recipe.layouts) or 'none'}.{C.RESET}")
+    if getattr(args, "gpu_names", ()):
+        print(f"{C.DIM}    GPU types: {', '.join(args.gpu_names)}, as documented; Karpenter chooses among them "
+              f"(gpuNames).{C.RESET}")
+    if getattr(args, "gpu_note", ""):
+        print(f"{C.YELLOW}    {args.gpu_note}{C.RESET}")
     for note in recipe.notes:
         print(f"{C.DIM}    note: {note}{C.RESET}")
 
