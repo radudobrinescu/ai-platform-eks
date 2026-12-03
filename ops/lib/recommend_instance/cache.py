@@ -19,6 +19,21 @@ WEIGHTS_ROOT = "weights"
 # A model this large (GiB of weights) is worth streaming; new-model says how to
 # cache it when it is not.
 STREAM_ADVICE_MIN_GIB = 100
+# vLLM's front end waits VLLM_ENGINE_READY_TIMEOUT_S (default 600) for its
+# engine processes, which load the weights first. A model this large can take
+# longer, and then the container restarts and loads again, forever (Ergo,
+# 626 GB, live on 2026-12-03). new-model gives it an hour.
+ENGINE_READY_TIMEOUT_ENV = "VLLM_ENGINE_READY_TIMEOUT_S"
+ENGINE_READY_TIMEOUT_S = 3600
+
+
+def engine_env_lines(weights_gb: float) -> list[str]:
+    """The manifest's extraEnv block for a model of `weights_gb`, or none."""
+    if weights_gb < STREAM_ADVICE_MIN_GIB:
+        return []
+    return ["  extraEnv:   # environment of the vLLM container",
+            f'    {ENGINE_READY_TIMEOUT_ENV}: "{ENGINE_READY_TIMEOUT_S}"   '
+            f"# large weights: allow an hour to load (vLLM's default is 600 s)"]
 
 
 def weights_prefix(model_id: str) -> str:

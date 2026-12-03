@@ -202,7 +202,7 @@ spec:
                       + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                       + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                       + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
-                      + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] : [])
+                      + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
                       + schema.spec.?extraArgs.orValue([])}
                     env:
                       - name: HF_TOKEN
@@ -340,7 +340,7 @@ spec:
                       + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                       + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                       + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
-                      + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] : [])
+                      + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
                       + ["--headless"]
                       + schema.spec.?extraArgs.orValue([])}
                     env:
