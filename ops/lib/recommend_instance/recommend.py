@@ -10,12 +10,12 @@ from .catalog import (
     INSTANCES,
     TIME_SLICE_REPLICAS,
     TP_DEGREES,
-    WEIGHT_BYTES,
     Instance,
     _quant_compat_warning,
     nodepool_refusal,
 )
 from .model import ModelSpec
+from .precision import weight_bytes
 from .throughput import per_user_tok_s, single_stream_decode_tok_s
 
 
@@ -277,9 +277,7 @@ def find_options(
         # and daemonsets (~4 GiB). Use a 4 GiB safety buffer above the
         # workerMemory request.
         if model is not None:
-            weights_gb_for_check = (
-                model.params * WEIGHT_BYTES[weight_q] / (1024 ** 3)
-            )
+            weights_gb_for_check = weight_bytes(model, weight_q) / (1024 ** 3)
             required_worker_mem_gib = max(8, math.ceil(weights_gb_for_check + 4))
             host_mem_required_gib = required_worker_mem_gib + 4   # K8s + system overhead
             if inst.mem_gb < host_mem_required_gib:
