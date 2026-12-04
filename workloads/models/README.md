@@ -1,4 +1,4 @@
-# Models — self-service deployment
+# Models — deployment
 
 Deploy a model with GitOps: add a `VLLMEndpoint` YAML and `git push`. ArgoCD
 (the `workloads-models` ApplicationSet) discovers it, and the platform provisions
@@ -49,7 +49,7 @@ team's budget and quota. Argo CD limits what a commit can create (model kinds in
 platform separates two people who can commit to the same directory. If you need
 that, use your git host's review rules (branch protection, required reviewers).
 
-## Bedrock — self-service enrollment (no GPUs)
+## Bedrock — enrollment (no GPUs)
 
 Amazon Bedrock models are enrolled with `./platformctl new-model --source bedrock
 <model> --deploy`, which commits a `BedrockModel` CR (no GPUs, no serving pod) and

@@ -1,4 +1,4 @@
-"""Self-service Amazon Bedrock model enrollment for `platformctl new-model
+"""Amazon Bedrock model enrollment for `platformctl new-model
 --source bedrock`.
 
 Unlike the GPU serving path there is nothing to size or schedule: a Bedrock model

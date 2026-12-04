@@ -465,7 +465,7 @@ resource "kubernetes_secret" "argocd_cluster" {
 # templates are the platform + workloads ApplicationSets. This is the ONLY ArgoCD
 # Application rendered by Terraform; it passes the repo URL(s) down as Helm values
 # so every ApplicationSet inherits them. Forking the platform = set
-# var.gitops_repo_url in tfvars — ONE place. (Optionally point self-service
+# var.gitops_repo_url in tfvars — ONE place. (Optionally point the
 # workloads at a separate repo with var.gitops_workloads_repo_url.)
 ################################################################################
 resource "kubectl_manifest" "argocd_bootstrap" {
