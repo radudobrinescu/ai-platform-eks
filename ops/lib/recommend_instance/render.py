@@ -12,7 +12,9 @@ import sys
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, layout_for, recipe_extra_args,
+from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
+                      recipe_extra_args,
                       recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
@@ -186,7 +188,7 @@ def _explain_recommendation(
         util_pct = 100.0 * anchor.per_gpu_need_gb / anchor.instance.vram_gb
         if anchor.single_stream_tok_s > 0:
             if args.users > 1:
-                actual_pu = per_user_tok_s(anchor.single_stream_tok_s, args.users)
+                actual_pu = per_user_tok_s(anchor.single_stream_tok_s, args.users, anchor.moe)
                 parts.append(
                     f"At {args.users} concurrent users, each user gets "
                     f"~{actual_pu:.0f} tok/s "
@@ -503,7 +505,7 @@ def print_human(
               f"{best.instance.vram_gb} GB ({util_pct:.0f}%){C.RESET}  "
               f"— {best.headroom_gb:.1f} GB headroom")
         if best.single_stream_tok_s > 0:
-            actual_per_user = per_user_tok_s(best.single_stream_tok_s, args.users)
+            actual_per_user = per_user_tok_s(best.single_stream_tok_s, args.users, best.moe)
             per_user_label = (
                 f"~{actual_per_user:.0f} tok/s/user @ {args.users} concurrent"
                 if args.users > 1 else
@@ -627,7 +629,7 @@ def print_human(
             useful: list[Option] = []
             best_tok_s_so_far = 0.0
             for o in within_budget:
-                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users)
+                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.moe)
                 if o_tok_s > best_tok_s_so_far or o is best:
                     useful.append(o)
                     best_tok_s_so_far = max(best_tok_s_so_far, o_tok_s)
@@ -675,7 +677,7 @@ def print_human(
 def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str = "") -> None:
     strategy = o.parallelism_label or "1 GPU"
     usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users):.0f}"
+    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.moe):.0f}"
               if o.single_stream_tok_s > 0 else "?")
     price  = f"${o.price_usd_h:.2f}"
     month  = _fmt_monthly(o.price_usd_h)
@@ -1207,6 +1209,11 @@ def build_endpoint_yaml(
 
     lines.append(f"  maxModelLen: {max_len}")
     lines.append(f"  minVramPerGpuGiB: {min_vram_gib}")
+    # The recipe's flags depend on the GPU type: the manifest keeps Karpenter
+    # on the type whose layout it carries (any instance of it, Spot or not).
+    chosen_gpu = gpu_name(inst.gpu) if inst is not None else ""
+    if chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
+        lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
     wm_override = getattr(args, "worker_memory", None)
     if wm_override:
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
@@ -1270,6 +1277,12 @@ def build_endpoint_yaml(
             lines.append(f"  instanceType: {args.instance_type}   # pinned via --instance-type")
         lines.append(f"  # maxNumSeqs: {max_num_seqs}")
         lines.append(f"  replicas: {min_replicas}")
+        # One replica holding a whole large GPU node, or large weights: on an
+        # update, stop the old pod before starting the new one, so a second node
+        # is never launched (and billed) for the length of a load.
+        whole_node = inst is not None and inst.num_gpus >= 8 and best.total_gpus == inst.num_gpus
+        if min_replicas == 1 and (whole_node or vram.weights_gb >= STREAM_ADVICE_MIN_GIB):
+            lines.append("  surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first")
         # The hf-cache emptyDir stages the full checkpoint (HF download or S3
         # cache sync) — the RGD default is 100Gi, so oversize it explicitly for
         # big models (weights + 15% for tokenizer/config/partial-download slack).
@@ -1311,14 +1324,19 @@ def build_endpoint_yaml(
     # JSON-array values are expanded in order; other values stay literal.
     # The fields that make vLLM serve what was sized, unless the user passes
     # the same flag raw.
+    emitted: set[str] = set()
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
+            emitted.add(FIELD_FLAGS[fname])
+    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
+    # The llm-d kinds have no extraEnv field (their CRDs would refuse it).
+    if kind == "VLLMEndpoint":
+        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1358,6 +1376,11 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
               f"Documented for: {', '.join(recipe.layouts) or 'none'}.{C.RESET}")
+    if gpu_name(chosen.instance.gpu) in getattr(args, "gpu_names", ()):
+        print(f"{C.DIM}    GPU type: {gpu_name(chosen.instance.gpu)}, the layout's (gpuNames); Karpenter picks "
+              f"the instance.{C.RESET}")
+    if getattr(args, "gpu_note", ""):
+        print(f"{C.YELLOW}    {args.gpu_note}{C.RESET}")
     for note in recipe.notes:
         print(f"{C.DIM}    note: {note}{C.RESET}")
 

@@ -17,10 +17,12 @@ import math
 import sys
 from dataclasses import dataclass
 
+from .cache import extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
-from .recipes import EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, recipe_extra_args, recipe_for
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
+                      recipe_extra_args, recipe_for)
 from .vram import VramEstimate
 
 MIN_NODES, MAX_NODES = 2, 4
@@ -132,6 +134,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
         f"  maxModelLen: {args.seq}",
         f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
+        *([f"  gpuNames: [{gpu_name(inst.gpu)}]   # a GPU type the model's recipe documents"]
+          if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()) else []),
         f'  workerMemory: "{worker_memory(vram, opt, args)}"',
     ]
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
@@ -156,10 +160,15 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
+    # A recipe layout's flags and environment are its GPU type's (the MoE kernel
+    # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
+    # one node does, though the group's parallelism is its own.
+    gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
+    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout))
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
@@ -188,6 +197,11 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
               f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "
               f"region with a single node that holds it (./platformctl capacity <type>).{C.RESET}")
+    if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()):
+        print(f"    {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
+              f"Karpenter picks the instance.{C.RESET}")
+    if getattr(args, "gpu_note", ""):
+        print(f"    {C.YELLOW}{args.gpu_note}{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":

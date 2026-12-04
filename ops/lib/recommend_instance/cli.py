@@ -13,7 +13,8 @@ from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
-from .recommend import find_options
+from .recipes import recipe_for, restrict_to_documented
+from .recommend import apply_recipe_layouts, find_options
 from .render import print_human, print_json
 from .scaling import (
     DEFAULT_TARGET_TOK_S,
@@ -200,6 +201,10 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
         sys.exit(f"error: {problem}")
     found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
                               nodes=args.nodes, instance_type=args.instance_type)
+    args.gpu_names, args.gpu_note = (), ""
+    if not args.instance_type:
+        found, args.gpu_names, args.gpu_note = restrict_to_documented(
+            recipe_for(model.architecture or ""), found, lambda o: o.instance.gpu)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
@@ -354,6 +359,15 @@ def main(argv: list[str] | None = None) -> int:
         kv_q=args.kv_quant,
         users=1,
     )
+    # A model with a recipe runs on the GPU types it documents (Karpenter then
+    # chooses among them); an explicit --instance-type wins.
+    args.gpu_names, args.gpu_note = (), ""
+    if not args.instance_type:
+        opts, args.gpu_names, args.gpu_note = restrict_to_documented(
+            recipe_for(model.architecture or ""), opts, lambda o: o.instance.gpu)
+    # The throughput of the layout the manifest will carry, not of plain TP.
+    opts = apply_recipe_layouts(opts, recipe_for(model.architecture or ""), model, args.quant, args.kv_quant,
+                                args.users, args.tp)
     best  = opts[0] if opts else None
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:
@@ -408,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         # SLO check: does the best instance meet the tok/s target at this load?
         if args.target_tok_s > 0:
             slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.target_tok_s, effective_cap,
+                best.single_stream_tok_s, args.target_tok_s, effective_cap, best.moe,
             )
             effective_cap = min(effective_cap, slo_cap)
 

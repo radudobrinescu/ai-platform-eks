@@ -126,7 +126,8 @@ class TestRawFlagsReplaceFields:
     def test_the_recipes_raw_flag_yields_to_the_users_in_either_form(self, new_model):
         _, out, _ = new_model(["--instance-type", "p5en.48xlarge", "--extra-arg=--tool-strict-level=all"], ergo())
         extra = _manifest(out)["spec"]["extraArgs"]
-        assert extra == ["--tool-strict-level=all"]
+        assert extra[0] == "--tool-strict-level=all"
+        assert "--tool-strict-level" not in extra and "function" not in extra, "the recipe's own yields"
 
     def test_expert_parallel_is_not_set_on_one_gpu(self):
         from recommend_instance.render import build_endpoint_yaml

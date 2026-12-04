@@ -21,10 +21,13 @@ from typing import Mapping
 
 @dataclass(frozen=True)
 class Layout:
-    """Parallelism on one node: tensor parallel x data parallel = GPUs."""
+    """Parallelism on one node (tensor parallel x data parallel = GPUs), with
+    the flags and environment the recipe gives this GPU type."""
 
     tp: int
     dp: int = 1
+    extra_args: tuple[str, ...] = ()
+    env:        tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ class Recipe:
     tool_call_parser: str = ""
     reasoning_parser: str = ""
     extra_args:       tuple[str, ...] = ()
+    extra_env:        tuple[tuple[str, str], ...] = ()          # the vLLM container's environment (extraEnv)
     layouts:          Mapping[str, Layout] = field(default_factory=dict)   # by catalog GPU label
     notes:            tuple[str, ...] = ()
 
@@ -52,9 +56,41 @@ _ERGO = Recipe(
     tool_call_parser="ergo",
     reasoning_parser="ergo",
     extra_args=("--tool-strict-level", "function"),
+    # The image's vLLM kernels are built with CUDA 13.2. On a node whose NVIDIA
+    # driver is older (Bottlerocket 1.70 ships 580.178, CUDA 13.0, for B200),
+    # their PTX cannot be compiled: "the provided PTX was compiled with an
+    # unsupported toolchain", in the MXFP4 Marlin repack, at the end of the
+    # weight load (live on 2026-12-03). The image ships NVIDIA's forward
+    # compatibility libraries (user-mode driver 595.58.03, CUDA 13.2, with its
+    # PTX JIT compiler) in /usr/local/cuda/compat; cuInit succeeds with them on
+    # that node. Put them first. Remove once the nodes' driver is 595 or newer:
+    # forward compatibility needs these libraries at least as new as the driver.
+    extra_env=(("LD_LIBRARY_PATH", "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:"
+                                   "/usr/local/nvidia/lib"),),
+    # The presets h200_dep2_tp4 and b300_tp8, as the recipe page lists them
+    # (args, env; checked 2026-12-03). Not taken: the H200 preset's
+    # --data-parallel-size-local / --data-parallel-multi-port-external-lb, which
+    # serve one API server per DP rank behind vllm-router (see notes).
     layouts=MappingProxyType({
-        "H200 141GB": Layout(tp=4, dp=2),    # "attention TP4 and DP2, routed experts EP8 on Marlin"
-        "B300 288GB": Layout(tp=8),          # "attention TP8 and the routed experts EP8"
+        # "attention TP4 and DP2, routed experts EP8 on Marlin". Without
+        # --moe-backend marlin vLLM picks an MXFP4 MoE kernel Ergo's routing
+        # rejects ("needs DeepGEMM, Marlin or Triton experts", live 2026-12-03).
+        "H200 141GB": Layout(
+            tp=4, dp=2,
+            extra_args=("--moe-backend", "marlin", "--all2all-backend", "allgather_reducescatter",
+                        "--attention-backend", "FLASHINFER", "--max-num-seqs", "32"),
+            env=(("VLLM_USE_RUST_FRONTEND", "1"), ("VLLM_ENGINE_READY_TIMEOUT_S", "1800"),
+                 ("NCCL_CUMEM_ENABLE", "1"), ("VLLM_ALLREDUCE_USE_SYMM_MEM", "0"))),
+        # "attention TP8 and the routed experts EP8" on DeepGEMM MegaMoE.
+        "B300 288GB": Layout(
+            tp=8,
+            extra_args=("--moe-backend", "deep_gemm_mega_moe", "--attention-backend", "FLASHINFER",
+                        "--kv-cache-dtype", "fp8", "--kv-cache-dtype-skip-layers", "sliding_window",
+                        "--enable-batch-sharded-sampling", "--max-num-seqs", "64",
+                        "--max-num-batched-tokens", "8192"),
+            env=(("VLLM_USE_RUST_FRONTEND", "1"), ("VLLM_ENGINE_READY_TIMEOUT_S", "1800"),
+                 ("VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS", "2048"), ("VLLM_ENABLE_GEMM_RS", "1"),
+                 ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"))),
     }),
     notes=(
         "On H200 the guide runs one API server per data-parallel rank behind vllm-router; "
@@ -85,14 +121,61 @@ def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = N
     return layout
 
 
+def gpu_name(catalog_gpu: str) -> str:
+    """Karpenter's karpenter.k8s.aws/instance-gpu-name for a catalog GPU label:
+    EC2's GPU name, lower case ("H200 141GB" -> "h200", "B300 288GB" -> "b300")."""
+    return catalog_gpu.split()[0].lower()
+
+
+def documented_gpus(recipe: "Recipe | None") -> tuple[str, ...]:
+    """The GPU types (Karpenter names) the recipe documents a layout for."""
+    return tuple(sorted({gpu_name(g) for g in recipe.layouts})) if recipe else ()
+
+
+def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, tuple[str, ...], str]:
+    """(options on the recipe's GPU types, those types for the manifest, a note).
+
+    A recipe that documents GPU types keeps the recommendation, and Karpenter,
+    on them. When none of them fits or is offered, every fitting type stays,
+    the manifest sets no gpuNames, and the note says so."""
+    names = documented_gpus(recipe)
+    if not names or not options:
+        return options, (), ""
+    kept = [o for o in options if gpu_name(gpu_of(o)) in names]
+    if kept:
+        return kept, names, ""
+    return options, (), (f"none of the GPU types the model's recipe documents ({', '.join(names)}) fits here or "
+                         f"is offered in this region: any type that fits is used, untested for this model.")
+
+
 def flag_names(argv: list[str]) -> set[str]:
     """The vLLM flags named in raw arguments: `--a=1` and `--a 1` both name --a."""
     return {a.split("=", 1)[0] for a in argv if a.startswith("--")}
 
 
-def recipe_extra_args(recipe: Recipe | None, user_flags: set[str]) -> list[str]:
-    """The recipe's raw flags (flag, value pairs) the user does not pass."""
+def _flag_groups(tokens: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """("--a", "1", "--switch", "--b", "x") -> [("--a", "1"), ("--switch",), ("--b", "x")]."""
+    groups: list[list[str]] = []
+    for tok in tokens:
+        if tok.startswith("--") or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    return [tuple(g) for g in groups]
+
+
+def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layout | None = None) -> list[str]:
+    """The recipe's raw flags, and its layout's, that the user does not pass."""
     if recipe is None:
         return []
-    pairs = zip(recipe.extra_args[0::2], recipe.extra_args[1::2])
-    return [tok for flag, value in pairs if flag not in user_flags for tok in (flag, value)]
+    tokens = recipe.extra_args + (layout.extra_args if layout else ())
+    return [t for g in _flag_groups(tokens) if g[0] not in user_flags for t in g]
+
+
+def recipe_env(recipe: Recipe | None, layout: Layout | None = None) -> tuple[tuple[str, str], ...]:
+    """The recipe's environment, then its layout's (a layout's value wins)."""
+    if recipe is None:
+        return ()
+    env = dict(recipe.extra_env)
+    env.update(dict(layout.env) if layout else {})
+    return tuple(env.items())

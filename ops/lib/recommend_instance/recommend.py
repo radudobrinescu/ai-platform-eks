@@ -17,7 +17,7 @@ from .catalog import (
 from .catalog import region_offers
 from .model import ModelSpec
 from .precision import weight_bytes
-from .throughput import per_user_tok_s, single_stream_decode_tok_s
+from .throughput import MoeProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s
 
 
 # --------------------------------------------------------------------------- #
@@ -46,6 +46,10 @@ class Option:
     # static us-east-1 price.
     no_regional_price:  bool = False
     notes:              list[str] = field(default_factory=list)
+    # MoE models: how per-user speed falls with load (throughput.MoeProfile).
+    moe:                MoeProfile | None = None
+    # A recipe layout's data parallelism (1 = none): engines of tp_degree GPUs.
+    dp_degree:          int = 1
 
     @property
     def total_gpus(self) -> int:
@@ -333,7 +337,7 @@ def find_options(
                 shared_mode=False, kv_q=kv_q,
                 tp_degree=tp, pp_degree=pp,
             )
-            per_user_at_users = per_user_tok_s(single_stream, max(1, users))
+            per_user_at_users = per_user_tok_s(single_stream, max(1, users), moe_profile(model))
 
         # PR 4: quant ↔ hardware compatibility check.
         quant_warn = _quant_compat_warning(inst, weight_q, kv_q)
@@ -341,6 +345,7 @@ def find_options(
             notes.append(f"⚠ {quant_warn}")
 
         options.append(Option(
+            moe=moe_profile(model),
             instance=inst,
             tp_degree=tp,
             pp_degree=pp,
@@ -359,3 +364,27 @@ def find_options(
 
     options.sort(key=lambda o: o.sort_key)
     return options
+
+
+def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
+                         users: int, tp_pin: int | None = None) -> list[Option]:
+    """Options as the manifest serves them when the model's recipe gives their
+    GPU type a layout: one engine of `tp` GPUs per data-parallel rank. A single
+    stream runs on one engine, so it gets that engine's bandwidth, not the
+    node's (Ergo on 8x H200, TP4 x DP2: TP8 overstated it about 1.7x)."""
+    from dataclasses import replace
+
+    from .recipes import layout_for
+    out = []
+    for o in opts:
+        layout = (layout_for(recipe, o.instance.gpu, o.total_gpus, tp_pin)
+                  if recipe and o.pp_degree == 1 else None)
+        if layout is None or layout.dp == 1 and layout.tp == o.tp_degree:
+            out.append(o)
+            continue
+        ss = single_stream_decode_tok_s(o.instance, model, weight_q, layout.tp, shared_mode=False, kv_q=kv_q,
+                                        tp_degree=layout.tp, pp_degree=1)
+        moe = moe_profile(model, dp=layout.dp)
+        out.append(replace(o, single_stream_tok_s=ss, moe=moe, dp_degree=layout.dp,
+                           per_user_tok_s_at_users=per_user_tok_s(ss, max(1, users), moe)))
+    return out

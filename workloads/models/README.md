@@ -74,8 +74,16 @@ For model families the platform has a **recipe** for, `new-model` applies what t
 model's own serving guide states and prints its source: the serving image when no
 vLLM release supports the architecture yet (`image`), expert parallelism, the tool
 and reasoning parsers, extra flags, and the layout per GPU type
-(`tensorParallelSize`, `dataParallelSize`). Recipes live in
+(`tensorParallelSize`, `dataParallelSize`, with the flags and environment that GPU
+type needs, such as the MoE kernel). Recipes live in
 `ops/lib/recommend_instance/recipes.py`, each with the date it was checked.
+
+A recipe's flags depend on the GPU type, so a model with a recipe runs on the GPU
+type of the layout `new-model` chose: the manifest sets `gpuNames` (for example
+`[h200]`), and Karpenter picks the instance among those GPUs, Spot or on demand.
+When none of the recipe's GPU types fits or is offered in the region, every type
+that fits stays possible and `new-model` says the layout is untested. An explicit
+`--instance-type` wins; a model without a recipe has no `gpuNames`.
 
 To give one model another serving image, pass `--vllm-image <image>` (written as
 `image` in the manifest). The platform's own image stays the default for every
@@ -98,8 +106,16 @@ Face publishes, and marks the copy complete only when every file is verified. A
 rerun keeps what is already there. Its Job runs under its own service account,
 which may write that prefix and nothing else; the model pods can only read it.
 With `streamFromCache: true`, vLLM's Run:ai Model Streamer reads the weights from
-S3 straight into GPU memory, without staging them on disk. `new-model` sets the
-field when the model is in the cache (`--no-stream` keeps the download).
+S3 straight into GPU memory, without staging them on disk, each GPU its own part
+of the files (distributed streaming). `new-model` sets the field when the model
+is in the cache (`--no-stream` keeps the download). The cluster's private subnets
+reach S3 through a gateway endpoint, so the weights never pass a NAT gateway.
+
+A model with 100 GiB or more of weights gets an hour to start
+(`VLLM_ENGINE_READY_TIMEOUT_S` in `extraEnv`; vLLM's default of 600 s restarts a
+model that loads for longer). One that holds a whole GPU node is updated without
+a surge (`surgeOnUpdate: false`): the old pod stops before the new one starts, so
+an update never runs, and bills, a second node.
 
 The largest GPU instances (p5, p5e, p5en, p6-b200, p6-b300) are launched by
 their own node pool, `gpu-large`, whose scratch space is the instance's local
@@ -113,6 +129,23 @@ volume size. These instances usually come through EC2 Capacity Blocks:
 It lists the offerings cheapest first, marks those in a zone where the cluster
 has no subnet, and prints the purchase command and the tfvar
 (`gpu_capacity_reservation_ids`) to set afterwards.
+
+## A model across several nodes (MultiNodeEndpoint)
+
+A model larger than any single node in the region is served by a group of 2 to 4
+identical nodes: tensor parallel over a node's GPUs, pipeline parallel over the
+nodes, with the nodes' traffic over EFA. `new-model` chooses this on its own when
+no single instance type holds the model, and writes a `MultiNodeEndpoint`; ask for
+it with `--nodes N`:
+
+```bash
+./platformctl new-model Qwen/Qwen2.5-1.5B-Instruct --nodes 2 --instance-type g6.8xlarge
+```
+
+The group runs as a LeaderWorkerSet (the `lws` platform app) on EFA-capable
+types (the `efa-device-plugin` app). Every node of a group is the same type, so
+the manifest pins `instanceType`. A model whose recipe documents no multi-node
+layout gets a warning: tensor x pipeline parallel across nodes is untested for it.
 
 ## Tool / function calling
 

@@ -39,6 +39,7 @@ The custom resources **are** the self-service interface:
 | **`VLLMEndpoint`** | Serve a model on vLLM - the simple default: one model, one pod, one instance (any Hugging Face model ID) |
 | **`LLMDEndpoint`** | Serve a model on the llm-d scale tier - KV-cache/load/prefix-aware routing across replicas (the `inference-gateway` substrate ships on every cluster; no toggle) |
 | **`LLMDDisaggEndpoint`** | Serve on the llm-d scale + performance tier - independently autoscaled prefill/decode pools (same llm-d substrate; no toggle) |
+| **`MultiNodeEndpoint`** | Serve a model too large for one node across 2-4 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` picks it on its own, or `--nodes N`) |
 | **`BedrockModel`** | Enroll a managed Amazon Bedrock model - no GPUs, no serving pod (`platformctl new-model --source bedrock`); litellm-sync registers it on the same `/v1` API |
 | **`AITeam`** | Onboard a team: namespace, RBAC, budget, rate limits, scoped API key |
 
@@ -167,7 +168,10 @@ to record accurate per-token pricing. Remove it later with
 #        tensor-parallelism needs;
 #      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools;
 #      - scaffolds the matching endpoint CRD - VLLMEndpoint, or an LLMDEndpoint /
-#        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected);
+#        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected),
+#        or a MultiNodeEndpoint when no single node holds the model;
+#      - applies the model's recipe (image, parsers, layout and flags per GPU
+#        type) and streams a model in the S3 cache (./platformctl cache-model);
 #      - with --deploy: writes it to workloads/models/inference/<name>.yaml
 #        (llm-d tiers: workloads/scale-models/<name>.yaml), then git commits +
 #        pushes and nudges ArgoCD to sync.
@@ -446,7 +450,7 @@ starts the same way (`<cluster-name>2`); those are not leftovers.
 argocd/bootstrap/   ApplicationSets (platform services + self-service workloads)
 platform/
   config/           BedrockModel CRD (bedrockmodel-crd.yaml) - Bedrock enrollment
-  config/kro/       VLLMEndpoint · LLMDEndpoint · LLMDDisaggEndpoint · AITeam (the API)
+  config/kro/       VLLMEndpoint · LLMDEndpoint · LLMDDisaggEndpoint · MultiNodeEndpoint · AITeam (the API)
   services/         litellm, litellm-sync, open-webui, langfuse, langfuse-clickhouse,
                     gpu-operator, cluster-dashboard (+ Platform Health Agent),
                     inference-gateway

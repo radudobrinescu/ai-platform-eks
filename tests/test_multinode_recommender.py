@@ -162,3 +162,18 @@ class TestWeights:
     def test_a_small_checkpoint_gets_no_disk_warning(self, new_model):
         _, out, _ = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], qwen_small())
         assert "gpu_node_volume_size_gib" not in out
+
+
+def test_a_large_group_gets_an_hour_to_start(new_model):
+    from recommend_instance import cache
+    _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
+    env = _manifest(out)["spec"]["extraEnv"]
+    assert env[cache.ENGINE_READY_TIMEOUT_ENV] == str(cache.ENGINE_READY_TIMEOUT_S)
+
+
+def test_the_recipes_environment_goes_into_the_manifest(new_model):
+    # Ergo's image needs CUDA forward compatibility on a node whose driver is
+    # older than its CUDA 13.2 (live on B200 with driver 580, 2026-12-03).
+    _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
+    env = _manifest(out)["spec"]["extraEnv"]
+    assert env["LD_LIBRARY_PATH"].split(":")[0] == "/usr/local/cuda/compat"

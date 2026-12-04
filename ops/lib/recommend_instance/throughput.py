@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from .catalog import (
     TIME_SLICE_REPLICAS,
@@ -191,7 +192,41 @@ def single_stream_decode_tok_s(
     return base
 
 
-def per_user_tok_s(single_stream: float, concurrency: int) -> float:
+# MoE under load. Each token reads its own top-k experts, so a batch of B tokens
+# on one engine reads the experts the batch touches together, and per-user
+# speed falls as that set grows. With independent routing a batch touches a
+# fraction 1 - (1 - k/E)^B of the experts. Tokens of one prompt share experts,
+# so the batch behaves like a smaller one: B_eff = min(B, 2.5 * sqrt(B)).
+# Calibrated on Amazon-FMR/Ergo (256 experts, top-8, MXFP4) on 8x H200,
+# TP4 x DP2, 2026-12-03: per-user tok/s at 8 / 32 / 64 users measured 0.72 /
+# 0.49 / 0.39 of a single stream; this gives 0.70 / 0.46 / 0.39 (the
+# independent-routing formula alone 0.70 / 0.36 / 0.26). One measurement:
+# refine with more MoE models.
+MOE_EFFECTIVE_BATCH_SCALE = 2.5
+
+
+@dataclass(frozen=True)
+class MoeProfile:
+    active_ratio:     float          # experts per token / experts
+    non_expert_share: float = 0.15   # as _active_param_bytes
+    dp:               int = 1        # data-parallel engines the users spread over
+
+
+def moe_profile(model: ModelSpec | None, dp: int = 1) -> MoeProfile | None:
+    if model is None or not (model.is_moe and model.num_experts > 0 and model.active_experts > 0):
+        return None
+    return MoeProfile(model.active_experts / model.num_experts, dp=max(1, dp))
+
+
+def _moe_load_ratio(moe: MoeProfile, per_engine: int) -> float:
+    """Per-user speed at `per_engine` concurrent tokens, as a share of one."""
+    b_eff = min(per_engine, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(per_engine))
+    touched = 1.0 - (1.0 - moe.active_ratio) ** b_eff
+    s = moe.non_expert_share
+    return (s + (1 - s) * moe.active_ratio) / (s + (1 - s) * touched)
+
+
+def per_user_tok_s(single_stream: float, concurrency: int, moe: MoeProfile | None = None) -> float:
     """Decay per-user decode tok/s with concurrency.
 
     Below SATURATION_BATCH, per-user throughput is **flat** — vLLM's continuous
@@ -208,6 +243,9 @@ def per_user_tok_s(single_stream: float, concurrency: int) -> float:
     """
     if concurrency <= 1 or single_stream <= 0:
         return single_stream
-    if concurrency <= SATURATION_BATCH:
-        return single_stream                           # truly flat below sat
-    return single_stream / math.sqrt(concurrency / SATURATION_BATCH)
+    per_engine = math.ceil(concurrency / moe.dp) if moe else concurrency
+    dense = (single_stream if per_engine <= SATURATION_BATCH
+             else single_stream / math.sqrt(per_engine / SATURATION_BATCH))
+    if moe is None:
+        return dense
+    return min(dense, single_stream * _moe_load_ratio(moe, per_engine))

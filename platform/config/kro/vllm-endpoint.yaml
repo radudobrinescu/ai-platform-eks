@@ -31,6 +31,11 @@ spec:
       pipelineParallelSize: "integer | default=1"
       shared:               "boolean | default=false"
       replicas:             "integer | default=1"
+      # On an update, start the new pod before stopping the old one (true, the
+      # Kubernetes default), or stop the old one first (false). false is for a
+      # model that holds a whole GPU node: a surge would launch, and bill, a
+      # second one for the length of a load. new-model sets it for those.
+      surgeOnUpdate:        "boolean | default=true"
       # Pin the exact EC2 instance type (e.g. "g6.2xlarge"). Empty (default) =
       # let Karpenter pick cheapest-fit from the gpu-inference NodePool. Set it
       # to OVERRIDE the recommender and stop Karpenter falling back to a larger,
@@ -44,6 +49,9 @@ spec:
       workerCpu:            "string  | default=4"
       maxModelLen:          "integer | default=8192"
       minVramPerGpuGiB:     "integer | default=0"
+      # GPU types (EC2 GPU name, lower case, e.g. h200, b300) the model may run on;
+      # empty = any type that fits. new-model sets it from the model's recipe.
+      gpuNames: "[]string"
       # Kept as it is for compatibility; it never takes effect on a cluster
       # Terraform built, where the platform's own image (platform-config) wins.
       # Existing models carry an earlier release's default in it. To give one
@@ -73,6 +81,9 @@ spec:
       # Load the weights from the platform's S3 cache, streamed straight into GPU
       # memory by vLLM's Run:ai Model Streamer, instead of downloading them to the
       # node's disk. The model must be in the cache first: platformctl cache-model.
+      # Distributed streaming: each GPU reads its own part of the files and the
+      # GPUs share them, instead of every GPU reading the whole checkpoint (8
+      # GPUs read a 626 GB checkpoint eight times without it, ~5 TB).
       # Ignored on a cluster without a model cache bucket.
       streamFromCache:      "boolean | default=false"
       # Extra environment variables for the vLLM container (e.g. day-0 model
@@ -145,6 +156,12 @@ spec:
             ai-platform/serving-mode: vllm
         spec:
           replicas: ${schema.spec.replicas}
+          # The default (25% / 25%), or no surge: old pod down, then the new up.
+          strategy:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: '${schema.spec.surgeOnUpdate ? "25%" : "0%"}'
+              maxUnavailable: '${schema.spec.surgeOnUpdate ? "25%" : "100%"}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}
@@ -176,11 +193,11 @@ spec:
                 nodeAffinity:
                   requiredDuringSchedulingIgnoredDuringExecution:
                     nodeSelectorTerms:
-                      - matchExpressions:
-                          - key: karpenter.k8s.aws/instance-gpu-memory
-                            operator: Gt
-                            values:
-                              - "${string(schema.spec.minVramPerGpuGiB > 0 ? ((schema.spec.minVramPerGpuGiB - 1) * 1024) - 1 : 0)}"
+                      # The per-GPU memory floor, and the GPU types the model's recipe documents
+                      # (spec.gpuNames, Karpenter's instance-gpu-name, e.g. h200): when set,
+                      # Karpenter chooses among those types only. Built in CEL so a model
+                      # without gpuNames renders exactly the one expression it had.
+                      - matchExpressions: '${[{"key": "karpenter.k8s.aws/instance-gpu-memory", "operator": "Gt", "values": [string(schema.spec.minVramPerGpuGiB > 0 ? ((schema.spec.minVramPerGpuGiB - 1) * 1024) - 1 : 0)]}] + (size(schema.spec.?gpuNames.orValue([])) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-name", "operator": "In", "values": schema.spec.?gpuNames.orValue([])}] : [])}'
               initContainers:
                 - name: hf-cache-download
                   image: peakcom/s5cmd:v2.3.0
@@ -234,7 +251,7 @@ spec:
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
-                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] : [])
+                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
                     + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN

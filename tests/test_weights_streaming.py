@@ -35,7 +35,10 @@ STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 BUCKET = 'platformConfig.data.?modelCacheBucket.orValue("")'
 STREAMING = f'schema.spec.streamFromCache && {BUCKET} != ""'
 MODEL_PATH_EXPR = f'({STREAMING} ? "s3://" + {BUCKET} + "/weights/" + schema.spec.model : schema.spec.model)'
-LOAD_FORMAT_PIECE = f'+ ({STREAMING} ? ["--load-format", "runai_streamer"] : [])'
+# Distributed streaming: every GPU reads only its part of the files (without
+# it 8 GPUs read a 626 GB checkpoint 8 times, live on 2026-12-03).
+LOAD_FORMAT_PIECE = (f'+ ({STREAMING} ? ["--load-format", "runai_streamer", '
+                     f'"--model-loader-extra-config", \'{{"distributed":true}}\'] : [])')
 
 
 def _containers(text: str) -> list[dict]:
@@ -65,6 +68,7 @@ class TestServingTiers:
             assert args.startswith("${[" + MODEL_PATH_EXPR + ",")
             assert '"--served-model-name", schema.spec.model' in args, "callers keep using the model id"
             assert LOAD_FORMAT_PIECE in args
+            assert '\'{"distributed":true}\'' in args, "each GPU streams only its part"
 
     @pytest.mark.parametrize("name", RGDS)
     def test_a_model_that_does_not_stream_gets_the_same_flags_as_before(self, name):
@@ -231,3 +235,22 @@ def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "BUCKET=dev-123-model-cache" in r.stdout
+
+
+class TestEngineStartTimeout:
+    """vLLM's front end waits VLLM_ENGINE_READY_TIMEOUT_S (600 s) for its engine
+    processes, which load the weights first; a large model loading longer
+    restarted forever (Ergo, live on 2026-12-03)."""
+
+    def test_a_large_model_gets_an_hour(self, new_model):
+        spec = _manifest(new_model([], big(), cached=True)[1])["spec"]
+        assert spec["extraEnv"] == {cache.ENGINE_READY_TIMEOUT_ENV: str(cache.ENGINE_READY_TIMEOUT_S)}
+
+    def test_a_small_model_keeps_vllms_default(self, new_model):
+        assert "extraEnv" not in _manifest(new_model([], small(), cached=False)[1])["spec"]
+
+    def test_the_llm_d_kinds_get_no_field_they_lack(self, new_model):
+        m = _manifest(new_model(["--tier", "llm-d"], big(), cached=True)[1])
+        assert m["kind"] == "LLMDEndpoint" and "extraEnv" not in m["spec"]
+        text = (ROOT / "platform/config/kro/llmd-endpoint.yaml").read_text(encoding="utf-8")
+        assert "extraEnv" not in text
