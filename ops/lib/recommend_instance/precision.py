@@ -66,6 +66,10 @@ def deploy_problem(model: ModelSpec, weight_q: str, kv_q: str) -> str | None:
                 f"unquantized checkpoint to {weight_q} while loading, so the node sized for it would run "
                 f"out of memory. Deploy a pre-quantized checkpoint of the model in {weight_q} instead, or "
                 f"use --quant fp8, which vLLM applies while loading.")
+    if weight_q == "fp32" and not model.checkpoint_quant_method:
+        return (f"--quant fp32 is a what-if for {model.model_id}: vLLM serves an unquantized checkpoint "
+                f"in the dtype it is stored in (usually bf16), so the node sized for fp32 is twice as large "
+                f"as needed. Drop --quant to size it as served.")
     if kv_q not in KV_CACHE_FLAGS:
         return (f"--kv-quant {kv_q} is a what-if: vLLM has no {kv_q} KV cache. Use --kv-quant fp8 or fp16.")
     return None

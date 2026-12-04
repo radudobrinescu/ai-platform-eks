@@ -22,3 +22,43 @@ for rel in (
     p = os.path.join(REPO_ROOT, rel)
     if p not in sys.path:
         sys.path.insert(0, p)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_ec2_offerings(monkeypatch):
+    """new-model reads the region's instance-type offerings from EC2. No test
+    may reach AWS by accident: every test starts with "unknown" (None) and the
+    region filter off; a test that wants a region list sets its own."""
+    try:
+        from recommend_instance import catalog, cli
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(cli, "resolve_offerings", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(catalog, "_REGION_OFFERINGS", None, raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_git_push(monkeypatch):
+    """--deploy / --undeploy end in `git commit` + `git push` of the working
+    tree: run by a test, that commits a fixture model to the real branch and
+    ArgoCD deploys it (2026-12-03: a test's org/llama launched a GPU node).
+    No test may reach it; a test that reaches it fails."""
+    try:
+        from recommend_instance import gitops
+    except ImportError:
+        yield
+        return
+
+    def refuse(*_a, **_k):
+        pytest.fail("a test reached --deploy/--undeploy (writes workloads/, git commit + push)")
+
+    # deploy_model writes the manifest before it commits: stop it at the door.
+    # A test that checks one of them stubs it itself (its stub wins).
+    for name in ("deploy_model", "undeploy_model", "_git_commit_push"):
+        monkeypatch.setattr(gitops, name, refuse)
+    yield

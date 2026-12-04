@@ -42,7 +42,7 @@ rules:
     resources: ["pods/log"]
     verbs: ["get"]
   - apiGroups: ["kro.run"]
-    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints"]
+    resources: ["vllmendpoints", "llmdendpoints", "llmddisaggendpoints", "multinodeendpoints"]
     verbs: ["list", "watch"]
   # Bedrock models enrolled via `platformctl new-model --source bedrock` are
   # BedrockModel CRs (not litellm-config entries) — list them for the model views.

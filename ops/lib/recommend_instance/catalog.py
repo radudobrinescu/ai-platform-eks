@@ -187,6 +187,11 @@ INSTANCES: list[Instance] = [
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
     Instance("g6.4xlarge",    "L4",         1, 24,  16,  64,  1.323,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
+    # g6.8xlarge: the cheapest GPU type with EFA (EC2 DescribeInstanceTypes,
+    # 2026-12-03: 1x L4, 32 vCPU, 128 GiB, 1 EFA interface; $2.0144/h in
+    # us-east-1). Used for multi-node serving of small models (the E2E).
+    Instance("g6.8xlarge",    "L4",         1, 24,  32, 128,  2.0144,
+             hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
     Instance("g6.12xlarge",   "L4",         4, 24,  48, 192,  4.602,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
     Instance("g6.48xlarge",   "L4",         8, 24, 192, 768, 13.350,
@@ -268,6 +273,41 @@ INSTANCES: list[Instance] = [
              has_nvlink=True, hbm_bandwidth_tb_s=8.00, compute_capability="10.0",
              arch_family="Blackwell", needs_capacity_block=True),
 ]
+
+
+# EFA interfaces per instance type (EC2 DescribeInstanceTypes,
+# NetworkInfo.EfaInfo.MaximumEfaInterfaces, 2026-12-03). A type missing here
+# has no EFA. A MultiNodeEndpoint requests this many per node (efaPerNode).
+EFA_INTERFACES = {
+    "g4dn.12xlarge": 1, "g5.12xlarge": 1, "g5.48xlarge": 1,
+    "g6.8xlarge": 1, "g6.12xlarge": 1, "g6.48xlarge": 1,
+    "g6e.12xlarge": 1, "g6e.48xlarge": 4,
+    "g7.8xlarge": 1, "g7.12xlarge": 1, "g7.24xlarge": 1, "g7.48xlarge": 2,
+    "g7e.8xlarge": 1, "g7e.12xlarge": 1, "g7e.24xlarge": 2, "g7e.48xlarge": 4,
+    "p4d.24xlarge": 4, "p4de.24xlarge": 4,
+    "p5.48xlarge": 32, "p5e.48xlarge": 32, "p5en.48xlarge": 16,
+    "p6-b200.48xlarge": 8, "p6-b300.48xlarge": 16,
+}
+
+
+# The instance types the region in use offers (EC2 DescribeInstanceTypeOfferings),
+# set once per run by the CLI; None = unknown, nothing is left out. Every
+# candidate search consults region_offers().
+_REGION_OFFERINGS: frozenset[str] | None = None
+
+
+def set_region_offerings(names: frozenset[str] | None) -> None:
+    global _REGION_OFFERINGS
+    _REGION_OFFERINGS = frozenset(names) if names is not None else None
+
+
+def region_offers(inst: Instance) -> bool:
+    """False only when the region's list is known and lacks `inst`."""
+    return _REGION_OFFERINGS is None or inst.name in _REGION_OFFERINGS
+
+
+def efa_interfaces(inst: Instance) -> int:
+    return EFA_INTERFACES.get(inst.name, 0)
 
 
 def dedicated_nodepool(inst: Instance) -> str:

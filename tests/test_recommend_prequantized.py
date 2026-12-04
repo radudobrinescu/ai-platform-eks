@@ -177,10 +177,17 @@ class TestAPreQuantizedCheckpointIsSizedAsStored:
 
     def test_when_it_does_not_fit_no_quantization_is_suggested(self, new_model):
         huge = ergo()
-        huge.checkpoint_bytes = 3_000 * 10 ** 9       # larger than any node
+        huge.checkpoint_bytes = 30_000 * 10 ** 9      # larger than any group of nodes
         code, out, _ = new_model([], huge)
         assert "No catalog instance fits" in out
         assert "--quant" not in out.split("No catalog instance fits", 1)[1]
+
+    def test_a_group_of_nodes_offers_no_quantization_either(self, new_model):
+        large = ergo()
+        large.checkpoint_bytes = 3_000 * 10 ** 9      # larger than one node, not than a group
+        code, out, err = new_model([], large)
+        assert code == 0, out + err
+        assert "MULTI-NODE" in out and "--quant" not in out
 
     def test_an_unknown_format_needs_a_quant_flag(self, new_model):
         spec = llama()
@@ -219,7 +226,7 @@ class TestTheManifestCarriesWhatWasSized:
     @pytest.mark.parametrize("quant", ["int4", "awq4", "gptq4", "nf4", "int8", "mxfp4"])
     def test_and_is_never_deployed(self, new_model, quant, monkeypatch):
         from recommend_instance import gitops
-        monkeypatch.setattr(gitops, "deploy", lambda *a, **k: pytest.fail("deployed"), raising=False)
+        monkeypatch.setattr(gitops, "deploy_model", lambda *a, **k: pytest.fail("deployed"))
         code, _, err = new_model(["--quant", quant, "--deploy", "--yes"], llama())
         assert code == 1
         assert "pre-quantized checkpoint" in err
@@ -231,14 +238,17 @@ class TestTheManifestCarriesWhatWasSized:
 
 class TestWhatWouldFit:
     def test_an_unquantized_model_is_offered_fp8_first_which_deploys(self, new_model):
+        # Too large for one node at bf16: a group of nodes is recommended, and
+        # the single-node alternatives are listed next to it.
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=1100))
-        tail = out.split("What would fit:", 1)[1]
+        assert "MULTI-NODE" in out
+        tail = out.split("Or on one node:", 1)[1]
         first = next(ln for ln in tail.splitlines() if "✓" in ln)
         assert "--quant fp8" in first
 
     def test_int4_is_marked_as_needing_an_int4_checkpoint(self, new_model):
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=3000))
-        tail = out.split("No catalog instance fits", 1)[1]
+        tail = out.split("Or on one node:", 1)[1] if "Or on one node:" in out else out.split("No catalog instance fits", 1)[1]
         for line in tail.splitlines():
             if "--quant int4" in line and "✓" in line:
                 assert "int4 checkpoint" in line, line

@@ -302,7 +302,7 @@ _force_delete_stranded_pods() {
 
 _strip_teardown_finalizers() {
   local env="$1" kind r
-  for kind in ingress targetgroupbindings.elbv2.k8s.aws vllmendpoints.kro.run llmdendpoints.kro.run llmddisaggendpoints.kro.run aiteams.kro.run bedrockmodels.bedrock.ai-platform scaledobjects.keda.sh scaledjobs.keda.sh; do
+  for kind in ingress targetgroupbindings.elbv2.k8s.aws vllmendpoints.kro.run llmdendpoints.kro.run llmddisaggendpoints.kro.run multinodeendpoints.kro.run aiteams.kro.run bedrockmodels.bedrock.ai-platform scaledobjects.keda.sh scaledjobs.keda.sh; do
     for r in $(kubectl --context "$env" get "$kind" -A \
         -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null); do
       [ -n "$r" ] || continue
@@ -600,7 +600,7 @@ _predown_drain() {
   log "Draining in-cluster resources so their controllers release AWS resources (ALB, etc.)…"
   kubectl --context "$env" delete applicationset --all -n argocd --wait=false >/dev/null 2>&1 || true
   kubectl --context "$env" delete application --all -n argocd --wait=false >/dev/null 2>&1 || true
-  kubectl --context "$env" delete vllmendpoints,llmdendpoints,llmddisaggendpoints,aiteams,bedrockmodels --all -A --wait=false >/dev/null 2>&1 || true
+  kubectl --context "$env" delete vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints,aiteams,bedrockmodels --all -A --wait=false >/dev/null 2>&1 || true
   kubectl --context "$env" delete ingress --all -A --wait=false >/dev/null 2>&1 || true
   # Deterministically remove the controller-managed ALB(s) too (best-effort here;
   # the teardown watchdog in cmd_down keeps doing this in a loop to beat the
@@ -698,7 +698,7 @@ cmd_status() {
   kubectl get pods -n "$NS_PLATFORM" 2>/dev/null || true
   echo
   log "Serving endpoints (all namespaces)"
-  kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,bedrockmodels -A 2>/dev/null || echo "  (none deployed)"
+  kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints,bedrockmodels -A 2>/dev/null || echo "  (none deployed)"
 
   echo
   _status_access
@@ -1089,14 +1089,16 @@ cmd_new_model() {
   # Its model cache bucket tells whether the weights can be streamed from S3.
   local env version bucket
   if env="$(resolve_env "" 2>/dev/null)"; then
+    # The env's region, not the shell's: prices, Bedrock model ids and the
+    # check that the kubectl context is the env's cluster all depend on it.
+    pin_region "$env"
     if [ -z "${PLATFORM_KUBERNETES_VERSION:-}" ]; then
       version="$(tfvar_kubernetes_version "$env")"
       [ -z "$version" ] || export PLATFORM_KUBERNETES_VERSION="$version"
     fi
-    if [ -z "${PLATFORM_MODEL_CACHE_BUCKET:-}" ]; then
-      bucket="$(model_cache_bucket "$env")"
-      [ -z "$bucket" ] || export PLATFORM_MODEL_CACHE_BUCKET="$bucket"
-    fi
+    # The env's own bucket wins over one left in the shell by another env.
+    bucket="$(model_cache_bucket "$env")"
+    [ -z "$bucket" ] || export PLATFORM_MODEL_CACHE_BUCKET="$bucket"
   fi
   exec python3 "${LIB_DIR}/recommend-instance.py" "$@"
 }
@@ -1149,9 +1151,20 @@ $usage" ;;
   fi
   kubectl --context "$env" -n inference wait --for=condition=Ready pod -l "job-name=$name" --timeout=600s >/dev/null 2>&1 || true
   kubectl --context "$env" -n inference logs -f "job/$name" || true
-  [ "$(kubectl --context "$env" -n inference get job "$name" -o jsonpath='{.status.succeeded}' 2>/dev/null || true)" = "1" ] \
-    || die "the copy did not finish: kubectl --context $env -n inference describe job $name"
-  ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3."
+  # The log stream ends with the first pod. The Job's conditions say how it
+  # ended (Complete or Failed); a retry after a failed pod has neither yet.
+  local outcome="" tries=0
+  while [ "$tries" -lt 30 ]; do
+    outcome="$(kubectl --context "$env" -n inference get job "$name" \
+      -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case " $outcome " in *" Complete "*|*" Failed "*) break ;; esac
+    tries=$((tries + 1)); sleep 2
+  done
+  case " $outcome " in
+    *" Complete "*) ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3." ;;
+    *" Failed "*) die "the copy failed: kubectl --context $env -n inference describe job $name" ;;
+    *) die "the copy has not finished yet (a retry may be running): kubectl --context $env -n inference logs -f job/$name" ;;
+  esac
 }
 
 # ---- capacity -------------------------------------------------------------- #
