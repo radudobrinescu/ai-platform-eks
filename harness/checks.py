@@ -791,9 +791,19 @@ def chk_multinode_model(c: Ctx):
                for n in nodes]
         if min(efa) < 1:
             return False, f"{name}: a node of the group advertises no EFA device (vpc.amazonaws.com/efa {efa})"
+        # EFA advertised is not EFA used: without its plugin NCCL runs the
+        # pipeline stages over TCP sockets and works, slower (found live,
+        # 2026-12-03). The plugin is loaded in the leader's vLLM processes.
+        leader = next((p for p in ready if (p["metadata"].get("labels") or {})
+                       .get("leaderworkerset.sigs.k8s.io/worker-index") == "0"), ready[0])
+        maps = sh(["kubectl", "exec", "-n", NS_INFERENCE, leader["metadata"]["name"], "-c", "vllm", "--",
+                   "sh", "-c", "grep -ls libnccl-net-ofi /proc/[0-9]*/maps | head -1"], check=False).stdout.strip()
+        if not maps:
+            return False, f"{name}: NCCL's EFA plugin (libnccl-net-ofi) is loaded in no process of the leader"
         wait_alias(c, name, c.timeouts["bedrock"])
         code, body = chat_via_service(c.litellm_key(), name)
-        return code == 200, (f"{name} on 2x {MULTINODE_INSTANCE_TYPE} in {zones.pop()}, EFA on both nodes; "
+        return code == 200, (f"{name} on 2x {MULTINODE_INSTANCE_TYPE} in {zones.pop()}, EFA on both nodes, "
+                             f"NCCL's EFA plugin loaded; "
                              f"chat HTTP {code}" + ("" if code == 200 else f": {body[:160]}"))
     finally:
         if created:

@@ -1234,7 +1234,7 @@ def test_the_new_checks_run_after_the_gpu_check_and_only_where_the_subject_has_t
 class _Live:
     """What the streaming and multi-node checks see of the cluster."""
 
-    def __init__(self, monkeypatch, files, *, pods=(), nodes=None, log="", chat=200):
+    def __init__(self, monkeypatch, files, *, pods=(), nodes=None, log="", chat=200, efa_plugin=True):
         import checks
         self.checks, self.undeployed = checks, []
         subject = _Files(files)
@@ -1255,6 +1255,14 @@ class _Live:
                 return (nodes or {})[args[2]]
             return {}
         monkeypatch.setattr(checks, "kubectl_json", kubectl_json)
+        self.execs: list = []
+
+        def sh(args, **_kw):
+            # kubectl exec into a pod: the memory maps of its processes.
+            self.execs.append(args)
+            from types import SimpleNamespace
+            return SimpleNamespace(stdout="/proc/123/maps\n" if efa_plugin else "", returncode=0)
+        monkeypatch.setattr(checks, "sh", sh)
         self.deployed: list = []
 
     def _deploy(self, name, args):
@@ -1304,6 +1312,16 @@ def test_the_multinode_check_needs_two_ready_pods_in_one_zone_with_efa(monkeypat
     assert "--nodes" in args and args[args.index("--nodes") + 1] == "2"
     assert args[args.index("--instance-type") + 1] == live.checks.MULTINODE_INSTANCE_TYPE
     assert live.undeployed == [name]
+
+
+def test_the_multinode_check_needs_nccls_efa_plugin_loaded(monkeypatch):
+    # EFA advertised is not EFA used: without its plugin NCCL runs over TCP
+    # sockets and the model still answers (found live, 2026-12-03).
+    live = _Live(monkeypatch, {}, pods=_group("n1", "n2"), nodes={"n1": _node("z-b", 1), "n2": _node("z-b", 1)},
+                 efa_plugin=False)
+    ok, why = live.checks.chk_multinode_model(live.ctx)
+    assert not ok and "libnccl-net-ofi" in why
+    assert live.execs and "libnccl-net-ofi" in " ".join(live.execs[0])
 
 
 @pytest.mark.parametrize("pods, nodes, why", [
