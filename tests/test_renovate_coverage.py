@@ -29,6 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUSTOM_INVENTORY = [
     ("argocd/bootstrap/templates/platform.yaml", "gpu-operator"),
     ("argocd/bootstrap/templates/platform.yaml", "langfuse"),
+    ("argocd/bootstrap/templates/platform.yaml", "lws"),
+    ("argocd/bootstrap/templates/platform.yaml", "aws-efa-k8s-device-plugin"),
     ("platform/config/kro/vllm-endpoint.yaml", "vllm/vllm-openai"),
     ("platform/config/kro/llmd-endpoint.yaml", "vllm/vllm-openai"),
     ("platform/config/kro/llmd-disagg-endpoint.yaml", "vllm/vllm-openai"),
@@ -374,3 +376,12 @@ def test_litellm_follows_lts_tags_and_compares_with_the_old_stable_pin():
     for tag in ("v1.111.0-dev.4", "v1.110.0-rc.3", "main-stable", "main-latest", "1.108.9-lts", "v1.108.9"):
         assert not (rx.match(tag) and allowed.match(tag)), tag
 
+
+
+def test_an_oci_chart_is_looked_up_as_oci():
+    # Argo CD wants an OCI Helm repository without a scheme (chartRepo:
+    # registry.k8s.io/lws/charts); Renovate's helm datasource needs oci://.
+    r = json.load(open(os.path.join(ROOT, "renovate.json"), encoding="utf-8"))
+    (m,) = [m for m in r["customManagers"] if "platform\\.yaml" in "".join(m.get("managerFilePatterns", []))]
+    tpl = m["registryUrlTemplate"]
+    assert "oci://{{{registryUrl}}}" in tpl and "containsString registryUrl '://'" in tpl

@@ -75,14 +75,15 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Helm charts declared in the ArgoCD platform ApplicationSet (chart / chartRepo / chartVersion triplets).",
+      "description": "Helm charts declared in the ArgoCD platform ApplicationSet (chart / chartRepo / chartVersion triplets). A chartRepo without a scheme is an OCI registry (Argo CD's form, e.g. lws): looked up as oci://<chartRepo>.",
       "managerFilePatterns": [
         "/^argocd/bootstrap/templates/platform\\.yaml$/"
       ],
       "matchStrings": [
         "chart:\\s*(?<depName>[^\\s]+)\\s*\\n\\s*chartRepo:\\s*(?<registryUrl>[^\\s]+)\\s*\\n\\s*chartVersion:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
       ],
-      "datasourceTemplate": "helm"
+      "datasourceTemplate": "helm",
+      "registryUrlTemplate": "{{#if (containsString registryUrl '://')}}{{{registryUrl}}}{{else}}oci://{{{registryUrl}}}{{/if}}"
     },
     {
       "customType": "regex",
