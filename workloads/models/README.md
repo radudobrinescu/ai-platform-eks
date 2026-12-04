@@ -61,6 +61,26 @@ To serve any open-source model instead, point a `VLLMEndpoint` at a HuggingFace
 model ID — including a model you've fine-tuned and pushed to HF (private repos need
 a token). The platform serves models; it does not train them.
 
+## Pre-quantized checkpoints, model recipes and a model's own image
+
+`platformctl new-model` reads a checkpoint's own quantization (MXFP4, FP8, AWQ,
+GPTQ, ...) from its `config.json` and sizes it as stored, from its real size on
+disk. `--quant fp8` on an unquantized checkpoint becomes `quantization: fp8`
+(vLLM converts while loading) and `--kv-quant fp8` becomes `kvCacheDtype: fp8`.
+Other precisions need a checkpoint that is already quantized: they are shown as a
+what-if and `--deploy` refuses them.
+
+For model families the platform has a **recipe** for, `new-model` applies what the
+model's own serving guide states and prints its source: the serving image when no
+vLLM release supports the architecture yet (`image`), expert parallelism, the tool
+and reasoning parsers, extra flags, and the layout per GPU type
+(`tensorParallelSize`, `dataParallelSize`). Recipes live in
+`ops/lib/recommend_instance/recipes.py`, each with the date it was checked.
+
+To give one model another serving image, pass `--vllm-image <image>` (written as
+`image` in the manifest). The platform's own image stays the default for every
+other model.
+
 ## Tool / function calling
 
 `platformctl new-model` auto-detects tool/function-calling support from the

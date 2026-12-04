@@ -163,7 +163,7 @@ class TestAPreQuantizedCheckpointIsSizedAsStored:
     def test_the_format_is_named_in_the_output(self, new_model):
         _, out, _ = new_model([], ergo())
         assert "mxfp4" in out
-        assert "--quantization" not in _extra_args(out), "vLLM reads the format from the checkpoint"
+        assert "quantization:" not in _manifest(out), "vLLM reads the format from the checkpoint"
 
     def test_naming_its_own_format_changes_nothing(self, new_model):
         named, default = new_model(["--quant", "mxfp4"], ergo())[1], new_model([], ergo())[1]
@@ -199,20 +199,15 @@ class TestTheManifestCarriesWhatWasSized:
     def test_fp8_on_an_unquantized_checkpoint_is_quantized_when_loading(self, new_model):
         code, out, err = new_model(["--quant", "fp8"], llama())
         assert code == 0, out + err
-        args = _extra_args(out)
-        assert args[args.index("--quantization") + 1] == "fp8"
+        assert re.search(r"^  quantization: fp8\b", _manifest(out), flags=re.M)
 
     def test_an_fp8_kv_cache_reaches_vllm(self, new_model):
         _, out, _ = new_model(["--kv-quant", "fp8"], llama())
-        args = _extra_args(out)
-        assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
-
-    def test_a_flag_the_user_passed_is_not_repeated(self, new_model):
-        _, out, _ = new_model(["--kv-quant", "fp8", "--extra-arg=--kv-cache-dtype", "--extra-arg=fp8"], llama())
-        assert _extra_args(out).count("--kv-cache-dtype") == 1
+        assert re.search(r"^  kvCacheDtype: fp8\b", _manifest(out), flags=re.M)
 
     def test_bf16_sizing_adds_no_flag(self, new_model):
         _, out, _ = new_model([], llama())
+        assert "quantization:" not in _manifest(out) and "kvCacheDtype:" not in _manifest(out)
         assert "--quantization" not in _extra_args(out) and "--kv-cache-dtype" not in _extra_args(out)
 
     @pytest.mark.parametrize("quant", ["int4", "awq4", "gptq4", "nf4", "int8", "mxfp4"])
