@@ -200,7 +200,7 @@ data:
     # LiteLLM merges this model_list with DB-registered models (STORE_MODEL_IN_DB=True).
     #
     # No models are shipped by default — including Bedrock. Both self-hosted
-    # models AND Amazon Bedrock models are enrolled self-service and registered
+    # models AND Amazon Bedrock models are enrolled by operators and registered
     # dynamically by litellm-sync (source #2 above):
     #   - self-hosted: ./platformctl new-model <hf-id> --deploy   (VLLMEndpoint/…)
     #   - Bedrock:     ./platformctl new-model --source bedrock <model> --deploy
@@ -254,7 +254,7 @@ data:
       # first request while the model starts; see platform/config/kro/llmd-endpoint.yaml).
       num_retries: 5
       request_timeout: 120
-      # --- Per-user budgets & rate limits (self-service governance) ---
+      # --- Per-user budgets & rate limits (governance) ---
       # 1a — Open WebUI chat path. Open WebUI authenticates to LiteLLM with one
       # scoped, non-admin virtual key that all its users share (minted by the
       # litellm-openwebui-key Job in platform/services/open-webui/open-webui.yaml;

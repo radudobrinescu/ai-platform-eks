@@ -1,8 +1,8 @@
-# Self-Service Inference Platform on Amazon EKS
+# Inference Platform on Amazon EKS
 
 **Run every AI model your teams need - one API, your AWS account!**
   
-This sample solution provides a self-service platform that lets teams use large language models the way they ship code: commit a few lines of YAML, git push, and the platform handles the rest - GPUs, serving, scaling, routing, and monitoring. Enroll frontier **models from Amazon Bedrock** with a single command - no GPUs to manage - or **deploy any open-source model**, provisioned and served automatically.
+This sample solution provides a platform that serves large language models the way you ship code: the platform's operators commit a few lines of YAML, git push, and the platform handles the rest - GPUs, serving, scaling, routing, and monitoring. Your teams then use every model through one API, each with its own key, budget and limits. Enroll frontier **models from Amazon Bedrock** with a single command - no GPUs to manage - or **deploy any open-source model**, provisioned and served automatically.
   
 And it all runs in your AWS account and desired AWS region - including the AWS European Sovereign Cloud - so your data and models stay where you control them.
   
@@ -32,7 +32,7 @@ git push → ArgoCD syncs → KRO expands your YAML into K8s + AWS resources
          → LiteLLM registers it → available via API, Open WebUI, and Langfuse
 ```
 
-The custom resources **are** the self-service interface:
+The custom resources **are** the platform's interface. Operators commit them to the workloads repository (write access to it is operator access); teams use the models they are given through LiteLLM with their API key:
 
 | Resource | What it does |
 |---|---|
@@ -447,14 +447,14 @@ starts the same way (`<cluster-name>2`); those are not leftovers.
 ## Repository layout
 
 ```
-argocd/bootstrap/   ApplicationSets (platform services + self-service workloads)
+argocd/bootstrap/   ApplicationSets (platform services + workloads)
 platform/
   config/           BedrockModel CRD (bedrockmodel-crd.yaml) - Bedrock enrollment
   config/kro/       VLLMEndpoint · LLMDEndpoint · LLMDDisaggEndpoint · MultiNodeEndpoint · AITeam (the API)
   services/         litellm, litellm-sync, open-webui, langfuse, langfuse-clickhouse,
                     gpu-operator, cluster-dashboard (+ Platform Health Agent),
                     inference-gateway
-workloads/          Self-service YAMLs: models/ · scale-models/ · teams/
+workloads/          Workload YAMLs, committed by operators: models/ · scale-models/ · teams/
 platformctl         The unified CLI (use · up · status · tunnel · allow-ip · edge · new-model · onboard-team · upgrade · down · list-envs)
 ops/                platformctl implementation: ops/lib/ (helpers) · ops/image/ (cold-start build helpers) · ops/demos/ (demo scripts)
 terraform/          Infrastructure modules (VPC → IAM → EKS → observability)
@@ -469,7 +469,7 @@ UPGRADING.md        How to upgrade an environment to a newer release
 
 Infrastructure based on [Automated Provisioning of Application-Ready Amazon EKS Clusters](https://aws-solutions-library-samples.github.io/compute/automated-provisioning-of-application-ready-amazon-eks-clusters.html)
 from the AWS Solutions Library, extended with EKS Managed Capabilities,
-GPU-optimized Karpenter NodePools, and the self-service AI platform layer.
+GPU-optimized Karpenter NodePools, and the AI platform layer.
 
 ## License
 

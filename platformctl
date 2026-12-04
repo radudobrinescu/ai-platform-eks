@@ -1185,7 +1185,7 @@ cmd_capacity() {
 # ---- onboard-team ---------------------------------------------------------- #
 
 # Scaffold an AITeam manifest into workloads/teams/<name>.yaml — the GitOps
-# self-service path for onboarding a team (creates a team-<name> namespace with a
+# path for onboarding a team (creates a team-<name> namespace with a
 # GPU quota, RBAC, namespace isolation, and a scoped LiteLLM key). Mirrors
 # new-model: without --deploy it prints the manifest for review (nothing is
 # written or pushed); with --deploy it writes the file, commits and pushes so ArgoCD applies
