@@ -150,6 +150,26 @@ def system_profiles_by_model(region: str) -> dict[str, list[str]]:
     return mapping
 
 
+# A system inference profile can serve a model that ListFoundationModels does
+# not return in the region: Amazon Ergo is offered only as global.amazon.ergo-1.0
+# and us.amazon.ergo-1.0 (2026-12-03). Such a model is listed and enrollable all
+# the same, unless its id names a kind of model that is not a chat model.
+_NOT_CHAT = ("embed", "rerank", "image", "canvas", "reel", "stable-", "sd3", "upscale")
+
+
+def profile_only_models(fms: list[dict], profiles: dict[str, list[str]]) -> list[dict]:
+    """Models reachable only through an inference profile from this region, as
+    foundation-model records (modelId, providerName, modelName)."""
+    known = {fm.get("modelId") for fm in fms}
+    out = []
+    for fm_id in sorted(profiles):
+        if fm_id in known or any(k in fm_id.lower() for k in _NOT_CHAT):
+            continue
+        out.append({"modelId": fm_id, "modelName": fm_id, "providerName": fm_id.split(".", 1)[0].capitalize(),
+                    "inferenceTypesSupported": ["INFERENCE_PROFILE"], "profileOnly": True})
+    return out
+
+
 def _best_profile(region: str, profile_ids: list[str]) -> str | None:
     """Prefer the profile whose geography matches the region, then a global.
     profile, then any."""
@@ -362,6 +382,7 @@ def _list_available(region: str, args: argparse.Namespace) -> int:
         sys.stderr.write(f"error: {e}\n")
         return 2
     profiles = system_profiles_by_model(region)
+    fms = [*fms, *profile_only_models(fms, profiles)]
 
     print(f"\n{C.BOLD}Amazon Bedrock text models available in "
           f"{region}{C.RESET} {C.DIM}(partition {partition}){C.RESET}")
@@ -408,6 +429,7 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
         sys.stderr.write(f"error: {e}\n")
         return 2
     profiles = system_profiles_by_model(region)
+    fms = [*fms, *profile_only_models(fms, profiles)]
     try:
         fm, invocation_id, used_profile = resolve(region, args.model, fms, profiles)
     except ValueError as e:
