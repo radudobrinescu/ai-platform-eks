@@ -1370,3 +1370,12 @@ def test_the_multinode_check_fails_on_a_wrong_group(monkeypatch, pods, nodes, wh
     ok, detail = live.checks.chk_multinode_model(live.ctx)
     assert not ok and why in detail
     assert live.undeployed, "the model is removed whatever happened"
+
+
+@pytest.mark.parametrize("mode, profile, runs", [("fresh", "default", True), ("fresh", "managed", False),
+                                                 ("upgrade", "default", False), ("", "managed", True)])
+def test_the_multinode_check_runs_once_per_e2e_run(monkeypatch, mode, profile, runs):
+    import checks
+    monkeypatch.setattr(checks, "_subject_has", lambda c, path, text=None: True)
+    c = checks.Ctx(subject=_Files({}), cluster="x", profile=profile, mode=mode)
+    assert (checks._only_multinode(c) is None) is runs

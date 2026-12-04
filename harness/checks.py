@@ -119,6 +119,8 @@ class Ctx:
     # --gpu-instance-type: pin the vLLM smoke model to this EC2 type (a family
     # the GPU NodePools newly allow, e.g. g7.2xlarge). Empty: Karpenter picks.
     gpu_instance_type: str = ""
+    # "fresh" or "upgrade" in an E2E run; "" for `e2e.py check` against a running env.
+    mode: str = ""
     _sso: object = None
 
     @property
@@ -741,8 +743,14 @@ def _only_streaming(c: Ctx) -> str | None:
 
 
 def _only_multinode(c: Ctx) -> str | None:
-    return None if _subject_has(c, "platform/config/kro/multinode-endpoint.yaml") else \
-        "the subject has no MultiNodeEndpoint"
+    if not _subject_has(c, "platform/config/kro/multinode-endpoint.yaml"):
+        return "the subject has no MultiNodeEndpoint"
+    # One group per E2E run is enough (what it proves depends on neither mode
+    # nor profile), and the account's Spot quota for G instances (64 vCPU in
+    # eu-central-1) holds one group of 2x g6.8xlarge, not four in parallel.
+    if c.mode and (c.mode, c.profile) != ("fresh", "default"):
+        return "runs once per E2E run: in the fresh install, default profile"
+    return None
 
 
 def chk_streamed_model(c: Ctx):

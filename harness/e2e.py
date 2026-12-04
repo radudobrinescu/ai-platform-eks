@@ -266,7 +266,7 @@ class Runner:
     def make_ctx(self) -> checks.Ctx:
         if self.ctx is None:
             self.ctx = checks.Ctx(self.subject, self.cluster, self.a.profile, self.a.with_llmd,
-                                  gpu_instance_type=self.a.gpu_instance_type)
+                                  gpu_instance_type=self.a.gpu_instance_type, mode=self.a.mode)
         return self.ctx
 
     def smoke(self, prefix: str = "") -> None:
