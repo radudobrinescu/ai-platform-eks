@@ -12,7 +12,7 @@ import sys
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .cache import extra_env_lines
+from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
                       recipe_extra_args,
                       recipe_for)
@@ -1277,6 +1277,12 @@ def build_endpoint_yaml(
             lines.append(f"  instanceType: {args.instance_type}   # pinned via --instance-type")
         lines.append(f"  # maxNumSeqs: {max_num_seqs}")
         lines.append(f"  replicas: {min_replicas}")
+        # One replica holding a whole large GPU node, or large weights: on an
+        # update, stop the old pod before starting the new one, so a second node
+        # is never launched (and billed) for the length of a load.
+        whole_node = inst is not None and inst.num_gpus >= 8 and best.total_gpus == inst.num_gpus
+        if min_replicas == 1 and (whole_node or vram.weights_gb >= STREAM_ADVICE_MIN_GIB):
+            lines.append("  surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first")
         # The hf-cache emptyDir stages the full checkpoint (HF download or S3
         # cache sync) — the RGD default is 100Gi, so oversize it explicitly for
         # big models (weights + 15% for tokenizer/config/partial-download slack).
