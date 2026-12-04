@@ -47,7 +47,9 @@ class TestNodePools:
         yaml_text = (STAGE / "karpenter" / f"{pool}.yaml").read_text(encoding="utf-8")
         assert f"values: ${{{placeholder}}}" in yaml_text
         tf = self._locals()
-        assert re.search(rf"{placeholder}\s*=\s*jsonencode\(concat\(local\.{placeholder}_base, local\.gpu_refused_for_driver\)\)", tf)
+        # gpu-inference also leaves the largest families to gpu-large (test_gpu_large_pool.py).
+        large = r"local\.gpu_large_family_list, " if pool == "gpu-inference" else ""
+        assert re.search(rf"{placeholder}\s*=\s*jsonencode\(concat\(local\.{placeholder}_base, {large}local\.gpu_refused_for_driver\)\)", tf)
         # Both renderings (the real one and the count-stabilising one) pass it.
         assert len(re.findall(rf"^\s*{placeholder}\s*=\s*local\.{placeholder}\s*$", tf, flags=re.M)) == 2
 
@@ -101,6 +103,7 @@ def test_new_model_is_told_the_clusters_kubernetes_version(tmp_path: Path) -> No
     helpers = _function("resolve_env") + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
               f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
+              'model_cache_bucket(){ :; }\n'   # the cache bucket has tests of its own
               + helpers + _function("cmd_new_model") + "cmd_new_model org/m\n")
     env = {**os.environ, "PLATFORM_ENV": "dev"}
     env.pop("PLATFORM_KUBERNETES_VERSION", None)

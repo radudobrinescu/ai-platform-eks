@@ -101,8 +101,9 @@ class TestServingTiers:
         old = _rgd(name, subprocess.run(["git", "show", f"v2026.12.1:{RGDS[name].relative_to(ROOT)}"],
                                          capture_output=True, text=True, check=True, cwd=ROOT).stdout)
         for new_c, old_c in zip(_vllm_containers(_rgd(name)), _vllm_containers(old), strict=True):
-            stripped = _flat(new_c["args"])
-            for piece in LAYOUT_PIECES:
+            from test_weights_streaming import LOAD_FORMAT_PIECE, MODEL_PATH_EXPR
+            stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
+            for piece in [*LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
                 stripped = stripped.replace(" " + piece, "")
             assert stripped == _flat(old_c["args"])
 
