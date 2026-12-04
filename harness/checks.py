@@ -63,6 +63,13 @@ STREAM_SMOKE_MODEL = "HuggingFaceTB/SmolLM2-360M-Instruct"
 # heads. g6.8xlarge is the cheapest GPU type with EFA (1x L4, 1 interface).
 MULTINODE_SMOKE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 MULTINODE_INSTANCE_TYPE = "g6.8xlarge"
+# The next EFA type to try when the cloud has no capacity for the first
+# (eu-central-1 ran out of g6.8xlarge at times). Every node of a group is the
+# same type, so Karpenter cannot fall back by itself.
+MULTINODE_FALLBACK_TYPES = ("g6e.8xlarge",)
+# vLLM images ship NCCL's EFA plugin (aws-ofi-nccl) from v0.34.0; an older one
+# runs NCCL between the nodes over TCP sockets.
+VLLM_EFA_PLUGIN_SINCE = (0, 34, 0)
 BEDROCK_SMOKE_MODEL = "nova-lite"
 BEDROCK_SMOKE_ALIAS = "e2e-smoke-nova-lite"
 BEDROCK_ATTR_ALIAS = "e2e-attr-nova-lite"
@@ -764,47 +771,85 @@ def chk_streamed_model(c: Ctx):
             undeploy_model(c, name)
 
 
+def _image_version(image: str) -> tuple[int, ...] | None:
+    """(0, 34, 0) for ...vllm-openai:v0.34.0; None for a tag that is not a version."""
+    m = re.search(r":v?(\d+)\.(\d+)\.(\d+)$", image.split("@", 1)[0])
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool | None, str, bool]:
+    """Deploy the group on instance_type and check it: (ok, detail, created).
+    ok None when the cloud had no capacity for that type: the caller tries the
+    next. created: this call deployed it (a seeded model is left alone)."""
+    created = deploy_model(c, name, MULTINODE_SMOKE_MODEL, "--nodes", "2", "--instance-type", instance_type,
+                           "--seq", "2048")
+    ok, detail = _check_multinode_group(c, name, instance_type)
+    return ok, detail, created
+
+
+def _check_multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool | None, str]:
+    try:
+        wait_endpoint_ready(c, "multinodeendpoint", name)
+    except TimeoutError as e:
+        short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
+        if short:
+            return None, f"the cloud had no {instance_type} capacity: {short}"
+        return False, str(e)
+    pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
+                        f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
+    ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
+                                     for s in (p.get("status") or {}).get("containerStatuses") or [])]
+    if len(ready) != 2:
+        return False, f"{name}: {len(ready)} of 2 pods of the group ready"
+    nodes = [kubectl_json("get", "node", (p.get("spec") or {}).get("nodeName", "")) for p in ready]
+    zones = {((n.get("metadata") or {}).get("labels") or {}).get("topology.kubernetes.io/zone") for n in nodes}
+    if len(zones) != 1:
+        return False, f"{name}: the group spans zones {sorted(z or '?' for z in zones)}, not one zone"
+    efa = [int(((n.get("status") or {}).get("allocatable") or {}).get("vpc.amazonaws.com/efa", "0") or 0)
+           for n in nodes]
+    if min(efa) < 1:
+        return False, f"{name}: a node of the group advertises no EFA device (vpc.amazonaws.com/efa {efa})"
+    # EFA advertised is not EFA used: without its plugin NCCL runs the
+    # pipeline stages over TCP sockets and works, slower (found live,
+    # 2026-12-03). The plugin is loaded in the leader's vLLM processes.
+    leader = next((p for p in ready if (p["metadata"].get("labels") or {})
+                   .get("leaderworkerset.sigs.k8s.io/worker-index") == "0"), ready[0])
+    image = next((ct.get("image", "") for ct in (leader.get("spec") or {}).get("containers") or []
+                  if ct.get("name") == "vllm"), "")
+    maps = sh(["kubectl", "exec", "-n", NS_INFERENCE, leader["metadata"]["name"], "-c", "vllm", "--",
+               "sh", "-c", "grep -ls libnccl-net-ofi /proc/[0-9]*/maps | head -1"], check=False).stdout.strip()
+    version = _image_version(image)
+    if maps:
+        efa_note = "NCCL's EFA plugin loaded"
+    elif version is not None and version < VLLM_EFA_PLUGIN_SINCE:
+        efa_note = f"NCCL over TCP: {image.rsplit('/', 1)[-1]} has no EFA plugin (vLLM ships it from v0.34.0)"
+    else:
+        return False, f"{name}: NCCL's EFA plugin (libnccl-net-ofi) is loaded in no process of the leader ({image})"
+    wait_alias(c, name, c.timeouts["bedrock"])
+    code, body = chat_via_service(c.litellm_key(), name)
+    return code == 200, (f"{name} on 2x {instance_type} in {zones.pop()}, EFA on both nodes, {efa_note}; "
+                         f"chat HTTP {code}" + ("" if code == 200 else f": {body[:160]}"))
+
+
 def chk_multinode_model(c: Ctx):
     """A small model across two EFA nodes (MultiNodeEndpoint): both pods of the
-    group ready, in one zone, each node advertising EFA, and LiteLLM answers
-    through the group's leader."""
+    group ready, in one zone, each node advertising EFA, NCCL using it (from
+    vLLM v0.34.0), and LiteLLM answers through the group's leader. When the
+    cloud has no capacity for the first EFA type, the next one is tried."""
     name = model_name_from_id(MULTINODE_SMOKE_MODEL)
-    created = deploy_model(c, name, MULTINODE_SMOKE_MODEL, "--nodes", "2",
-                           "--instance-type", MULTINODE_INSTANCE_TYPE, "--seq", "2048")
+    shortages: list[str] = []
+    created = False
     try:
-        try:
-            wait_endpoint_ready(c, "multinodeendpoint", name)
-        except TimeoutError as e:
-            short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
-            return False, f"{e}" + (f"; the cloud had no {MULTINODE_INSTANCE_TYPE} capacity: {short}" if short else "")
-        pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
-                            f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
-        ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
-                                         for s in (p.get("status") or {}).get("containerStatuses") or [])]
-        if len(ready) != 2:
-            return False, f"{name}: {len(ready)} of 2 pods of the group ready"
-        nodes = [kubectl_json("get", "node", (p.get("spec") or {}).get("nodeName", "")) for p in ready]
-        zones = {((n.get("metadata") or {}).get("labels") or {}).get("topology.kubernetes.io/zone") for n in nodes}
-        if len(zones) != 1:
-            return False, f"{name}: the group spans zones {sorted(z or '?' for z in zones)}, not one zone"
-        efa = [int(((n.get("status") or {}).get("allocatable") or {}).get("vpc.amazonaws.com/efa", "0") or 0)
-               for n in nodes]
-        if min(efa) < 1:
-            return False, f"{name}: a node of the group advertises no EFA device (vpc.amazonaws.com/efa {efa})"
-        # EFA advertised is not EFA used: without its plugin NCCL runs the
-        # pipeline stages over TCP sockets and works, slower (found live,
-        # 2026-12-03). The plugin is loaded in the leader's vLLM processes.
-        leader = next((p for p in ready if (p["metadata"].get("labels") or {})
-                       .get("leaderworkerset.sigs.k8s.io/worker-index") == "0"), ready[0])
-        maps = sh(["kubectl", "exec", "-n", NS_INFERENCE, leader["metadata"]["name"], "-c", "vllm", "--",
-                   "sh", "-c", "grep -ls libnccl-net-ofi /proc/[0-9]*/maps | head -1"], check=False).stdout.strip()
-        if not maps:
-            return False, f"{name}: NCCL's EFA plugin (libnccl-net-ofi) is loaded in no process of the leader"
-        wait_alias(c, name, c.timeouts["bedrock"])
-        code, body = chat_via_service(c.litellm_key(), name)
-        return code == 200, (f"{name} on 2x {MULTINODE_INSTANCE_TYPE} in {zones.pop()}, EFA on both nodes, "
-                             f"NCCL's EFA plugin loaded; "
-                             f"chat HTTP {code}" + ("" if code == 200 else f": {body[:160]}"))
+        for instance_type in (MULTINODE_INSTANCE_TYPE, *MULTINODE_FALLBACK_TYPES):
+            ok, detail, created = _multinode_group(c, name, instance_type)
+            if ok is not None:
+                return ok, detail + (f" (after: {'; '.join(shortages)})" if shortages else "")
+            shortages.append(detail)
+            if not created:
+                break   # a seeded model: its type is not this check's to change
+            undeploy_model(c, name)
+            created = False
+        return False, f"{name}: no capacity for any EFA type tried: {'; '.join(shortages)}"
     finally:
         if created:
             undeploy_model(c, name)

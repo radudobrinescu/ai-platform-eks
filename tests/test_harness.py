@@ -1299,9 +1299,45 @@ def _node(zone, efa):
             "status": {"allocatable": {"vpc.amazonaws.com/efa": str(efa)}}}
 
 
-def _group(*nodes):
-    return [{"metadata": {"name": f"m-mn-0{'-' + str(i) if i else ''}"}, "spec": {"nodeName": n},
+def _group(*nodes, image="vllm/vllm-openai:v0.34.0"):
+    return [{"metadata": {"name": f"m-mn-0{'-' + str(i) if i else ''}"},
+             "spec": {"nodeName": n, "containers": [{"name": "vllm", "image": image}]},
              "status": {"containerStatuses": [{"name": "vllm", "ready": True}]}} for i, n in enumerate(nodes)]
+
+
+def test_an_image_without_the_efa_plugin_is_reported_not_failed(monkeypatch):
+    # vLLM ships NCCL's EFA plugin from v0.34.0; the platform's image may be older.
+    live = _Live(monkeypatch, {}, pods=_group("n1", "n2", image="vllm/vllm-openai:v0.33.0"),
+                 nodes={"n1": _node("z-b", 1), "n2": _node("z-b", 1)}, efa_plugin=False)
+    ok, detail = live.checks.chk_multinode_model(live.ctx)
+    assert ok and "NCCL over TCP" in detail and "v0.33.0" in detail
+
+
+def test_a_capacity_shortage_tries_the_next_efa_type(monkeypatch):
+    live = _Live(monkeypatch, {}, pods=_group("n1", "n2"), nodes={"n1": _node("z-b", 1), "n2": _node("z-b", 1)})
+    tries = []
+
+    def wait(c, kind, name):
+        tries.append(1)
+        if len(tries) == 1:
+            raise TimeoutError("not ready")
+    monkeypatch.setattr(live.checks, "wait_endpoint_ready", wait)
+    monkeypatch.setattr(live.checks, "capacity_shortage", lambda prefix, since: "InsufficientInstanceCapacity")
+    ok, detail = live.checks.chk_multinode_model(live.ctx)
+    assert ok, detail
+    types = [a[a.index("--instance-type") + 1] for _n, a in live.deployed]
+    assert types == [live.checks.MULTINODE_INSTANCE_TYPE, live.checks.MULTINODE_FALLBACK_TYPES[0]]
+    assert "no g6.8xlarge capacity" in detail and len(live.undeployed) == 2
+
+
+def test_a_seeded_group_is_neither_retyped_nor_removed(monkeypatch):
+    live = _Live(monkeypatch, {}, pods=_group("n1", "n2"), nodes={"n1": _node("z-b", 1), "n2": _node("z-b", 1)})
+    monkeypatch.setattr(live.checks, "deploy_model", lambda c, name, *a, **k: False)   # already there
+    monkeypatch.setattr(live.checks, "wait_endpoint_ready",
+                        lambda c, kind, name: (_ for _ in ()).throw(TimeoutError("not ready")))
+    monkeypatch.setattr(live.checks, "capacity_shortage", lambda prefix, since: "InsufficientInstanceCapacity")
+    ok, _ = live.checks.chk_multinode_model(live.ctx)
+    assert not ok and live.undeployed == []
 
 
 def test_the_multinode_check_needs_two_ready_pods_in_one_zone_with_efa(monkeypatch):
