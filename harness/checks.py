@@ -55,6 +55,21 @@ GPU_SMOKE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 # tier refused with "already deployed" in both upgrade jobs of v2026.11.4's E2E.
 # Same architecture family (Qwen2ForCausalLM), similar size, own chat template.
 LLMD_SMOKE_MODEL = "Qwen/Qwen2-0.5B-Instruct"
+# Streamed from the S3 model cache (platformctl cache-model + streamFromCache):
+# small, ungated, one safetensors file, a chat template; not a model another
+# check deploys, so the two never share a name.
+STREAM_SMOKE_MODEL = "HuggingFaceTB/SmolLM2-360M-Instruct"
+# Served across two nodes (MultiNodeEndpoint): small, ungated, 12 attention
+# heads. g6.8xlarge is the cheapest GPU type with EFA (1x L4, 1 interface).
+MULTINODE_SMOKE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+MULTINODE_INSTANCE_TYPE = "g6.8xlarge"
+# The next EFA type to try when the cloud has no capacity for the first
+# (eu-central-1 ran out of g6.8xlarge at times). Every node of a group is the
+# same type, so Karpenter cannot fall back by itself.
+MULTINODE_FALLBACK_TYPES = ("g6e.8xlarge",)
+# vLLM images ship NCCL's EFA plugin (aws-ofi-nccl) from v0.34.0; an older one
+# runs NCCL between the nodes over TCP sockets.
+VLLM_EFA_PLUGIN_SINCE = (0, 34, 0)
 BEDROCK_SMOKE_MODEL = "nova-lite"
 BEDROCK_SMOKE_ALIAS = "e2e-smoke-nova-lite"
 BEDROCK_ATTR_ALIAS = "e2e-attr-nova-lite"
@@ -104,6 +119,8 @@ class Ctx:
     # --gpu-instance-type: pin the vLLM smoke model to this EC2 type (a family
     # the GPU NodePools newly allow, e.g. g7.2xlarge). Empty: Karpenter picks.
     gpu_instance_type: str = ""
+    # "fresh" or "upgrade" in an E2E run; "" for `e2e.py check` against a running env.
+    mode: str = ""
     _sso: object = None
 
     @property
@@ -709,6 +726,143 @@ GPU_NODE_GONE_TIMEOUT = 900          # Karpenter removes an empty node after 5 m
 COLD_REQUEST_TIMEOUT = 900           # router hold (10 min) + answer; LiteLLM gives it 12 min
 
 
+def pod_log(ns: str, pod: str, container: str = "vllm") -> str:
+    return sh(["kubectl", "logs", "-n", ns, pod, "-c", container], check=False).stdout
+
+
+def _subject_has(c: Ctx, rel: str, text: str = "") -> bool:
+    try:
+        return text in c.subject.read(rel)
+    except OSError:
+        return False
+
+
+def _only_streaming(c: Ctx) -> str | None:
+    return None if _subject_has(c, "platform/config/kro/vllm-endpoint.yaml", "streamFromCache") else \
+        "the subject has no S3 streaming (streamFromCache)"
+
+
+def _only_multinode(c: Ctx) -> str | None:
+    if not _subject_has(c, "platform/config/kro/multinode-endpoint.yaml"):
+        return "the subject has no MultiNodeEndpoint"
+    # One group per E2E run is enough (what it proves depends on neither mode
+    # nor profile), and the account's Spot quota for G instances (64 vCPU in
+    # eu-central-1) holds one group of 2x g6.8xlarge, not four in parallel.
+    if c.mode and (c.mode, c.profile) != ("fresh", "default"):
+        return "runs once per E2E run: in the fresh install, default profile"
+    return None
+
+
+def chk_streamed_model(c: Ctx):
+    """platformctl cache-model copies a small model into the S3 cache; new-model
+    then writes streamFromCache, vLLM loads the weights with the Run:ai Model
+    Streamer, and LiteLLM answers."""
+    name = model_name_from_id(STREAM_SMOKE_MODEL)
+    if c.subject.platformctl("cache-model", STREAM_SMOKE_MODEL) != 0:
+        return False, f"platformctl cache-model {STREAM_SMOKE_MODEL} failed"
+    created = deploy_model(c, name, STREAM_SMOKE_MODEL, "--tier", "vllm", "--users", "1", "--seq", "2048")
+    try:
+        rel = c.subject.find_model_file(name)
+        if not rel or "streamFromCache: true" not in c.subject.read(rel):
+            return False, f"new-model did not write streamFromCache for {name}, which is in the cache"
+        wait_endpoint_ready(c, "vllmendpoint", name)
+        pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l", f"app.kubernetes.io/name={name}").get("items", [])
+        logs = "".join(pod_log(NS_INFERENCE, p["metadata"]["name"]) for p in pods)
+        if "Runai Model Streamer" not in logs:
+            return False, f"{name} is Ready but the streamer did not load its weights (no Run:ai Model Streamer in its log)"
+        wait_alias(c, name, c.timeouts["bedrock"])
+        code, body = chat_via_service(c.litellm_key(), name)
+        return code == 200, (f"{name} cached, streamed from S3 and answered; chat HTTP {code}"
+                             + ("" if code == 200 else f": {body[:160]}"))
+    finally:
+        if created:
+            undeploy_model(c, name)
+
+
+def _image_version(image: str) -> tuple[int, ...] | None:
+    """(0, 34, 0) for ...vllm-openai:v0.34.0; None for a tag that is not a version."""
+    m = re.search(r":v?(\d+)\.(\d+)\.(\d+)$", image.split("@", 1)[0])
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool | None, str, bool]:
+    """Deploy the group on instance_type and check it: (ok, detail, created).
+    ok None when the cloud had no capacity for that type: the caller tries the
+    next. created: this call deployed it (a seeded model is left alone)."""
+    created = deploy_model(c, name, MULTINODE_SMOKE_MODEL, "--nodes", "2", "--instance-type", instance_type,
+                           "--seq", "2048")
+    ok, detail = _check_multinode_group(c, name, instance_type)
+    return ok, detail, created
+
+
+def _check_multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool | None, str]:
+    try:
+        wait_endpoint_ready(c, "multinodeendpoint", name)
+    except TimeoutError as e:
+        short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
+        if short:
+            return None, f"the cloud had no {instance_type} capacity: {short}"
+        return False, str(e)
+    pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
+                        f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
+    ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
+                                     for s in (p.get("status") or {}).get("containerStatuses") or [])]
+    if len(ready) != 2:
+        return False, f"{name}: {len(ready)} of 2 pods of the group ready"
+    nodes = [kubectl_json("get", "node", (p.get("spec") or {}).get("nodeName", "")) for p in ready]
+    zones = {((n.get("metadata") or {}).get("labels") or {}).get("topology.kubernetes.io/zone") for n in nodes}
+    if len(zones) != 1:
+        return False, f"{name}: the group spans zones {sorted(z or '?' for z in zones)}, not one zone"
+    efa = [int(((n.get("status") or {}).get("allocatable") or {}).get("vpc.amazonaws.com/efa", "0") or 0)
+           for n in nodes]
+    if min(efa) < 1:
+        return False, f"{name}: a node of the group advertises no EFA device (vpc.amazonaws.com/efa {efa})"
+    # EFA advertised is not EFA used: without its plugin NCCL runs the
+    # pipeline stages over TCP sockets and works, slower (found live,
+    # 2026-12-03). The plugin is loaded in the leader's vLLM processes.
+    leader = next((p for p in ready if (p["metadata"].get("labels") or {})
+                   .get("leaderworkerset.sigs.k8s.io/worker-index") == "0"), ready[0])
+    image = next((ct.get("image", "") for ct in (leader.get("spec") or {}).get("containers") or []
+                  if ct.get("name") == "vllm"), "")
+    maps = sh(["kubectl", "exec", "-n", NS_INFERENCE, leader["metadata"]["name"], "-c", "vllm", "--",
+               "sh", "-c", "grep -ls libnccl-net-ofi /proc/[0-9]*/maps | head -1"], check=False).stdout.strip()
+    version = _image_version(image)
+    if maps:
+        efa_note = "NCCL's EFA plugin loaded"
+    elif version is not None and version < VLLM_EFA_PLUGIN_SINCE:
+        efa_note = f"NCCL over TCP: {image.rsplit('/', 1)[-1]} has no EFA plugin (vLLM ships it from v0.34.0)"
+    else:
+        return False, f"{name}: NCCL's EFA plugin (libnccl-net-ofi) is loaded in no process of the leader ({image})"
+    wait_alias(c, name, c.timeouts["bedrock"])
+    code, body = chat_via_service(c.litellm_key(), name)
+    return code == 200, (f"{name} on 2x {instance_type} in {zones.pop()}, EFA on both nodes, {efa_note}; "
+                         f"chat HTTP {code}" + ("" if code == 200 else f": {body[:160]}"))
+
+
+def chk_multinode_model(c: Ctx):
+    """A small model across two EFA nodes (MultiNodeEndpoint): both pods of the
+    group ready, in one zone, each node advertising EFA, NCCL using it (from
+    vLLM v0.34.0), and LiteLLM answers through the group's leader. When the
+    cloud has no capacity for the first EFA type, the next one is tried."""
+    name = model_name_from_id(MULTINODE_SMOKE_MODEL)
+    shortages: list[str] = []
+    created = False
+    try:
+        for instance_type in (MULTINODE_INSTANCE_TYPE, *MULTINODE_FALLBACK_TYPES):
+            ok, detail, created = _multinode_group(c, name, instance_type)
+            if ok is not None:
+                return ok, detail + (f" (after: {'; '.join(shortages)})" if shortages else "")
+            shortages.append(detail)
+            if not created:
+                break   # a seeded model: its type is not this check's to change
+            undeploy_model(c, name)
+            created = False
+        return False, f"{name}: no capacity for any EFA type tried: {'; '.join(shortages)}"
+    finally:
+        if created:
+            undeploy_model(c, name)
+
+
 def subject_scales_to_zero(c: Ctx) -> bool:
     try:
         return "scaleToZeroAfterSeconds" in c.subject.read("platform/config/kro/llmd-endpoint.yaml")
@@ -1194,6 +1348,8 @@ CHECKS: list[tuple[str, str, object, object]] = [
     ("gateway",   "sso-openwebui-chat-cost-attributed", chk_sso_cost_attribution,              None),
     ("gitops",    "argocd-ui-identity-center-redirect", chk_argocd_sso,                        _only_managed),
     ("inference", "vllmendpoint-gpu-chat",          chk_gpu_model_roundtrip, None),
+    ("inference", "vllmendpoint-streamed-from-s3",  chk_streamed_model,     _only_streaming),
+    ("inference", "multinodeendpoint-two-node-chat", chk_multinode_model,   _only_multinode),
     ("infra",     "karpenter-nodeclaim-ready",      chk_karpenter_nodeclaim, None),
     ("inference", "dcgm-gpu-metrics",               chk_dcgm_metrics,       None),
     ("inference", "autoscaling-scrape-targets-up",  chk_scrape_targets,     None),

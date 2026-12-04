@@ -75,14 +75,15 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Helm charts declared in the ArgoCD platform ApplicationSet (chart / chartRepo / chartVersion triplets).",
+      "description": "Helm charts declared in the ArgoCD platform ApplicationSet (chart / chartRepo / chartVersion triplets). A chartRepo without a scheme is an OCI registry (Argo CD's form, e.g. lws): looked up as oci://<chartRepo>.",
       "managerFilePatterns": [
         "/^argocd/bootstrap/templates/platform\\.yaml$/"
       ],
       "matchStrings": [
         "chart:\\s*(?<depName>[^\\s]+)\\s*\\n\\s*chartRepo:\\s*(?<registryUrl>[^\\s]+)\\s*\\n\\s*chartVersion:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
       ],
-      "datasourceTemplate": "helm"
+      "datasourceTemplate": "helm",
+      "registryUrlTemplate": "{{#if (containsString registryUrl '://')}}{{{registryUrl}}}{{else}}oci://{{{registryUrl}}}{{/if}}"
     },
     {
       "customType": "regex",
@@ -118,6 +119,28 @@
         "PYTHON_IMAGE:\\s*\"(?<depName>[^:\"]+):(?<currentValue>[^\"@]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Python base image of the cache-model Job (platformctl cache-model): IMAGE = \"python:<tag>\" in ops/lib/cache_model.py.",
+      "managerFilePatterns": [
+        "/^ops/lib/cache_model\\.py$/"
+      ],
+      "matchStrings": [
+        "IMAGE\\s*=\\s*\"(?<depName>python):(?<currentValue>[^\"@]+)\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "boto3 the cache-model Job installs: BOTO3 = \"boto3==<v>\" in ops/lib/cache_model.py.",
+      "managerFilePatterns": [
+        "/^ops/lib/cache_model\\.py$/"
+      ],
+      "matchStrings": [
+        "BOTO3\\s*=\\s*\"(?<depName>boto3)==(?<currentValue>[0-9][^\"\\s]*)\""
+      ],
+      "datasourceTemplate": "pypi"
     },
     {
       "customType": "regex",
