@@ -122,6 +122,28 @@
     },
     {
       "customType": "regex",
+      "description": "Python base image of the cache-model Job (platformctl cache-model): IMAGE = \"python:<tag>\" in ops/lib/cache_model.py.",
+      "managerFilePatterns": [
+        "/^ops/lib/cache_model\\.py$/"
+      ],
+      "matchStrings": [
+        "IMAGE\\s*=\\s*\"(?<depName>python):(?<currentValue>[^\"@]+)\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "boto3 the cache-model Job installs: BOTO3 = \"boto3==<v>\" in ops/lib/cache_model.py.",
+      "managerFilePatterns": [
+        "/^ops/lib/cache_model\\.py$/"
+      ],
+      "matchStrings": [
+        "BOTO3\\s*=\\s*\"(?<depName>boto3)==(?<currentValue>[0-9][^\"\\s]*)\""
+      ],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
       "description": "Inline 'pip install name==version' pins inside init containers (litellm-sync, cluster-dashboard, PHA event-watcher) AND inside the Job specs the dashboard/PHA Python builds at runtime (backend.py, event_watcher.py). Those Jobs run on PYTHON_IMAGE, so a python bump needs wheels for these pins.",
       "managerFilePatterns": [
         "/^platform/services/litellm-sync/deployment\\.yaml$/",

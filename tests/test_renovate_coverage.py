@@ -37,6 +37,8 @@ CUSTOM_INVENTORY = [
     ("platform/config/kro/llmd-endpoint.yaml", "llm-d-router-standalone"),
     ("platform/config/kro/llmd-disagg-endpoint.yaml", "llm-d-router-standalone"),
     ("platform/services/cluster-dashboard/pha-config.yaml", "python"),
+    ("ops/lib/cache_model.py", "python"),
+    ("ops/lib/cache_model.py", "boto3"),
     ("platform/services/litellm-sync/deployment.yaml", "kubernetes"),
     ("platform/services/cluster-dashboard/manifests.yaml", "psycopg"),
     ("platform/services/cluster-dashboard/manifests.yaml", "pyyaml"),
