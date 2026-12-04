@@ -63,6 +63,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The history and tags: tests compare files with the previous release
+          # (git show <tag>:<file>), e.g. that a model setting none of the new
+          # fields is served exactly as before.
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
