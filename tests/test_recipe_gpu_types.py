@@ -158,7 +158,9 @@ class TestNewModel:
         assert extra[extra.index("--moe-backend") + 1] == "marlin", "Ergo's routing needs Marlin experts on H200"
         assert extra[extra.index("--all2all-backend") + 1] == "allgather_reducescatter"
         env = spec["extraEnv"]
-        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "1800" and env["NCCL_CUMEM_ENABLE"] == "1"
+        assert env["NCCL_CUMEM_ENABLE"] == "1"
+        # The recipe gives 1800 s; a 626 GB model gets the platform's hour.
+        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
         assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:"), "the recipe's own env stays"
         assert "deep_gemm_mega_moe" not in extra, "not the B300 layout's"
 
@@ -180,3 +182,19 @@ class TestNewModel:
     def test_a_model_without_a_recipe_is_unchanged(self, new_model):
         _, out, _ = new_model([], llama(), STOCKHOLM)
         assert "gpuNames" not in _manifest(out)["spec"]
+
+
+def test_a_group_of_a_recipes_gpu_type_gets_that_types_flags(new_model):
+    # Ergo in bf16 (2.2 TB) fits no single node: a group of H200 nodes needs
+    # the H200 layout's MoE kernel (Marlin) and environment all the same.
+    big = ergo()
+    big.checkpoint_quant = big.checkpoint_quant_method = ""
+    big.checkpoint_bytes = 0
+    big.model_id = "Amazon-FMR/Ergo-bf16"
+    code, out, err = new_model([], big, STOCKHOLM)
+    assert code == 0, out + err
+    m = _manifest(out)
+    assert m["kind"] == "MultiNodeEndpoint" and m["spec"]["gpuNames"] == ["h200"]
+    extra = m["spec"]["extraArgs"]
+    assert extra[extra.index("--moe-backend") + 1] == "marlin"
+    assert m["spec"]["extraEnv"]["NCCL_CUMEM_ENABLE"] == "1"

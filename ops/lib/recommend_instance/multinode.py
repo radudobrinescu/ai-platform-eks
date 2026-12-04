@@ -160,11 +160,15 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
-    extra = [*extra, *recipe_extra_args(recipe, user_flags)]
+    # A recipe layout's flags and environment are its GPU type's (the MoE kernel
+    # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
+    # one node does, though the group's parallelism is its own.
+    gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
+    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe))
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout))
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
