@@ -6,12 +6,11 @@ metadata:
   labels:
     app: litellm
 spec:
-  # 2 replicas: LiteLLM is the single front door for ALL inference (Open WebUI,
-  # every team API key, the Bedrock path), and it's stateless (state lives in
-  # platform-db), so a second replica removes it as a single point of failure and
-  # makes the PodDisruptionBudget below meaningful (maxUnavailable:1 on 1 replica
-  # was a no-op). Requests are idempotent proxy calls, so round-robin is fine.
-  replicas: 2
+  # No replica count: the HorizontalPodAutoscaler in litellm-scaling.yaml sets
+  # it (at least 2: LiteLLM is the single front door for all inference, and the
+  # PodDisruptionBudget below needs a second replica). State lives in
+  # platform-db and the shared rate-limit counters in Redis (same file), so
+  # round-robin across replicas is fine.
   selector:
     matchLabels:
       app: litellm
@@ -33,6 +32,9 @@ spec:
       # unaffected. The EKS Pod Identity webhook injects AWS_REGION here when
       # the role annotation is present, which the Bedrock model config reads.
       serviceAccountName: litellm
+      # Answers stream for minutes: a pod leaving (scale-down, roll) gets two
+      # minutes to finish them.
+      terminationGracePeriodSeconds: 120
       containers:
         - name: litellm
           image: litellm/litellm:v1.108.10-lts
@@ -40,6 +42,12 @@ spec:
           ports:
             - containerPort: 4000
           env:
+            # Shared rate-limit counters (rpm, tpm, parallel requests) for all
+            # replicas: litellm-scaling.yaml.
+            - name: REDIS_HOST
+              value: litellm-redis
+            - name: REDIS_PORT
+              value: "6379"
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -156,24 +164,47 @@ spec:
             - name: config
               mountPath: /app/config.yaml
               subPath: config.yaml
+          # Under load a worker is busy, not dead: it answers these after more
+          # than a second (found at 128 users, 2026-12-05: with 1 s timeouts the
+          # kubelet restarted busy pods and the Service dropped them, resetting
+          # their streams). Generous timeouts; liveness restarts only a pod stuck
+          # for 90 s; start-up (database migration) has its own probe.
+          startupProbe:
+            httpGet:
+              path: /health/liveliness
+              port: 4000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /health/liveliness
               port: 4000
-            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /health/liveliness
               port: 4000
-            initialDelaySeconds: 30
             periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # On scale-down: leave the Service's endpoints first, then let the
+          # streams in flight finish (uvicorn waits for open requests on SIGTERM).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             # Request sized to observed use on LiteLLM v1.83.14: 1.0-1.35Gi per
             # replica at idle after boot + prisma migrate. With a 1Gi request the
             # kubelet evicted a replica from a 4GiB node under memory pressure
             # (found in testing on Kubernetes 1.37). The 2Gi limit is unchanged.
+            # CPU: one worker uses one core (an async Python process); the
+            # autoscaler adds pods at 70% of it (litellm-scaling.yaml).
             requests:
-              cpu: 500m
+              cpu: "1"
               memory: 1536Mi
             limits:
               cpu: "1"

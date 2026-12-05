@@ -115,7 +115,10 @@ def test_prometheus_scrapes_every_litellm_pod():
     awake), and counted only part of the real ones. Each pod is its own target,
     found through a headless Service (one DNS A record per ready pod)."""
     deploy, services = _litellm_services()
-    assert deploy["spec"]["replicas"] > 1, "with one replica the Service would do"
+    hpa = next(d for f in sorted((ROOT / "platform/services/litellm").glob("*.yaml"))
+               for d in yaml.safe_load_all(f.read_text(encoding="utf-8"))
+               if d and d["kind"] == "HorizontalPodAutoscaler" and d["metadata"]["name"] == "litellm")
+    assert hpa["spec"]["minReplicas"] > 1, "with one replica the Service would do"
     headless = [s for s in services if s["spec"].get("clusterIP") == "None"]
     assert len(headless) == 1, "one headless Service over the LiteLLM pods"
     svc = headless[0]
