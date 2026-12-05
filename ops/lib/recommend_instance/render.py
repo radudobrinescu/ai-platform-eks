@@ -1110,6 +1110,11 @@ def _expand_extra_args(raw: list) -> list[str]:
                 if isinstance(el, bool) or not isinstance(el, (str, int, float)):
                     sys.exit(f"error: --extra-arg array elements must be strings or numbers, got {el!r}")
                 out.append(str(el))
+        elif isinstance(s, str) and s.startswith("-") and " " in s:
+            # "--max-num-seqs 64" in one string: the flag and its value (a JSON
+            # payload after the flag stays one token).
+            flag, value = s.split(" ", 1)
+            out += [flag, value.strip()]
         else:
             out.append(item)
     return out

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 from . import __doc__ as _PKG_DOC
@@ -11,12 +12,12 @@ from . import cache, multinode
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
-from .paths import is_valid_image_ref, is_valid_instance_type
+from .paths import is_valid_hf_model_id, is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
 from . import context
 from .recipes import recipe_for, restrict_to_documented
 from .vllm_support import explain, unsupported_reason
-from .recommend import apply_recipe_layouts, find_options
+from .recommend import apply_recipe_layouts, find_options, host_memory_required_gib
 from .render import print_human, print_json
 from .scaling import (
     DEFAULT_INPUT_TOKENS,
@@ -202,6 +203,41 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Flags the manifest always sets, and where to set them instead.
+_MANAGED_FLAGS = {
+    "--max-model-len": "use --seq N (or omit it: the model's full window)",
+    "--tensor-parallel-size": "use --tp N", "-tp": "use --tp N",
+    "--pipeline-parallel-size": "use --nodes N (pipeline parallel across nodes)", "-pp": "use --nodes N",
+    "--tool-call-parser": "use --tool-call-parser NAME",
+    "--served-model-name": "the platform names the model after its Hugging Face id",
+    "--model": "the model is new-model's first argument",
+    "--host": "the platform serves on its own host and port", "--port": "the platform serves on its own port",
+}
+_ENCODER = re.compile(r"(ForMaskedLM|ForSequenceClassification|ForTokenClassification|ForQuestionAnswering"
+                      r"|ForMultipleChoice)$")
+_ENCODER_MODELS = frozenset({"BertModel", "RobertaModel", "XLMRobertaModel", "DistilBertModel", "MPNetModel",
+                             "NomicBertModel", "ModernBertModel", "DebertaV2Model", "ElectraModel",
+                             "CamembertModel", "T5EncoderModel"})
+
+
+def _managed_extra_arg(raw: list | None) -> tuple[str, str] | None:
+    from .render import _expand_extra_args
+    for tok in _expand_extra_args(list(raw or [])):
+        name = tok.split("=", 1)[0]
+        if name in _MANAGED_FLAGS:
+            return name, _MANAGED_FLAGS[name]
+    return None
+
+
+def _encoder_model(architecture: str) -> str:
+    """What the architecture is when it is not a generative model ("" when it is)."""
+    if architecture in _ENCODER_MODELS:
+        return "an encoder (embedding) model"
+    if _ENCODER.search(architecture):
+        return "a classification or masked-language model (an encoder, used for embeddings)"
+    return ""
+
+
 def _cheapest_usable(opts: list, floor: float):
     """The cheapest option whose users get at least `floor` tok/s each, unless
     it costs more than MAX_FLOOR_PREMIUM times the cheapest that fits: then the
@@ -302,6 +338,20 @@ def main(argv: list[str] | None = None) -> int:
     # Every other path needs a model to size/recommend.
     if not args.model:
         p.error("the 'model' argument is required (unless using --undeploy)")
+    if not is_valid_hf_model_id(args.model):
+        sys.exit(f"error: {args.model!r} is not a Hugging Face model id (expected org/name, e.g. "
+                 f"Qwen/Qwen2.5-7B-Instruct).")
+    if args.batch is not None and args.batch < 1:
+        sys.exit("error: --batch must be >= 1")
+    if args.limit is not None and args.limit < 1:
+        sys.exit("error: --limit must be >= 1")
+    managed = _managed_extra_arg(args.extra_arg)
+    if managed:
+        sys.exit(f"error: --extra-arg {managed[0]} sets what the manifest already sets: {managed[1]}.")
+    if args.instance_type and is_valid_instance_type(args.instance_type) and \
+            not any(i.name == args.instance_type for i in INSTANCES):
+        sys.exit(f"error: --instance-type {args.instance_type} is not a GPU instance in the catalog, so the "
+                 f"model cannot be sized against it. Pick a supported GPU type, or drop --instance-type.")
 
     if not 0.0 <= args.safety_margin < 0.5:
         sys.exit("error: --safety-margin must be in [0.0, 0.5)")
@@ -364,6 +414,18 @@ def main(argv: list[str] | None = None) -> int:
     args.seq, args.max_model_len, too_long = context.resolve(args.seq, model.max_position, model.rope_scaled)
     if too_long:
         sys.exit(f"error: {too_long}")
+    if args.avg_context is not None and args.avg_context > model.max_position:
+        sys.exit(f"error: --avg-context {args.avg_context:,} is longer than the model's context window "
+                 f"({model.max_position:,} tokens).")
+    not_generative = _encoder_model(model.architecture or "")
+    if not_generative:
+        sys.exit(f"error: {model.model_id} is {not_generative} ({model.architecture}). new-model sizes and "
+                 f"deploys generative models, served on the chat and completions API; an embedding or "
+                 f"classification model is not one.")
+    if args.tp and model.num_heads % args.tp:
+        fits = [t for t in (1, 2, 4, 8) if model.num_heads % t == 0]
+        sys.exit(f"error: --tp {args.tp} does not divide the model's {model.num_heads} attention heads "
+                 f"(tensor parallelism splits them evenly): use --tp {' or '.join(map(str, fits))}, or omit it.")
     # A model newer than the platform's vLLM release would crash-loop on its GPU
     # node: stop before anything is written, unless an image is chosen for it.
     recipe = recipe_for(model.architecture or "", model.model_id)
@@ -440,6 +502,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"would stay Pending. Pick a type the NodePool allows, or drop "
                 f"--instance-type to let the recommender choose.")
         pinned = next((o for o in opts if o.instance.name == args.instance_type), None)
+        host_need = host_memory_required_gib(model, args.quant)
+        if pinned is None and inst.mem_gb < host_need and vram.total_gb <= inst.total_vram_gb:
+            sys.exit(
+                f"error: {args.model} fits {args.instance_type}'s GPU memory ({inst.total_vram_gb} GiB) but not its "
+                f"host memory: the model's pod needs ~{host_need} GiB (vLLM stages the weights through host "
+                f"memory while loading) and {args.instance_type} has {inst.mem_gb} GiB. Use a larger size of the "
+                f"same family, or drop --instance-type.")
         if pinned is None:
             sys.exit(
                 f"error: {args.model} does not fit on {args.instance_type} "
@@ -486,6 +555,15 @@ def main(argv: list[str] | None = None) -> int:
         if fleets and (args.users > effective_cap or cheaper_fleet):
             args.target_users = args.users
             scaling = fleets
+
+    # A target no option reaches: say so, and what the fastest one gives.
+    if best is not None and args.target_tok_s > 0 and best.per_user_tok_s_at_users < args.target_tok_s \
+            and (scaling is None or scaling[0].slo_unmet):
+        fastest = max(opts, key=lambda o: o.per_user_tok_s_at_users)
+        sys.stderr.write(
+            f"warning: no option reaches {args.target_tok_s:,.0f} tok/s per user; the fastest here, "
+            f"{fastest.instance.name}, gives ~{fastest.per_user_tok_s_at_users:,.0f} tok/s. Lower "
+            f"--target-tok-s, or use a smaller model or a quantized checkpoint (fewer bytes per token).\n")
 
     # The llm-d tiers run a model on one node with tensor parallelism only. If
     # the layout that goes into the manifest needs pipeline parallelism, an llm-d

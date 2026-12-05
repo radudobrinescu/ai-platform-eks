@@ -19,6 +19,7 @@ from .catalog import KV_BYTES
 
 AUTO_MAX_MODEL_LEN = -1
 SIZING_SEQ = 8192
+MIN_SEQ = 256                       # a prompt and an answer; vLLM refuses 0 and negatives
 GPU_MEMORY_UTILIZATION = 0.9        # what the serving kinds pass to vLLM
 OVERHEAD = 1.15                     # weights + framework, CUDA graphs, fragmentation (vram.py's pad)
 
@@ -30,6 +31,9 @@ def resolve(seq: int | None, window: int, rope_scaled: bool) -> tuple[int, int, 
     max_position_embeddings."""
     if seq is None:
         return min(SIZING_SEQ, window), AUTO_MAX_MODEL_LEN, ""
+    if seq < MIN_SEQ:
+        return seq, seq, (f"--seq {seq} is too short to serve a request: use at least {MIN_SEQ} tokens "
+                          f"(a prompt and its answer), or omit --seq for the model's full window.")
     if seq > window and not rope_scaled:
         return seq, seq, (
             f"--seq {seq:,} is longer than the model's context window ({window:,} tokens, "
