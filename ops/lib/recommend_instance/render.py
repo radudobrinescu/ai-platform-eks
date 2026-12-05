@@ -256,6 +256,7 @@ def _diagnose_no_fit(
     gets a concrete re-run instead of a dead end. `best is None` means no
     instance can hold the model at all (VRAM/host-RAM), independent of price."""
     from .catalog import INSTANCES
+    from .multinode import MAX_NODES
 
     prices = prices or {}
     need = estimate_vram(model, args.quant, args.kv_quant, args.seq, args.batch, 1,
@@ -288,7 +289,7 @@ def _diagnose_no_fit(
     else:
         print(f"{largest_line}  {C.YELLOW}→ has room; blocked by host RAM or "
               f"a parallelism constraint{C.RESET}")
-    print(f"  {C.DIM}No single node holds it, and no group of up to 4 nodes with EFA "
+    print(f"  {C.DIM}No single node holds it, and no group of up to {MAX_NODES} nodes with EFA "
           f"(MultiNodeEndpoint) either. " + ("Pick a smaller checkpoint." if model.checkpoint_quant_method
                                              else "Use a smaller precision or a smaller checkpoint.") + f"{C.RESET}")
 

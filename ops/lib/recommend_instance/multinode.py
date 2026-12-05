@@ -1,7 +1,7 @@
 """Sizing and the manifest for a model served across several nodes.
 
 A MultiNodeEndpoint (platform/config/kro/multinode-endpoint.yaml) runs one
-model on a group of 2 to 4 identical nodes: tensor parallel over a node's
+model on a group of 2 to 8 identical nodes: tensor parallel over a node's
 GPUs, pipeline parallel over the nodes. new-model uses it when no single
 instance type fits the model, or when asked with --nodes N.
 
@@ -25,7 +25,9 @@ from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, g
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
 
-MIN_NODES, MAX_NODES = 2, 4
+# Up to 8: a model of hundreds of GB fits only 5 or more nodes of a small-GPU
+# type (Ergo, 583 GiB, on g6.48xlarge: 8x L4 = 179 GiB per node).
+MIN_NODES, MAX_NODES = 2, 8
 # Pipeline stages are not perfectly even: the first holds the embeddings and
 # the last the LM head. Size each node for this share more than 1/N.
 STAGE_IMBALANCE = 1.10

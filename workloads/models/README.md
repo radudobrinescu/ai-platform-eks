@@ -132,7 +132,7 @@ has no subnet, and prints the purchase command and the tfvar
 
 ## A model across several nodes (MultiNodeEndpoint)
 
-A model larger than any single node in the region is served by a group of 2 to 4
+A model larger than any single node in the region is served by a group of 2 to 8
 identical nodes: tensor parallel over a node's GPUs, pipeline parallel over the
 nodes, with the nodes' traffic over EFA. `new-model` chooses this on its own when
 no single instance type holds the model, and writes a `MultiNodeEndpoint`; ask for
