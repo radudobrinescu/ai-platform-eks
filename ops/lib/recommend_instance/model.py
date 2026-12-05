@@ -10,6 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import arch
 from .catalog import HF_API, HF_RAW_CONFIG, HF_RAW_FILE
 
 
@@ -65,6 +66,12 @@ class ModelSpec:
     # config.json extends the window by RoPE scaling (rope_scaling / rope_parameters
     # with a factor): vLLM then accepts a max_model_len above max_position.
     rope_scaled:             bool = False
+    # From config.json (arch.py): which layers hold a KV cache and how much
+    # (None: every layer full attention, K+V per KV head), and for an MoE the
+    # parameters one token reads and those of all routed experts (0: unknown).
+    attn:                    "arch.Attention | None" = None
+    active_params:           int = 0
+    expert_params:           int = 0
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -107,19 +114,23 @@ def checkpoint_quant_from_config(cfg: dict[str, Any]) -> tuple[str, str]:
 
 
 def _checkpoint_bytes(model_id: str, token: str | None) -> int:
-    """Size on disk of a checkpoint's weights: the safetensors index's
-    total_size, else the sum of the repo's *.safetensors files. 0 if unknown."""
+    """Size on disk of a checkpoint's weights: the sum of the repo's
+    *.safetensors files (what a node downloads and holds), else the safetensors
+    index's total_size (deepseek-ai/DeepSeek-V3's index says 1.369 TB for 688.6
+    GB of files). 0 if unknown."""
     try:
-        index = _http_get_json(HF_RAW_FILE.format(model_id, "model.safetensors.index.json"), token)
-        total = int((index.get("metadata") or {}).get("total_size") or 0)
-        if total > 0:
-            return total
+        info = _http_get_json(HF_API.format(model_id) + "?blobs=true", token)
+        # Only the files at the top of the repo: vLLM loads those (gpt-oss also
+        # ships its weights again under original/).
+        files = sum(int(s.get("size") or 0) for s in info.get("siblings") or []
+                    if str(s.get("rfilename", "")).endswith(".safetensors") and "/" not in str(s.get("rfilename")))
+        if files > 0:
+            return files
     except Exception:
         pass
     try:
-        info = _http_get_json(HF_API.format(model_id) + "?blobs=true", token)
-        return sum(int(s.get("size") or 0) for s in info.get("siblings") or []
-                   if str(s.get("rfilename", "")).endswith(".safetensors"))
+        index = _http_get_json(HF_RAW_FILE.format(model_id, "model.safetensors.index.json"), token)
+        return int((index.get("metadata") or {}).get("total_size") or 0)
     except Exception:
         return 0
 
@@ -153,7 +164,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         cfg = _http_get_json(HF_RAW_CONFIG.format(model_id), token)
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            sys.exit(f"error: {model_id} is gated. Set HF_TOKEN=hf_... and retry.")
+            sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
+                     f"(Hugging Face answers both the same without a token). If it is gated: accept its "
+                     f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
         if e.code == 404:
             # Distinguish "model doesn't exist" from "model exists but has no
             # config.json" (typical for GGUF-only repos, ONNX exports, etc).
@@ -170,6 +183,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         sys.exit(f"error: failed to fetch config.json for {model_id}: {e}")
     except urllib.error.URLError as e:
         sys.exit(f"error: network failure fetching {model_id}: {e.reason}")
+    except ValueError:
+        sys.exit(f"error: unexpected reply from Hugging Face for {model_id}: its config.json is not JSON. "
+                 f"Check the model id (org/name).")
 
     # Some multi-modal models nest the text config.
     if "text_config" in cfg and isinstance(cfg["text_config"], dict):
@@ -182,21 +198,20 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         num_heads    = int(cfg.get("num_attention_heads") or cfg["n_head"])
         vocab_size   = int(cfg.get("vocab_size", 32000))
     except (KeyError, TypeError, ValueError):
-        sys.exit(f"error: {model_id} config.json missing required transformer fields.")
+        arch_name = (cfg.get("architectures") or ["unknown"])[0]
+        sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
+                 f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
+                 f"models such as Mamba are not supported by its sizing.")
 
     num_kv_heads = int(cfg.get("num_key_value_heads", num_heads))
     head_dim     = int(cfg.get("head_dim", hidden_size // num_heads))
-    max_position = int(cfg.get("max_position_embeddings", 4096))
+    max_position = arch.context_window(cfg)
     intermediate = int(cfg.get("intermediate_size", 4 * hidden_size))
     architecture = (cfg.get("architectures") or [""])[0]
 
-    # MoE detection.
-    num_experts    = int(cfg.get("num_local_experts") or cfg.get("num_experts") or 0)
-    # Active experts per token — key spelling varies by family: Mixtral/Qwen use
-    # `num_experts_per_tok`, DBRX `moe_k`, Kimi-K3 `num_experts_per_token`.
-    active_experts = int(cfg.get("num_experts_per_tok")
-                         or cfg.get("num_experts_per_token")
-                         or cfg.get("moe_k") or 0)
+    # MoE detection (arch.moe knows each family's names, DeepSeek's n_routed_experts too).
+    routing        = arch.moe(cfg, params=1)
+    num_experts, active_experts = routing.experts, routing.active
     is_moe         = num_experts > 1
 
     # 2. Parameter count — try HF's reported safetensors total first.
@@ -247,6 +262,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         warnings.append(f"checkpoint is quantized ({ckpt_method}) but its size on disk is unknown; "
                         f"sizing from the parameter count")
 
+    moe_facts = arch.moe(cfg, params)
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -268,4 +284,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_bytes=ckpt_bytes,
         has_remote_code=bool(cfg.get("auto_map")),
         rope_scaled=_rope_scaled(cfg),
+        attn=arch.attention(cfg),
+        active_params=int(arch.reconcile_active(moe_facts.active_params, arch.named_active_params(model_id)))
+        if is_moe else 0,
+        expert_params=moe_facts.expert_params if is_moe else 0,
     )

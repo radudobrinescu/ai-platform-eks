@@ -17,7 +17,8 @@ from .catalog import (
 from .catalog import region_offers
 from .model import ModelSpec
 from .precision import weight_bytes
-from .throughput import MoeProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s
+from .throughput import (MoeProfile, StepProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s,
+                         step_profile)
 
 
 # --------------------------------------------------------------------------- #
@@ -50,6 +51,9 @@ class Option:
     moe:                MoeProfile | None = None
     # A recipe layout's data parallelism (1 = none): engines of tp_degree GPUs.
     dp_degree:          int = 1
+    # The cost of one decode step (throughput.step_profile): per-user speed at
+    # any load comes from it.
+    step:               "StepProfile | None" = None
 
     @property
     def total_gpus(self) -> int:
@@ -213,7 +217,7 @@ def _best_config_for_instance(
             shared_mode=False, kv_q=kv_q,
             tp_degree=tp, pp_degree=pp,
         )
-        score = per_user_tok_s(ss, max(1, users))
+        score = per_user_tok_s(ss, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp))
         # Tiebreaker: smaller (tp+pp) wins (less coordination), then larger TP wins.
         scored.append((score, -(tp + pp), tp))
     scored.sort(reverse=True)
@@ -222,15 +226,17 @@ def _best_config_for_instance(
     best_tp = best_idx[2]
     for tp, pp in configs:
         if tp == best_tp and per_user_tok_s(
-            single_stream_decode_tok_s(
-                inst, model, weight_q, tp * pp,
-                shared_mode=False, kv_q=kv_q,
-                tp_degree=tp, pp_degree=pp,
-            ),
-            max(1, users),
+            0.0, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp),
         ) == best_idx[0]:
             return (tp, pp)
     return configs[0]
+
+
+def host_memory_required_gib(model: ModelSpec, weight_q: str) -> int:
+    """Host memory a node needs for the model's pod: workerMemory (the weights
+    plus 4 GiB: vLLM stages them through host memory while loading, at least
+    8 GiB) and 4 GiB for Kubernetes and the system."""
+    return max(8, math.ceil(weight_bytes(model, weight_q) / (1024 ** 3) + 4)) + 4
 
 
 def find_options(
@@ -246,6 +252,9 @@ def find_options(
     weight_q:           str = "bf16",
     kv_q:               str = "fp16",
     users:              int = 1,
+    context:            int = 1024,       # tokens of KV per running sequence (the workload's average)
+    input_tokens:       int = 0,          # prompt / answer per request (prefill load; 0: not counted)
+    output_tokens:      int = 0,
 ) -> list[Option]:
     options: list[Option] = []
 
@@ -283,12 +292,8 @@ def find_options(
         # instance must have enough host RAM after the K8s system reservation
         # and daemonsets (~4 GiB). Use a 4 GiB safety buffer above the
         # workerMemory request.
-        if model is not None:
-            weights_gb_for_check = weight_bytes(model, weight_q) / (1024 ** 3)
-            required_worker_mem_gib = max(8, math.ceil(weights_gb_for_check + 4))
-            host_mem_required_gib = required_worker_mem_gib + 4   # K8s + system overhead
-            if inst.mem_gb < host_mem_required_gib:
-                continue   # instance can't host the worker pod even before scheduling overhead
+        if model is not None and inst.mem_gb < host_memory_required_gib(model, weight_q):
+            continue   # instance can't host the worker pod even before scheduling overhead
 
         nodepool, shared_eligible = _classify_nodepool(
             inst, tp, per_gpu, safety_margin,
@@ -331,13 +336,16 @@ def find_options(
         # that's handled in the presentation layer, not here.
         single_stream = 0.0
         per_user_at_users = 0.0
+        step = None
         if model is not None:
             single_stream = single_stream_decode_tok_s(
                 inst, model, weight_q, total_gpus,
                 shared_mode=False, kv_q=kv_q,
                 tp_degree=tp, pp_degree=pp,
             )
-            per_user_at_users = per_user_tok_s(single_stream, max(1, users), moe_profile(model))
+            step = step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp, context=context,
+                                input_tokens=input_tokens, output_tokens=output_tokens)
+            per_user_at_users = per_user_tok_s(single_stream, max(1, users), step)
 
         # PR 4: quant ↔ hardware compatibility check.
         quant_warn = _quant_compat_warning(inst, weight_q, kv_q)
@@ -346,6 +354,7 @@ def find_options(
 
         options.append(Option(
             moe=moe_profile(model),
+            step=step,
             instance=inst,
             tp_degree=tp,
             pp_degree=pp,
@@ -379,12 +388,17 @@ def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q:
     for o in opts:
         layout = (layout_for(recipe, o.instance.gpu, o.total_gpus, tp_pin)
                   if recipe and o.pp_degree == 1 else None)
-        if layout is None or layout.dp == 1 and layout.tp == o.tp_degree:
+        if layout is None:   # a layout of the same shape still brings its expert parallelism
             out.append(o)
             continue
+        ep = bool(getattr(recipe, "expert_parallel", False))
         ss = single_stream_decode_tok_s(o.instance, model, weight_q, layout.tp, shared_mode=False, kv_q=kv_q,
-                                        tp_degree=layout.tp, pp_degree=1)
-        moe = moe_profile(model, dp=layout.dp)
-        out.append(replace(o, single_stream_tok_s=ss, moe=moe, dp_degree=layout.dp,
-                           per_user_tok_s_at_users=per_user_tok_s(ss, max(1, users), moe)))
+                                        tp_degree=layout.tp, pp_degree=1, expert_parallel=ep)
+        base = o.step
+        step = step_profile(o.instance, model, weight_q, kv_q, tp=layout.tp, pp=1, dp=layout.dp,
+                            context=base.context if base else 1024, expert_parallel=ep,
+                            input_tokens=base.input_tokens if base else 0,
+                            output_tokens=base.output_tokens if base else 0)
+        out.append(replace(o, single_stream_tok_s=ss, moe=moe_profile(model, dp=layout.dp), step=step,
+                           dp_degree=layout.dp, per_user_tok_s_at_users=per_user_tok_s(ss, max(1, users), step)))
     return out

@@ -61,6 +61,38 @@ To serve any open-source model instead, point a `VLLMEndpoint` at a HuggingFace
 model ID — including a model you've fine-tuned and pushed to HF (private repos need
 a token). The platform serves models; it does not train them.
 
+## Sizing for users and speed
+
+`new-model` estimates the decode speed each user gets, and plans for it:
+
+- `--users N` is the number of requests running at the same time, not people
+  signed in. If one instance would give them less than a usable speed (10 tok/s
+  each, about reading speed), or if replicas of a smaller type cost less, it plans
+  a fleet of replicas. The speed it shows is at that load.
+- `--target-tok-s X` sets the speed per user instead of the 10 tok/s floor.
+  `--target-tok-s 0` removes the floor.
+- `--workload chat|rag|code|summarization|batch` fills in what you did not pass:
+  users, speed target, and the prompt and answer lengths. The prompt lengths are
+  about 1.5K tokens for chat, 6K for RAG and 8K for code and summarization; they
+  count, because processing a prompt takes GPU time from the running answers.
+- With no speed target, the cheapest option that fits is skipped for a faster
+  one when it is too slow, but only if the faster one costs at most 2.5 times as
+  much. Above that, the cheap option stays and the output names the faster one.
+
+The estimate models one engine step:
+- the weights it reads (for a mixture-of-experts model, the experts its tokens
+  touch), every running sequence's KV cache, and at large batches, compute;
+- per layer, the tensor-parallel communication, and for expert parallelism, the
+  all-to-all;
+- at most vLLM's limit of running sequences per engine (256, or 1024 on GPUs of
+  70 GiB or more other than A100); further requests wait.
+
+It is calibrated on measurements of gemma-3-12b (4x A100) and Amazon-FMR/Ergo
+(8x H200, 1 to 64 users, within 8 %), and validated for one-GPU dense models on
+L4 and L40S. Treat it as ±25 % and check with `vllm bench serve`. The model's
+`config.json` decides its KV cache size: sliding windows, MLA latents (DeepSeek),
+and attention layers only for hybrid models (Qwen4, Nemotron-H, Granite-4).
+
 ## Context length
 
 By default a model gets its **full context window**, as much of it as its node's

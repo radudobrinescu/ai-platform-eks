@@ -158,8 +158,9 @@ class TestWhatIfs:
 
     def test_the_int4_hint_says_it_needs_an_int4_checkpoint(self, new_model):
         _, out, _ = new_model([], llama(140e9))
-        hint = [ln for ln in out.splitlines() if "--quant int4" in ln and "cheaper" in ln]
-        assert hint and all("int4 checkpoint" in ln for ln in hint)
+        # The tip names the checkpoint it needs, not a flag that does nothing without one.
+        text = " ".join(out.split())
+        assert "Cheaper:" in text and "int4 checkpoint of this model" in text
 
 
 class TestRegionList:

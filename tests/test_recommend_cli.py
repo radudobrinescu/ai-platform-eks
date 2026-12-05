@@ -73,7 +73,7 @@ class TestPinnedInstanceTypeFleet:
         assert code == 0
         replicas, instance = _fleet_headline(out)
         assert instance == "g6.2xlarge"
-        assert replicas == 10   # 20 users per L4 at 70% utilisation -> 200 users
+        assert replicas > 1     # 200 users do not fit one L4 at a usable speed
 
     def test_manifest_matches_the_headline(self, new_model):
         _code, out, _err = new_model(self.ARGV)
@@ -85,24 +85,32 @@ class TestPinnedInstanceTypeFleet:
 
     def test_no_other_instance_type_is_selected(self, new_model):
         _code, out, _err = new_model(self.ARGV)
-        assert "Selected: 10× g6.2xlarge" in out
+        replicas, _ = _fleet_headline(out)
+        assert f"Selected: {replicas}× g6.2xlarge" in out
         assert "g7e.2xlarge" not in out.split("Cost levers")[0]
 
     def test_json_agrees(self, new_model):
         import json
         _code, out, _err = new_model(self.ARGV + ["--json"])
         doc = json.loads(out)
+        _code, text, _err = new_model(self.ARGV)
+        fleet = doc["scaling"]["recommended"]
         assert doc["recommended"]["instance"] == "g6.2xlarge"
-        assert doc["scaling"]["recommended"]["instance"] == "g6.2xlarge"
-        assert doc["scaling"]["recommended"]["replicas"] == 10
+        assert fleet["instance"] == "g6.2xlarge"
+        assert fleet["replicas"] == _fleet_headline(text)[0]
+        assert fleet["estimated_tok_s_per_user"] >= 10       # a usable speed for every user
         assert [a["instance"] for a in doc["scaling"]["alternatives"]] == ["g6.2xlarge"]
 
     def test_without_a_pin_the_cheapest_fleet_still_wins(self, new_model):
+        import json
         _code, out, _err = new_model(["org/m", "--tier", "vllm", "--users", "200"])
         replicas, instance = _fleet_headline(out)
-        assert (replicas, instance) == (1, "g7e.2xlarge")
+        _code, js, _err = new_model(["org/m", "--tier", "vllm", "--users", "200", "--json"])
+        fleets = json.loads(js)["scaling"]["alternatives"]
+        assert instance == fleets[0]["instance"]
+        assert fleets[0]["fleet_cost_usd_h"] == min(f["fleet_cost_usd_h"] for f in fleets)
         spec = _manifest(out)["spec"]
-        assert spec["replicas"] == 1 and "instanceType" not in spec
+        assert spec["replicas"] == replicas and "instanceType" not in spec
 
 
 class TestTypesTheNodePoolsRefuse:
@@ -159,7 +167,8 @@ class TestTypesTheNodePoolsRefuse:
         monkeypatch.setattr(recommend, "INSTANCES", t4)
         code, out, _err = new_model(self.SMALL_FP16, model=_model(3.0))
         assert code == 0 and "g4dn.xlarge" in out
-        assert "cannot be launched by this cluster" in out and "instance-family NotIn" in out
+        text = " ".join(out.split())        # warnings wrap at 100 columns
+        assert "cannot be launched by this cluster" in text and "instance-family NotIn" in text
 
 
 class TestTypesWithoutARegionalPrice:
@@ -195,7 +204,7 @@ class TestTypesWithoutARegionalPrice:
     def test_it_is_not_the_fleet_pick_and_is_flagged_in_the_fleet_table(self, new_model):
         # g7e.2xlarge is the cheapest fleet for 200 users at its us-east-1 price
         _code, out, _err = self._run(new_model, ["org/m", "--users", "200", "--limit", "40"], "g7e")
-        assert _fleet_headline(out) == (2, "g6e.xlarge")
+        assert not _fleet_headline(out)[1].startswith("g7e.")
         g7e = [ln for ln in out.splitlines() if re.match(r"\s+g7e\.", ln)]
         assert g7e and all(self.FLAG in ln for ln in g7e), g7e
 

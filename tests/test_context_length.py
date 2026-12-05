@@ -39,6 +39,7 @@ def new_model(monkeypatch, capsys):
     monkeypatch.delenv("PLATFORM_MODEL_CACHE_BUCKET", raising=False)
 
     def run(argv, spec):
+        # The decision box wraps long rows: compare text, not line breaks.
         monkeypatch.setattr(cli, "fetch_model", lambda _id, _t: spec)
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "eu-north-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
@@ -66,7 +67,7 @@ class TestDefault:
     def test_the_output_says_what_the_model_gets(self, new_model):
         _, out, _ = new_model([], qwen())
         assert "131,072" in out                       # the model's window
-        assert "sized for an 8,192-token" in out      # what the instance was chosen for
+        assert "sized for an 8,192-token" in " ".join(out.split())      # what the instance was chosen for
 
     def test_sizing_is_unchanged_so_no_recommendation_gets_more_expensive(self, new_model):
         _, auto, _ = new_model([], qwen())
@@ -79,7 +80,7 @@ class TestDefault:
         code, out, err = new_model([], qwen(window=4096))
         assert code == 0, out + err
         assert _spec(out)["maxModelLen"] == -1        # not 8192: vLLM would refuse it
-        assert "sized for a 4,096-token" in out
+        assert "sized for a 4,096-token" in " ".join(out.split())
 
     def test_multinode_too(self, new_model):
         code, out, err = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], qwen())

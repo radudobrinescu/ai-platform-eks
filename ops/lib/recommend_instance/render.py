@@ -8,11 +8,13 @@ import math
 import re
 import shlex
 import sys
+import textwrap
 
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
+from .decision import print_decision
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
                       recipe_extra_args,
@@ -20,8 +22,8 @@ from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, g
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
-from .throughput import _parallelism_efficiency, per_user_tok_s
-from .ux import _bar, _fmt_monthly, _palette, _ruler, _should_use_colour
+from .throughput import per_user_tok_s
+from .ux import _bar, _fmt_monthly, _palette, _should_use_colour
 from .vram import VramEstimate, estimate_vram
 
 
@@ -101,151 +103,36 @@ def _explain_recommendation(
     model: ModelSpec,
     scaling: "list[ScalingRecommendation] | None" = None,
 ) -> str:
-    """Generate a single-sentence rationale for why `best` was recommended.
-
-    The explanation walks down a hierarchy of "why":
-      1. The dominant constraint (cost, throughput, or fit)
-      2. Why this strategy (TP/PP/single-GPU)
-      3. Any caveats (quant warning, near VRAM limit, shared mode)
-
-    The runner-up — if there is one on a different instance type — is used
-    as the comparator: "picked X over Y because ...". This makes the
-    rationale concrete rather than abstract.
-
-    In fleet mode (when `scaling` is provided), the rationale is fleet-aware:
-    explains the replica count, per-instance load, and cost-per-fleet vs
-    the cheapest alternative.
-    """
+    """Why this pick, in one or two sentences, and the next option worth
+    knowing about (the box above already gives cost, speed and memory)."""
     if best is None:
         return ""
-
-    # In fleet mode, the recommendation is about the FLEET's chosen
-    # (instance, tp, pp) — which may differ from the single-instance `best`
-    # (the cheapest fitter at concurrency=1). Switch the explainer's anchor
-    # to the fleet pick so the rationale matches the headline banner.
-    fleet_best = scaling[0] if scaling else None
-    is_fleet = args.target_users is not None and fleet_best is not None
-    anchor = fleet_best.option if is_fleet else best
-
-    # Find a meaningful runner-up on a different instance type.
-    runner_up = None
-    for o in all_opts:
-        if o is anchor:
-            continue
-        if o.instance.name != anchor.instance.name:
-            runner_up = o
-            break
-
-    parts: list[str] = []
-
-    # --- Strategy explanation (TP vs PP vs single-GPU) -------------------- #
-    if anchor.tp_degree > 1 and anchor.pp_degree > 1:
-        strategy_phrase = (
-            f"TP={anchor.tp_degree} × PP={anchor.pp_degree} on {anchor.total_gpus} GPUs "
-            f"({'NVLink' if anchor.instance.has_nvlink else 'PCIe'})"
-        )
-    elif anchor.tp_degree > 1:
-        nvlink = "NVLink" if anchor.instance.has_nvlink else "PCIe"
-        strategy_phrase = (
-            f"TP={anchor.tp_degree} on {nvlink} (aggregate "
-            f"{anchor.instance.hbm_bandwidth_tb_s * anchor.tp_degree:.2f} TB/s HBM)"
-        )
-    elif anchor.pp_degree > 1:
-        strategy_phrase = (
-            f"PP={anchor.pp_degree} (sequential stages, no bandwidth aggregation)"
-        )
-    else:
-        strategy_phrase = (
-            f"single-GPU on {anchor.instance.gpu} "
-            f"({anchor.instance.hbm_bandwidth_tb_s:.2f} TB/s HBM)"
-        )
-
-    if is_fleet:
-        fb = fleet_best
-        parts.append(
-            f"{fb.replicas}× {anchor.instance.name} runs the model with {strategy_phrase}."
-        )
-        r_word = "replica" if fb.replicas == 1 else "replicas"
-        parts.append(
-            f"Each replica serves {fb.effective_capacity} concurrent users at "
-            f"~{fb.estimated_tok_s_per_user:.0f} tok/s/user; "
-            f"fleet of {fb.replicas} {r_word} covers {args.target_users} users at "
-            f"${fb.fleet_cost_usd_h:.2f}/hr (~{_fmt_monthly(fb.fleet_cost_usd_h)}/month)."
-        )
-        # Fleet-mode runner-up: cheapest alternative fleet config
-        if scaling and len(scaling) > 1:
-            alt = scaling[1]
-            if alt.option.instance.name != best.instance.name:
-                price_delta = (alt.fleet_cost_usd_h - fb.fleet_cost_usd_h) / max(alt.fleet_cost_usd_h, 1e-6)
-                if price_delta > 0.05:
-                    parts.append(
-                        f"Beats {alt.replicas}× {alt.option.instance.name} "
-                        f"by {price_delta * 100:.0f}% on total fleet cost."
-                    )
-    else:
-        parts.append(f"{anchor.instance.name} runs the model with {strategy_phrase}.")
-
-        # Throughput context (single-instance mode)
-        util_pct = 100.0 * anchor.per_gpu_need_gb / anchor.instance.vram_gb
-        if anchor.single_stream_tok_s > 0:
-            if args.users > 1:
-                actual_pu = per_user_tok_s(anchor.single_stream_tok_s, args.users, anchor.moe)
-                parts.append(
-                    f"At {args.users} concurrent users, each user gets "
-                    f"~{actual_pu:.0f} tok/s "
-                    f"(ceiling {anchor.single_stream_tok_s:.0f} tok/s single-stream)."
-                )
-            else:
-                parts.append(
-                    f"Single-stream throughput ~{anchor.single_stream_tok_s:.0f} tok/s, "
-                    f"{util_pct:.0f}% VRAM utilized."
-                )
-
-        # Why this instance over the runner-up?
-        if runner_up is not None and runner_up.single_stream_tok_s > 0:
-            price_delta = (runner_up.price_usd_h - anchor.price_usd_h) / runner_up.price_usd_h
-            speed_delta = (anchor.single_stream_tok_s - runner_up.single_stream_tok_s) / max(
-                runner_up.single_stream_tok_s, 1e-6
-            )
-            if price_delta > 0.10 and speed_delta > -0.20:
-                parts.append(
-                    f"Beats {runner_up.instance.name} by "
-                    f"{price_delta * 100:.0f}% on price."
-                )
-            elif speed_delta > 0.20:
-                parts.append(
-                    f"Beats {runner_up.instance.name} by "
-                    f"{speed_delta * 100:.0f}% on throughput."
-                )
-            elif speed_delta > 0.05:
-                parts.append(
-                    f"Slightly faster than {runner_up.instance.name} "
-                    f"({speed_delta * 100:.0f}% more tok/s)."
-                )
-
-    # --- Caveats (apply to both modes) ------------------------------------ #
-    util_pct = 100.0 * anchor.per_gpu_need_gb / anchor.instance.vram_gb
-    caveats: list[str] = []
-    if anchor.quant_warning:
-        caveats.append(f"⚠ {args.quant} on {anchor.instance.gpu} uses software emulation "
-                       f"(penalty already reflected in tok/s estimates)")
-    if util_pct > 80:
-        caveats.append(f"⚠ {util_pct:.0f}% VRAM used — limited headroom for "
-                       f"longer contexts or higher concurrency")
-    if anchor.shared_eligible and anchor.total_gpus == 1 and not is_fleet:
-        caveats.append(
-            f"could share GPU with up to {TIME_SLICE_REPLICAS} models "
-            f"via time-slicing (set shared: true to amortize cost)"
-        )
-    if anchor.over_price_ceiling:
-        caveats.append("over your --max-price ceiling — no cheaper option fits")
-    if caveats:
-        parts.append(" ".join(caveats[:2]))   # cap at 2 caveats
-
-    return " ".join(parts)
-
-
-
+    fleet = scaling[0] if scaling and args.target_users is not None else None
+    if fleet:
+        target = (f"{args.target_tok_s:.0f} tok/s" if args.target_tok_s > 0 else "a usable speed")
+        why = f"the cheapest fleet that gives every user {target}."
+        nxt = next((f for f in scaling[1:] if f.option.instance.name != fleet.option.instance.name
+                    and not f.slo_unmet), None)
+        if nxt:
+            why += (f" Next: {nxt.replicas}× {nxt.option.instance.name}, ${nxt.fleet_cost_usd_h:,.2f}/hr "
+                    f"(+{100 * (nxt.fleet_cost_usd_h / fleet.fleet_cost_usd_h - 1):.0f}%).")
+        return why[0].upper() + why[1:]
+    users = max(1, args.users)
+    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step or best.moe)
+    floor = getattr(args, "speed_floor", 0.0) or 0.0
+    why = ("The cheapest type that holds the model" + (" at a usable speed." if floor else "."))
+    if floor and best is not all_opts[0]:
+        cheap = all_opts[0]
+        why = (f"The cheapest type that gives a usable speed: {cheap.instance.name} costs less but gives "
+               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step or cheap.moe):.0f} tok/s.")
+    faster = next((o for o in all_opts if o.price_usd_h > best.price_usd_h
+                   and per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe) >= 1.5 * speed), None)
+    if faster and faster.price_usd_h <= 2 * best.price_usd_h:
+        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step or faster.moe)
+        why += (f" Faster: {faster.instance.name}, ~{f_speed:.0f} tok/s for "
+                f"${faster.price_usd_h - best.price_usd_h:,.2f}/hr more "
+                f"(+{100 * (faster.price_usd_h / best.price_usd_h - 1):.0f}%).")
+    return why
 
 def _diagnose_no_fit(
     model: ModelSpec,
@@ -391,10 +278,9 @@ def _int4_savings_hint(
     saved_mo = _fmt_monthly(best.price_usd_h - alt.price_usd_h)
     same_gpu = alt.instance.name == best.instance.name
     where = "on the same GPU" if same_gpu else f"on {alt.instance.name} ({alt.instance.gpu})"
-    return (f"{C.CYAN}--quant int4{C.RESET} fits {where} at "
-            f"{C.BOLD}${alt.price_usd_h:.2f}/hr{C.RESET} — {save_pct:.0f}% cheaper "
-            f"(~{saved_mo}/mo saved){C.DIM}; ~1-2% quality loss on benchmarks{C.RESET}"
-            f"  {C.YELLOW}(needs an int4 checkpoint of this model, e.g. AWQ/GPTQ){C.RESET}")
+    return (f"an int4 checkpoint of this model (AWQ or GPTQ, often on Hugging Face as <model>-AWQ) "
+            f"fits {where} at ${alt.price_usd_h:.2f}/hr, {save_pct:.0f}% less (~{saved_mo}/month), "
+            f"for ~1-2% quality on benchmarks. Run new-model with that checkpoint's id.")
 
 
 HF_TOKEN_PLACEHOLDER = "<your-hf-token>"
@@ -432,7 +318,6 @@ def print_human(
     prices:      dict[str, float | None] | None = None,
 ) -> None:
     C      = _palette(_should_use_colour(args))
-    ruler  = _ruler(71, C)
 
     # -------- 1. Recommendation banner ----------------------------------- #
     if best is None:
@@ -440,145 +325,44 @@ def print_human(
         _diagnose_no_fit(model, args, prices, C)
         return
 
-    util_pct  = 100.0 * best.per_gpu_need_gb / best.instance.vram_gb
-    marker    = f"{C.YELLOW}⚠{C.RESET}" if best.over_price_ceiling else f"{C.GREEN}✓{C.RESET}"
-    verdict   = f"{C.YELLOW}FITS, BUT OVER BUDGET{C.RESET}" if best.over_price_ceiling \
-                else f"{C.GREEN}RECOMMENDED{C.RESET}"
-    # Fleet mode: show fleet-aware banner. Otherwise: single-instance banner.
     fleet_best = scaling[0] if scaling else None
     is_fleet_mode = args.target_users is not None and fleet_best is not None
-
-    # In fleet mode, anchor labels to the fleet pick (which may differ from
-    # the single-instance `best` in instance type AND parallelism strategy).
     banner_opt = fleet_best.option if is_fleet_mode else best
-    shared_on = (not is_fleet_mode) and banner_opt.shared_eligible and banner_opt.total_gpus == 1
-    if shared_on:
-        mode_lbl = f"shared mode (up to {TIME_SLICE_REPLICAS} models per GPU)"
-    elif banner_opt.parallelism_label:
-        mode_lbl = banner_opt.parallelism_label
-    else:
-        mode_lbl = "dedicated GPU"
-
-    print()
-    print(f"  {C.DIM}Mode:{C.RESET} {C.BOLD}{_mode_line(args)}{C.RESET}")
-    print(ruler)
-
-    if is_fleet_mode:
-        # Headline = fleet recommendation, not single-instance
-        fb = fleet_best
-        fleet_verdict = (
-            f"{C.YELLOW}FLEET DOES NOT MEET SLO{C.RESET}" if fb.slo_unmet
-            else (f"{C.GREEN}RECOMMENDED FLEET (SLO-capped){C.RESET}" if fb.slo_capped
-                  else f"{C.GREEN}RECOMMENDED FLEET{C.RESET}")
-        )
-        fleet_marker = f"{C.YELLOW}⚠{C.RESET}" if fb.slo_unmet else f"{C.GREEN}✓{C.RESET}"
-        print(f"  {fleet_marker} {C.BOLD}{fleet_verdict}: "
-              f"{fb.replicas}× {fb.option.instance.name}{C.RESET} — "
-              f"{fb.option.total_gpus}× NVIDIA {fb.option.instance.gpu} per replica · {mode_lbl}")
-        fleet_monthly = _fmt_monthly(fb.fleet_cost_usd_h)
-        r_word = "replica" if fb.replicas == 1 else "replicas"
-        print(f"    {C.BOLD}${fb.fleet_cost_usd_h:.2f}/hr fleet{C.RESET}  ·  "
-              f"~{fleet_monthly}/month  ({C.DIM}${fb.option.price_usd_h:.2f}/hr × "
-              f"{fb.replicas} {r_word}{C.RESET})")
-        slo_tone = C.GREEN if fb.estimated_tok_s_per_user >= args.target_tok_s else C.YELLOW
-        print(f"    Capacity:    {fb.replicas} × {fb.effective_capacity} concurrent users "
-              f"= {fb.replicas * fb.effective_capacity} total"
-              f"{' (' + C.DIM + 'SLO-capped' + C.RESET + ')' if fb.slo_capped else ''}")
-        print(f"    Throughput:  {slo_tone}~{fb.estimated_tok_s_per_user:.0f} tok/s/user "
-              f"@ {fb.effective_capacity} concurrent per replica{C.RESET} "
-              f"{C.DIM}(SLO {args.target_tok_s:.0f}; ceiling "
-              f"{fb.option.single_stream_tok_s:.0f} tok/s){C.RESET}")
-        if best.quant_warning:
-            print(f"    {C.YELLOW}⚠ Quant compatibility: {best.quant_warning}{C.RESET}")
-    else:
-        # Single-instance banner (the original behaviour)
-        print(f"  {marker} {C.BOLD}{verdict}: {best.instance.name}{C.RESET} — "
-              f"{best.total_gpus}× NVIDIA {best.instance.gpu}, "
-              f"{best.instance.vram_gb} GB VRAM per GPU · {mode_lbl}")
-        monthly = _fmt_monthly(best.price_usd_h)
-        line    = f"    {C.BOLD}${best.price_usd_h:.2f}/hr{C.RESET}  ·  ~{monthly}/month"
-        if shared_on:
-            eff   = _fmt_monthly(best.price_usd_h / TIME_SLICE_REPLICAS)
-            line += (f"  ·  ~{eff}/month per model "
-                     f"if {TIME_SLICE_REPLICAS} share the GPU")
-        print(line)
-        headroom_tone = C.GREEN if util_pct < 60 else (C.YELLOW if util_pct < 85 else C.RED)
-        print(f"    Utilisation: {headroom_tone}{best.per_gpu_need_gb:.1f} / "
-              f"{best.instance.vram_gb} GB ({util_pct:.0f}%){C.RESET}  "
-              f"— {best.headroom_gb:.1f} GB headroom")
-        if best.single_stream_tok_s > 0:
-            actual_per_user = per_user_tok_s(best.single_stream_tok_s, args.users, best.moe)
-            per_user_label = (
-                f"~{actual_per_user:.0f} tok/s/user @ {args.users} concurrent"
-                if args.users > 1 else
-                f"~{best.single_stream_tok_s:.0f} tok/s single-stream"
-            )
-            # Show effective bandwidth (after parallelism overhead) rather than
-            # raw HBM × GPUs — the latter misleads when TP/PP overhead is high.
-            eff_bw = best.instance.hbm_bandwidth_tb_s * best.tp_degree
-            if best.total_gpus > 1:
-                eff_bw *= _parallelism_efficiency(
-                    best.tp_degree, best.pp_degree, best.instance.has_nvlink)
-            print(f"    Throughput:  {per_user_label} "
-                  f"{C.DIM}({best.instance.gpu}, "
-                  f"{eff_bw:.2f} TB/s effective){C.RESET}")
-        if best.quant_warning:
-            print(f"    {C.YELLOW}⚠ Quant compatibility: {best.quant_warning}{C.RESET}")
-        if best.instance.needs_capacity_block:
-            print(f"    {C.YELLOW}⚠ Capacity Block required: {best.instance.name} has no "
-                  f"practical on-demand pool. Reserve one (EC2 console → Capacity "
-                  f"Blocks for ML), then set gpu_capacity_reservation_ids = "
-                  f'["cr-..."] in your tfvars and re-apply the cluster stage.{C.RESET}')
-        if best.over_price_ceiling:
-            print(f"    {C.YELLOW}Note: exceeds --max-price ${args.max_price:.2f}/hr. "
-                  f"No cheaper option fits.{C.RESET}")
-    if banner_opt.no_regional_price:
-        print(f"    {C.YELLOW}⚠ {banner_opt.instance.name}: {_no_price_flag(args.region)} "
-              f"(${banner_opt.price_usd_h:.2f}/hr is the {CATALOG_PRICING_REGION} price). "
-              f"Check that {args.region} offers it before you deploy.{C.RESET}")
-    if not banner_opt.in_cluster:
-        print(f"    {C.YELLOW}⚠ {banner_opt.instance.name} cannot be launched by this cluster "
-              f"(the gpu-inference NodePool requires "
-              f"{nodepool_refusal(banner_opt.instance, 'gpu-inference')}) and no type it "
-              f"allows fits: the pod would stay Pending.{C.RESET}")
-    print(ruler)
+    print_decision(model, vram, best, args, scaling, C, warnings=_decision_warnings(best, banner_opt, args))
 
     # -------- 1b. Why this recommendation? ------------------------------- #
-    rationale = _explain_recommendation(best, opts, args, model, scaling)
+    rationale = None if getattr(args, "instance_type", None) else _explain_recommendation(best, opts, args, model, scaling)
     if rationale:
         print()
-        print(f"  {C.BOLD}Why:{C.RESET} {rationale}")
+        for i, line in enumerate(textwrap.wrap(rationale, width=94)):
+            print(f"  {C.BOLD}Why:{C.RESET} {line}" if i == 0 else f"       {line}")
     if not is_fleet_mode:
         hint = _int4_savings_hint(model, best, args, prices, C)
         if hint:
-            print(f"  {C.BOLD}💡 Cheaper:{C.RESET} {hint}")
+            for i, line in enumerate(textwrap.wrap(hint, width=90)):
+                print(f"  {C.BOLD}Cheaper:{C.RESET} {line}" if i == 0 else f"           {line}")
     if getattr(args, "_preset_applied", None):
         print(f"  {C.DIM}Workload preset '{args.workload}' applied: "
               f"{', '.join(args._preset_applied)}{C.RESET}")
 
     # -------- 2. MoE callout (if applicable) ----------------------------- #
     if model.is_moe and model.num_experts:
-        active = model.active_experts or 0
-        act_ratio = active / model.num_experts if model.num_experts else 0
-        dense_eq  = int(model.params * act_ratio) if active else model.params
-        print()
-        print(f"  {C.YELLOW}⚠ MoE:{C.RESET} {model.num_experts} experts, {active} active/token — "
-              f"all {_fmt_params(model.params)} reside in VRAM; "
-              f"bandwidth ≈ {_fmt_params(dense_eq)} active.")
+        active = model.active_params or int(model.params * (model.active_experts or 0) / model.num_experts)
+        print(f"  {C.DIM}Mixture of experts ({model.num_experts} experts, {model.active_experts} per token): all "
+              f"{_fmt_params(model.params)} parameters sit in GPU memory, each token reads ~{_fmt_params(active)}."
+              f"{C.RESET}")
 
     # -------- 3. Model + request summary (compact) ----------------------- #
     gqa = f"GQA {model.num_kv_heads}KV/{model.num_heads}Q" \
           if model.num_kv_heads and model.num_kv_heads != model.num_heads else \
           f"MHA {model.num_heads} heads"
-    display_users = args.users
-    print(f"\n{C.BOLD}Model:{C.RESET}   {model.model_id}  "
-          f"({C.DIM}{_fmt_params(model.params)} params, {model.num_layers} layers, "
-          f"{gqa}{C.RESET})")
-    ctx = (f"sized for {args.seq:,} tokens, served up to the model's {model.max_position:,}"
-           if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN else f"{args.seq:,}-token context")
-    print(f"{C.BOLD}Request:{C.RESET} {ctx} · "
-          f"{display_users} concurrent · weights {args.quant} · kv {args.kv_quant}"
-          f"{C.DIM}  (prices: {price_src}){C.RESET}")
+    detail = f", {model.num_layers} layers, {gqa}" if args.verbose else ""
+    info = (f"{_fmt_params(model.params)} parameters{detail}; weights {args.quant}, KV cache {args.kv_quant}; "
+            f"prices: {_price_words(price_src)}")
+    lines = textwrap.wrap(f"{model.model_id} ({info})", width=92)
+    print(f"\n{C.BOLD}Model:{C.RESET} {C.DIM}{lines[0]}{C.RESET}")
+    for line in lines[1:]:
+        print(f"       {C.DIM}{line}{C.RESET}")
     if "⚠" in price_src:
         print(f"  {C.YELLOW}⚠ Pricing fallback: catalog prices may not reflect "
               f"{args.region}. Use --refresh-prices with valid AWS credentials "
@@ -633,7 +417,7 @@ def print_human(
             useful: list[Option] = []
             best_tok_s_so_far = 0.0
             for o in within_budget:
-                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.moe)
+                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
                 if o_tok_s > best_tok_s_so_far or o is best:
                     useful.append(o)
                     best_tok_s_so_far = max(best_tok_s_so_far, o_tok_s)
@@ -655,7 +439,7 @@ def print_human(
             print(f"{C.DIM}  {'-'*15} {'-'*12} {'-'*10} "
                   f"{'-'*12} {'-'*6}  {'-'*7}  {'-'*9}  {'-'*10}{C.RESET}")
             for o, over in rows:
-                _print_table_row(o, C, over=over, users=args.users, region=args.region)
+                _print_table_row(o, C, over=over, users=args.users, region=args.region, chosen=o is best)
 
     # -------- 6. Fleet scaling (when auto-fleet is triggered) ------------ #
     if scaling:
@@ -678,10 +462,41 @@ def print_human(
           f"Monthly = hourly × 730h. Prices: {price_src}{C.RESET}")
 
 
-def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str = "") -> None:
+def _price_words(src: str) -> str:
+    """'cache (eu-north-1)' -> 'AWS price list, eu-north-1 (cached)'."""
+    if src.startswith("cache (") and src.endswith(")"):
+        return f"AWS price list, {src[7:-1]} (cached)"
+    return src
+
+
+def _decision_warnings(best: Option, banner_opt: Option, args: argparse.Namespace) -> list[str]:
+    """What the operator should know about the pick, each with what to do."""
+    out: list[str] = []
+    if best.quant_warning:
+        out.append(f"{best.quant_warning}")
+    if banner_opt.instance.needs_capacity_block:
+        out.append(f"{banner_opt.instance.name} has no practical on-demand pool: reserve one (EC2 → Capacity "
+                   f"Blocks for ML, ./platformctl capacity {banner_opt.instance.name}), then set "
+                   f'gpu_capacity_reservation_ids = ["cr-..."] in your tfvars and re-apply the cluster stage.')
+    if banner_opt.over_price_ceiling:
+        given = getattr(args, "max_price_given", True)
+        out.append(f"${banner_opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr"
+                   + ("" if given else " (the default; set --max-price to change it)") + ": nothing cheaper fits.")
+    if banner_opt.no_regional_price:
+        out.append(f"{banner_opt.instance.name}: {_no_price_flag(args.region)} (${banner_opt.price_usd_h:.2f}/hr is "
+                   f"the {CATALOG_PRICING_REGION} price). Check that {args.region} offers it before you deploy.")
+    if not banner_opt.in_cluster:
+        out.append(f"{banner_opt.instance.name} cannot be launched by this cluster (the gpu-inference NodePool "
+                   f"requires {nodepool_refusal(banner_opt.instance, 'gpu-inference')}) and no type it allows "
+                   f"fits: the pod would stay Pending.")
+    return out
+
+
+def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str = "",
+                     chosen: bool = False) -> None:
     strategy = o.parallelism_label or "1 GPU"
     usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.moe):.0f}"
+    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe):.0f}"
               if o.single_stream_tok_s > 0 else "?")
     price  = f"${o.price_usd_h:.2f}"
     month  = _fmt_monthly(o.price_usd_h)
@@ -702,8 +517,9 @@ def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str
         note_parts.append(f"{C.YELLOW}⚠ {_no_price_flag(region)}{C.RESET}")
     note = " · ".join(note_parts) if note_parts else ""
 
-    print(f"  {o.instance.name:<15} {o.instance.gpu:<12} {strategy:<10} "
-          f"{usage:<12} {tok_s:>6}  {price:>7}  {month:>9}  {note}")
+    lead = f"{C.GREEN}→{C.RESET} " if chosen else "  "
+    print(f"{lead}{o.instance.name:<15} {o.instance.gpu:<12} {strategy:<10} "
+          f"{usage:<12} {tok_s:>6}  {price:>7}  {month:>9}  {note}".rstrip())
 
 
 def _compute_alt_fleet_cost(
@@ -854,66 +670,48 @@ def _print_scaling_section(
     if not best_s:
         return
 
-    ruler = _ruler(71, C)
-    print(f"\n{ruler}")
-    slo_label = (
-        f"≥{args.target_tok_s:.0f} tok/s/user SLO, "
-        if args.target_tok_s > 0 else ""
-    )
-    print(f"  {C.BOLD}FLEET ALTERNATIVES{C.RESET} — {args.target_users} target users, "
-          f"{slo_label}{int(args.utilization * 100)}% util headroom")
-    print(ruler)
-
-    # Recommended fleet details (the headline is in the top banner now;
-    # this section is for per-instance detail and alternatives table).
+    target = (f"at least {args.target_tok_s:.0f} tok/s each" if args.target_tok_s > 0
+              else "a usable speed each")
+    print(f"\n{C.BOLD}Fleet options{C.RESET} {C.DIM}for {args.target_users:,} users, {target} "
+          f"(replicas run at {int(args.utilization * 100)}% of their capacity, for bursts){C.RESET}")
     strat = best_s.option.parallelism_label
-    strat_info = f" ({strat})" if strat else ""
-    print(f"\n  {C.DIM}Selected: {best_s.replicas}× {best_s.option.instance.name} "
-          f"({best_s.option.instance.gpu}{strat_info}) — "
-          f"max VRAM concurrency {best_s.max_concurrency_per_inst}, "
-          f"total GPUs {best_s.replicas * best_s.option.total_gpus}{C.RESET}")
+    strat_info = f", {strat}" if strat else ""
+    print(f"  {C.DIM}Selected: {best_s.replicas}× {best_s.option.instance.name} "
+          f"({best_s.option.instance.gpu}{strat_info}), "
+          f"{best_s.replicas * best_s.option.total_gpus} GPUs in all{C.RESET}")
 
-    if len(scaling) > 1:
-        # Dedupe by (gpu, num_gpus, tp_degree, pp_degree) — same logic as the
-        # single-instance alternatives table.
-        seen: set[tuple] = set()
-        deduped_scaling: list[ScalingRecommendation] = []
-        for s in scaling:
-            k = (s.option.instance.gpu, s.option.instance.num_gpus,
-                 s.option.tp_degree, s.option.pp_degree)
-            if k in seen:
-                continue
+    seen: set[tuple] = set()
+    deduped_scaling: list[ScalingRecommendation] = []
+    for s in scaling:
+        k = (s.option.instance.gpu, s.option.instance.num_gpus, s.option.tp_degree, s.option.pp_degree)
+        if k not in seen:
             seen.add(k)
             deduped_scaling.append(s)
-
-        print(f"\n  {C.BOLD}Fleet alternatives{C.RESET} "
-              f"(sorted by total fleet cost; ⚠ = SLO unmet; "
-              f"{C.DIM}duplicates by GPU+strategy hidden{C.RESET})\n")
-        header = (f"    {'INSTANCE':<15} {'GPU':<12} {'STRATEGY':<10} "
-                  f"{'CONC/INST':>9}  {'REPLICAS':>8}  {'TOK/S':>6}  "
-                  f"{'FLEET $/HR':>10}  {'FLEET/MO':>9}  {'NODEPOOL':<14}")
-        print(f"{C.DIM}{header}{C.RESET}")
-        print(f"{C.DIM}    {'-'*15} {'-'*12} {'-'*10} "
-              f"{'-'*9}  {'-'*8}  {'-'*6}  {'-'*10}  {'-'*9}  {'-'*14}{C.RESET}")
-
-        for s in deduped_scaling[: args.limit]:
-            tone = C.GREEN if s is best_s else (C.YELLOW if s.slo_unmet else "")
-            reset = C.RESET if tone else ""
-            marker = "→ " if s is best_s else ("⚠ " if s.slo_unmet else "  ")
-            s_strat = s.option.parallelism_label or "1 GPU"
-            tok_s_str = f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?"
-            suffix = ""
-            if s.option.quant_warning:
-                suffix = f" {C.YELLOW}⚠ quant{C.RESET}"
-            if s.option.no_regional_price:
-                suffix += f" {C.YELLOW}⚠ {_no_price_flag(args.region)}{C.RESET}"
-            print(f"  {tone}{marker}{s.option.instance.name:<15} "
-                  f"{s.option.instance.gpu:<12} {s_strat:<10} "
-                  f"{s.effective_capacity:>9}  {s.replicas:>8}  "
-                  f"{tok_s_str:>6}  "
-                  f"${s.fleet_cost_usd_h:>9.2f}  "
-                  f"{_fmt_monthly(s.fleet_cost_usd_h):>9}  "
-                  f"{s.option.nodepool:<14}{suffix}{reset}")
+    shown = deduped_scaling[: args.limit]
+    pools = {s.option.nodepool for s in shown}
+    pool_col = len(pools) > 1
+    print()
+    header = (f"  {'  INSTANCE':<17} {'GPU':<12} {'STRATEGY':<10} {'USERS/REPLICA':>13}  {'REPLICAS':>8}  "
+              f"{'TOK/S':>5}  {'$/HR':>8}  {'MONTHLY':>9}" + (f"  {'NODEPOOL':<14}" if pool_col else ""))
+    print(f"{C.DIM}{header.rstrip()}{C.RESET}")
+    for s in shown:
+        tone = C.GREEN if s is best_s else (C.YELLOW if s.slo_unmet else "")
+        reset = C.RESET if tone else ""
+        marker = "→ " if s is best_s else ("⚠ " if s.slo_unmet else "  ")
+        s_strat = s.option.parallelism_label or "1 GPU"
+        tok_s_str = f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?"
+        suffix = ""
+        if s.option.quant_warning:
+            suffix = f" {C.YELLOW}⚠ quant{C.RESET}"
+        if s.option.no_regional_price:
+            suffix += f" {C.YELLOW}⚠ {_no_price_flag(args.region)}{C.RESET}"
+        line = (f"  {tone}{marker}{s.option.instance.name:<15} {s.option.instance.gpu:<12} {s_strat:<10} "
+                f"{s.effective_capacity:>13}  {s.replicas:>8}  {tok_s_str:>5}  "
+                f"{'$' + format(s.fleet_cost_usd_h, ',.2f'):>8}  {_fmt_monthly(s.fleet_cost_usd_h):>9}"
+                + (f"  {s.option.nodepool:<14}" if pool_col else ""))
+        print(f"{line.rstrip()}{suffix}{reset}")
+    if any(s.slo_unmet for s in shown):
+        print(f"  {C.DIM}⚠ = does not reach the speed at any load{C.RESET}")
 
 
 def model_name_from_id(model_id: str) -> str:
@@ -1110,6 +908,11 @@ def _expand_extra_args(raw: list) -> list[str]:
                 if isinstance(el, bool) or not isinstance(el, (str, int, float)):
                     sys.exit(f"error: --extra-arg array elements must be strings or numbers, got {el!r}")
                 out.append(str(el))
+        elif isinstance(s, str) and s.startswith("-") and " " in s:
+            # "--max-num-seqs 64" in one string: the flag and its value (a JSON
+            # payload after the flag stays one token).
+            flag, value = s.split(" ", 1)
+            out += [flag, value.strip()]
         else:
             out.append(item)
     return out
@@ -1372,7 +1175,7 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
     print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source} (checked {recipe.checked}).{C.RESET}")
     applied = [f"image {recipe.image}" if recipe.image else "",
                "expert parallelism" if recipe.expert_parallel else "",
-               f"parsers {recipe.tool_call_parser}/{recipe.reasoning_parser}"
+               f"parsers {'/'.join(p for p in (recipe.tool_call_parser, recipe.reasoning_parser) if p)}"
                if recipe.tool_call_parser or recipe.reasoning_parser else "",
                " ".join(recipe.extra_args)]
     print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
@@ -1426,7 +1229,6 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
     _print_recipe(model, best, scaling, C, args)
     chosen = scaling[0].option if scaling else best
-    _print_context(model, vram, chosen, args, C)
     if dedicated_nodepool(chosen.instance) == "gpu-large":
         print(f"{C.DIM}  node pool: gpu-large ({chosen.instance.name}) — local NVMe as scratch for the weights; "
               f"usually procured through a Capacity Block (./platformctl capacity {chosen.instance.name}).{C.RESET}")

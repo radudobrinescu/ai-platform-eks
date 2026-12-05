@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 from .recommend import Option
-from .throughput import per_user_tok_s
+from .throughput import max_num_seqs, per_user_tok_s
 from .vram import VramEstimate
 
 
@@ -18,49 +18,58 @@ DEFAULT_UTILIZATION_FACTOR = 0.70  # leave 30% headroom for burst traffic
 DEFAULT_TARGET_TOK_S       = 0.0   # disabled by default — only enforce when user explicitly sets SLO
 
 
-# Workload presets — fill in sensible defaults for --avg-context, --target-tok-s,
-# Workload presets fill sensible defaults for --avg-context, --target-tok-s,
-# and --users when the user asks for one of these labels instead of having to
-# tune individual flags. Users can still override any individual value.
-#
-# These are calibrated to typical production loads, not paper-spec scenarios.
-# Fields:
-#   avg_context  : input + output tokens per active sequence at steady state
-#   target_tok_s : per-user decode rate that "feels right" for that workload
-#   users        : default per-instance concurrency target (when --users not set)
-#                  (applied when --users is at its default of 1)
+# A plan is usable when every user gets at least this decode speed: about
+# reading speed (people read ~5-8 tokens/s; below ~10 a streamed answer feels
+# stuck). Applied when no --target-tok-s is given: cheapest-fit skips slower
+# options when a faster one exists, and --users N plans a fleet that holds it.
+MIN_USABLE_TOK_S = 10.0
+# The floor buys a faster option for at most this many times the price of the
+# cheapest that fits (one user of a 150 GB model: not a $114/h 8x B200 node for
+# a $12/h one that streams at ~6 tok/s; the output names the faster one).
+MAX_FLOOR_PREMIUM = 2.5
+
+# Workload presets fill what was not given: --avg-context, --target-tok-s and
+# --users, and the prompt / answer lengths that set the prefill load. "users"
+# are requests running at the same time, not people signed in.
+#   avg_context   : tokens of KV per running sequence (prompt plus answer so far)
+#   input_tokens  : prompt tokens per request (prefill)
+#   output_tokens : answer tokens per request
+#   target_tok_s  : per-user decode speed that feels right for the workload
+# Revised 2026-12-05 (review): chat carries multi-turn history, code agents and
+# IDE assistants send whole files, RAG users are as interactive as chat users.
 WORKLOAD_PRESETS = {
     "chat": {
-        "avg_context":  1024,   # short turns, ~500 input + ~500 output
-        "target_tok_s": 25,     # interactive feel — 20-30 tok/s reads as snappy
-        "users":         4,
-        "description": "Interactive chat: short turns, snappy decode required",
+        "avg_context":   2048, "input_tokens": 1536, "output_tokens": 400,
+        "target_tok_s":    20,     # streamed answers read comfortably at 15-25 tok/s
+        "users":            4,
+        "description": "Interactive chat: multi-turn history, streamed answers",
     },
     "rag": {
-        "avg_context":  4096,   # retrieved context blob + modest answer
-        "target_tok_s": 15,     # users tolerate slower output for grounded responses
-        "users":         8,
-        "description": "Retrieval-augmented generation: long context, modest output",
+        "avg_context":   6144, "input_tokens": 6000, "output_tokens": 300,
+        "target_tok_s":    20,
+        "users":            8,
+        "description": "Retrieval-augmented generation: long retrieved context, short grounded answers",
     },
     "code": {
-        "avg_context":  2048,   # surrounding file context + completion
-        "target_tok_s": 35,     # IDE streaming — 30-40 tok/s feels responsive
-        "users":         4,
-        "description": "Code completion / IDE assistant: fast decode, streamed output",
+        "avg_context":   8192, "input_tokens": 8000, "output_tokens": 500,
+        "target_tok_s":    30,     # IDE streaming feels responsive from ~30 tok/s
+        "users":            4,
+        "description": "Code assistant / agent: whole files as context, fast streamed output",
     },
     "summarization": {
-        "avg_context":  8192,   # long input documents, short summaries
-        "target_tok_s": 10,     # latency tolerance is high for batch-y work
-        "users":         8,
-        "description": "Document summarization: long context, short output, modest latency",
+        "avg_context":   8192, "input_tokens": 8000, "output_tokens": 300,
+        "target_tok_s":    10,     # latency tolerance is high
+        "users":            8,
+        "description": "Document summarization: long input documents, short summaries",
     },
     "batch": {
-        "avg_context":  1024,   # mixed prompts/outputs in offline pipelines
-        "target_tok_s":  5,     # throughput dominates; latency doesn't matter much
-        "users":        64,
+        "avg_context":   1024, "input_tokens": 768, "output_tokens": 256,
+        "target_tok_s":     5,     # throughput dominates; latency does not matter
+        "users":           64,
         "description": "Offline batch inference: maximize throughput, latency irrelevant",
     },
 }
+DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS = 768, 256
 
 @dataclass(frozen=True)
 class ScalingRecommendation:
@@ -147,9 +156,15 @@ def _max_concurrency_for_option(
     weights_per_gpu = vram.weights_gb / total_sharding
     activations_per_gpu = vram.activations_gb / total_sharding
     # Use the working-context KV (PagedAttention-realistic), not the
-    # max-model-len worst case. Sharded across the TP/PP group.
+    # max-model-len worst case. Split across the pipeline stages, and across
+    # the tensor-parallel GPUs only as far as there are KV heads (vLLM copies
+    # them beyond that); an MLA latent sits whole on every tensor-parallel GPU.
     per_seq_kv = vram.kv_per_active_seq_gb if vram.kv_per_active_seq_gb > 0 else vram.kv_per_seq_gb
-    kv_per_seq_per_gpu = per_seq_kv / total_sharding
+    model = getattr(vram, "model", None)
+    attn = getattr(model, "attn", None) if model is not None else None
+    kv_heads = getattr(model, "num_kv_heads", 0) or opt.tp_degree
+    tp_split = 1 if (attn is not None and attn.latent) else min(opt.tp_degree, kv_heads)
+    kv_per_seq_per_gpu = per_seq_kv / (tp_split * opt.pp_degree)
 
     kv_budget = (
         available_per_gpu / (1.0 + OVERHEAD_PAD)
@@ -158,7 +173,11 @@ def _max_concurrency_for_option(
     )
     if kv_budget <= 0 or kv_per_seq_per_gpu <= 0:
         return 0
-    return max(1, int(kv_budget / kv_per_seq_per_gpu))
+    by_memory = max(1, int(kv_budget / kv_per_seq_per_gpu))
+    # vLLM runs at most max_num_seqs sequences per engine and queues the rest.
+    engines = max(1, opt.dp_degree)
+    limit = (opt.step.max_seqs if opt.step is not None else max_num_seqs(opt.instance)) * engines
+    return min(by_memory, limit)
 
 
 def _slo_capacity(single_stream_tok_s: float, target_tok_s: float,
@@ -212,7 +231,7 @@ def compute_scaling(
 
         # Step 2: SLO-limited capacity. Take the more restrictive of the two.
         slo_cap, slo_capped, slo_unmet = _slo_capacity(
-            opt.single_stream_tok_s, target_tok_s, vram_capacity, opt.moe,
+            opt.single_stream_tok_s, target_tok_s, vram_capacity, opt.step or opt.moe,
         )
         effective = min(vram_capacity, slo_cap) if target_tok_s > 0 else vram_capacity
 
@@ -221,8 +240,10 @@ def compute_scaling(
 
         # Compute the actual per-user tok/s the fleet would deliver at the
         # planned concurrency (effective capacity is the per-instance load).
+        # Per-user speed at the fleet's real load: the users spread over the replicas.
+        load = max(1, math.ceil(target_users / replicas))
         est_tok_s = (
-            per_user_tok_s(opt.single_stream_tok_s, effective, opt.moe)
+            per_user_tok_s(opt.single_stream_tok_s, load, opt.step or opt.moe)
             if opt.single_stream_tok_s > 0 else 0.0
         )
 

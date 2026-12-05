@@ -21,7 +21,7 @@ from .cache import extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
-from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
+from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
@@ -186,44 +186,70 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                          args: argparse.Namespace, forced: bool, prices: dict | None = None) -> None:
     from .render import _deploy_command, print_alternatives, single_node_alternatives
     from .ux import _fmt_monthly, _palette, _should_use_colour
+    from .decision import WIDTH, _row, bullets
+    from .throughput import per_user_tok_s, step_profile
     C = _palette(_should_use_colour(args))
     inst = opt.instance
-    why = "as asked (--nodes)" if forced else "no single instance type holds it"
-    print(f"\n  {C.BOLD}✓ MULTI-NODE{C.RESET} ({why}): {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} — "
-          f"{opt.total_gpus}× {inst.gpu}, TP{inst.num_gpus} x PP{opt.nodes}, "
-          f"{efa_interfaces(inst)} EFA interface(s) per node")
-    print(f"    ${opt.price_usd_h:,.2f}/hr for the group  ·  ~{_fmt_monthly(opt.price_usd_h)}/month")
-    if opt.price_usd_h > args.max_price:
-        print(f"    {C.YELLOW}Note: exceeds --max-price ${args.max_price:.2f}/hr "
-              f"(no group of nodes holds the model for less).{C.RESET}")
-    print(f"    Needs ~{vram.total_gb:,.0f} GiB ({vram.weights_gb:,.0f} GiB weights); "
-          f"~{opt.per_node_gb:,.0f} GiB per node of {inst.total_vram_gb:,} GiB")
-    if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
-        capacity = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
-        print(f"    {C.DIM}{context_summary(model.max_position, capacity, args.seq)}{C.RESET}")
-    if inst.needs_capacity_block:
-        print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
-              f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")
+    why = "as asked with --nodes" if forced else "no single node holds it"
     recipe = recipe_for(model.architecture or "", model.model_id)
+    ruler = f"  {C.DIM}{'─' * (WIDTH - 2)}{C.RESET}"
+    print()
+    print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}MULTI-NODE{C.RESET}{C.BOLD}: {opt.nodes}× {inst.name}{C.RESET} — "
+          f"one copy of the model across {opt.nodes} nodes ({why}), {opt.total_gpus}× NVIDIA {inst.gpu}")
+    print(ruler)
+    step = step_profile(inst, model, args.quant, args.kv_quant, tp=inst.num_gpus, pp=opt.nodes,
+                        context=args.avg_context or 1024,
+                        expert_parallel=bool(recipe and recipe.expert_parallel))
+    speed = per_user_tok_s(0.0, max(1, getattr(args, "users", 1)), step)
+    users = max(1, getattr(args, "users", 1))
+    rows = _row("Cost", f"${opt.price_usd_h:,.2f}/hr for the {opt.nodes} nodes · "
+                        f"~{_fmt_monthly(opt.price_usd_h)}/month", C)
+    rows += _row("Speed", f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"per user with {users:,} users")
+                          + " (an estimate: pipeline parallel across nodes is the least measured layout)", C)
+    rows += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
+    if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
+        held = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
+        ctx = (f"the model's full window, {model.max_position:,} tokens per request" if held >= model.max_position
+               else f"about {held:,} of the model's {model.max_position:,} tokens per request (what the GPU "
+                    f"memory holds; vLLM sets the exact value at start)")
+    else:
+        ctx = f"{args.seq:,} tokens per request (--seq)"
+    rows += _row("Context", ctx, C)
+    rows += _row("GPUs", f"{inst.num_gpus}x {inst.gpu} per node x {opt.nodes} nodes · the model split: "
+                         f"{inst.num_gpus} GPUs per node (tensor parallel) x {opt.nodes} nodes (pipeline parallel) · "
+                         f"~{opt.per_node_gb:,.0f} of {inst.total_vram_gb:,} GB used per node · "
+                         f"{efa_interfaces(inst)} EFA interface(s) per node", C)
+    for line in rows:
+        print(line)
+    print(ruler)
+    warn: list[str] = []
+    if opt.price_usd_h > args.max_price:
+        default = "" if getattr(args, "max_price_given", True) else " (the default; set --max-price to change it)"
+        warn.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr{default}: no group of "
+                    f"nodes holds the model for less.")
+    if inst.needs_capacity_block:
+        warn.append(f"{inst.name} usually comes through a Capacity Block: ./platformctl capacity {inst.name} "
+                    f"--count {opt.nodes}")
     if recipe is not None:
-        print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
-              f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "
-              f"region with a single node that holds it (./platformctl capacity <type>).{C.RESET}")
+        warn.append(f"The model's recipe ({recipe.source}) documents no multi-node layout: tensor parallel x "
+                    f"pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a region with a "
+                    f"single node that holds it (./platformctl capacity <type>).")
+    if getattr(args, "gpu_note", ""):
+        warn.append(args.gpu_note)
+    if not getattr(args, "stream_from_cache", False) and dedicated_nodepool(inst) != "gpu-large" \
+            and vram.weights_gb * 1.15 > LARGE_CHECKPOINT_GIB:
+        warn.append(f"Each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its disk, so tfvar "
+                    f"gpu_node_volume_size_gib must hold it (default 200). Better: ./platformctl cache-model "
+                    f"{model.model_id}, then run new-model again to stream it.")
+    for line in bullets(warn, C, C.YELLOW):
+        print(line)
     if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()):
         print(f"    {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
               f"Karpenter picks the instance.{C.RESET}")
-    if getattr(args, "gpu_note", ""):
-        print(f"    {C.YELLOW}{args.gpu_note}{C.RESET}")
     if getattr(args, "stream_from_cache", False):
-        print(f"    {C.DIM}weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
+        print(f"    {C.DIM}Weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":
-        print(f"    {C.DIM}weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
-    elif vram.weights_gb * 1.15 > LARGE_CHECKPOINT_GIB:
-        print(f"    {C.YELLOW}weights: each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its EBS "
-              f"volume, so tfvar gpu_node_volume_size_gib must hold it (default 200). Better: "
-              f"./platformctl cache-model {model.model_id}, then run new-model again to stream it.{C.RESET}")
-    if getattr(args, "users", 1) > 1:
-        print(f"    {C.DIM}One group (replicas: 1); raise replicas (up to 3, one per zone) for more users.{C.RESET}")
+        print(f"    {C.DIM}Weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
     if not forced:
         # A smaller precision or context may fit one node, usually for less.
         shown = single_node_alternatives(model, args, prices)
