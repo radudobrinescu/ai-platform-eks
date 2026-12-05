@@ -11,7 +11,7 @@ spec:
   streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
   maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
   minVramPerGpuGiB: 39
-  workerMemory: "110Gi"
+  workerMemory: "220Gi"   # + the 41 GB host-memory N-gram table (recipe: 72.7 GB model, 41 GB table, BF16), streaming and startup headroom
   # maxNumSeqs: 64
   replicas: 1
   surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first
