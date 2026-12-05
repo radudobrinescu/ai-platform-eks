@@ -330,7 +330,7 @@ tbody tr:hover{background:var(--surface-2)}
       <div class="cols-3" style="margin-top:22px">
         <div class="card">
           <div class="card-h"><h3>Top models by traffic</h3><a onclick="go('models',document.querySelectorAll('.nav-item')[1])">View all →</a></div>
-          <table><thead><tr><th>Model</th><th>Tier</th><th class="num">req/min</th><th class="num">p95</th><th class="num">$/hr</th></tr></thead><tbody id="ov-models"></tbody></table>
+          <table><thead><tr><th>Model</th><th>Tier</th><th class="num">req/min</th><th class="num" title="time to first token, 95th percentile">first token p95</th><th class="num">$/hr</th></tr></thead><tbody id="ov-models"></tbody></table>
         </div>
         <div style="display:flex;flex-direction:column;gap:16px">
           <div class="card">
@@ -363,7 +363,7 @@ tbody tr:hover{background:var(--surface-2)}
       <div class="vhead"><div class="vtitle">Models</div><div class="vsub">Every model behind one LiteLLM <code>/v1</code> API · click a row for details</div></div>
       <div class="tabs" id="model-tabs"></div>
       <div class="card" style="padding:6px 10px">
-        <table><thead><tr><th>Model</th><th>Tier</th><th>Status</th><th class="num">GPU</th><th class="num">req/min</th><th class="num">p50 / p95</th><th class="num">tok/s</th><th class="num">err</th><th class="num">$/hr</th><th>Actions</th></tr></thead><tbody id="models-body"></tbody></table>
+        <table><thead><tr><th>Model</th><th>Tier</th><th>Status</th><th class="num">GPU</th><th class="num">req/min</th><th class="num" title="time to first token">first token p50 / p95</th><th class="num" title="generated tokens per second">out tok/s</th><th class="num">err</th><th class="num">$/hr</th><th>Actions</th></tr></thead><tbody id="models-body"></tbody></table>
       </div>
     </div>
 
@@ -375,7 +375,7 @@ tbody tr:hover{background:var(--surface-2)}
 
     <!-- COST -->
     <div class="view" id="v-cost">
-      <div class="vhead"><div class="vtitle">Cost</div><div class="vsub" id="cost-sub">on-demand estimate · spot ≈0.35× · GPU is the driver</div></div>
+      <div class="vhead"><div class="vtitle">Cost</div><div class="vsub" id="cost-sub">Spot nodes at their Spot price · GPU is the driver</div></div>
       <div class="kpis" id="cost-kpis" style="grid-template-columns:repeat(4,1fr)"></div>
       <div class="cols-3" style="margin-top:20px">
         <div class="card"><div class="card-h"><h3>Cost by model</h3></div><div id="cost-by-model"></div></div>
@@ -972,7 +972,7 @@ function kpis() {
       c: 'var(--green)',
     },
     {
-      l: 'Tokens',
+      l: 'Output tokens',
       v: s.litellm ? num(hist.tok.at(-1) || 0) : '—',
       s: s.litellm ? '/min' : '',
       sp: s.litellm ? hist.tok : null,
@@ -1015,7 +1015,7 @@ function ovModels() {
     ? rows
         .map(
           (m) =>
-            `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td>${mdot(m)}<span class="m-name">${esc(m.name)}</span></td><td>${tierBadge(m.tier)}</td><td class="num">${num(m.rpm)}</td><td class="num">${ms(m.p95)}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td></tr>`,
+            `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td>${mdot(m)}<span class="m-name">${esc(m.name)}</span></td><td>${tierBadge(m.tier)}</td><td class="num">${num(m.rpm)}</td><td class="num">${ms(m.ttftP95)}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td></tr>`,
         )
         .join('')
     : '<tr><td colspan=5 class="muted" style="padding:16px">No models deployed</td></tr>';
@@ -1111,7 +1111,7 @@ function modelsBody() {
       ? rows
           .map(
             (m) =>
-              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td><div class="m-name">${esc(m.name)}</div><div class="m-id">${esc(m.model)}</div></td><td>${tierBadge(m.tier)}</td><td>${mpill(m)}${scaleBadge(m)}${groupProgress(m)}</td><td class="num">${esc(m.gpu)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${mu ? (m.p50 == null ? '—' : m.p50 + ' / ' + m.p95 + 'ms') : '—'}</td><td class="num">${mu ? num(m.tps) : '—'}</td><td class="num">${mu && m.errPct != null ? m.errPct + '%' : '—'}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td><td><div class="act"><button title="Copy a ready-to-run curl for this model" onclick="event.stopPropagation();copyCurl(this.closest('tr').dataset.model,event)">⧉ curl</button><button title="Langfuse" onclick="event.stopPropagation();openLink('langfuse')">📊</button><button title="WebUI" onclick="event.stopPropagation();openLink('webui')">💬</button></div></td></tr>`,
+              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td><div class="m-name">${esc(m.name)}</div><div class="m-id">${esc(m.model)}</div></td><td>${tierBadge(m.tier)}</td><td>${mpill(m)}${scaleBadge(m)}${groupProgress(m)}</td><td class="num">${esc(m.gpu)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${mu ? (m.ttftP50 == null ? '—' : m.ttftP50 + ' / ' + m.ttftP95 + 'ms') : '—'}</td><td class="num">${mu ? num(m.tps) : '—'}</td><td class="num">${mu && m.errPct != null ? m.errPct + '%' : '—'}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td><td><div class="act"><button title="Copy a ready-to-run curl for this model" onclick="event.stopPropagation();copyCurl(this.closest('tr').dataset.model,event)">⧉ curl</button><button title="Langfuse" onclick="event.stopPropagation();openLink('langfuse')">📊</button><button title="WebUI" onclick="event.stopPropagation();openLink('webui')">💬</button></div></td></tr>`,
           )
           .join('')
       : '<tr><td colspan=10 class="muted" style="padding:20px">No models in this tier</td></tr>');
@@ -1144,12 +1144,15 @@ function costViews() {
   const c = D.cost || {},
     ce = D.costExt || {};
   const src = c.priceSource === 'aws-price-list' ? 'live AWS pricing' : 'on-demand estimate';
+  const estimated = (D.nodes || []).filter((n) => n.priceBasis === 'spot-estimate').length;
   const cs = $('cost-sub');
   if (cs)
     cs.textContent =
       (c.region ? c.region + ' ' : '') +
       src +
-      ' · spot ≈0.35× · GPU is the driver' +
+      ' · Spot nodes at their Spot price' +
+      (estimated ? ' (' + estimated + ' estimated)' : '') +
+      ' · GPU is the driver' +
       (c.unpriced ? ' · ' + c.unpriced + ' node(s) unpriced' : '');
   const pn = srcNote('pricing'),
     an = srcNote('litellm-api'),
@@ -1284,6 +1287,13 @@ const minsSince = (iso) => {
   return isNaN(t) ? 0 : Math.max(0, (Date.now() - t) / 60000);
 };
 const usd = (v) => '$' + (Number(v) || 0).toFixed(2);
+// A node's $/hr; a Spot node without its zone's Spot price is an estimate, and says so.
+const nodeUsd = (n) =>
+  n.priceBasis === 'spot-estimate'
+    ? `<span title="estimate: no Spot price for this zone yet, a share of the On-Demand price">~${usd(n.hourly)}</span>`
+    : n.priceBasis === 'none'
+      ? '<span class="muted" title="no price for this instance type in this region">no price</span>'
+      : usd(n.hourly);
 // A multi-node model's pod: the leader (vLLM's API server) or worker N of its group.
 const groupRole = (g) => (g.worker === 0 ? 'leader' : 'worker ' + g.worker);
 // What a GPU node shows for a pod: its model, and its place in the group.
@@ -1541,7 +1551,7 @@ function infraGpu(m, shown) {
         `<tr data-toggle="${esc(n.name)}" onclick="infraToggle(this.dataset.toggle)" aria-expanded="${open}"><td><span class="dot ${n.gpu ? 'ok' : 'bad'}"></span><button class="nlink" data-node="${esc(n.name)}" onclick="event.stopPropagation();openNode(this.dataset.node)">${esc(n.host)}</button></td>` +
         `<td><span class="m-id">${esc(n.instance)}</span>${n.gpuProduct ? ' <span class="muted">' + esc(n.gpuProduct) + '</span>' : ''}</td><td>${esc(String(n.zone).slice(-2))}</td><td>${esc(capName(n.capacity))}</td>` +
         `<td><span class="mslots" title="${n.taken} of ${n.gpu || 0} in use">${mini || '<span class="muted">—</span>'}</span></td><td>${names.length ? esc(names.join(', ')) : '<span class="muted">empty</span>'}</td>` +
-        `<td class="num">${util}</td><td class="num">${usd(n.hourly)}</td></tr>`;
+        `<td class="num">${util}</td><td class="num">${nodeUsd(n)}</td></tr>`;
       if (open) rows += `<tr class="exp"><td colspan="8">${infraGpuDetail(n, m)}</td></tr>`;
     }
   }
@@ -1578,7 +1588,7 @@ function infraPlatform(m, shown) {
             `<tr class="${n.memPct >= INFRA.memWarn || n.cpuPct >= INFRA.cpuWarn ? 'hot' : ''}" data-node="${esc(n.name)}" onclick="openNode(this.dataset.node)"><td><span class="m-id" style="color:var(--text);font-weight:700">${esc(n.host)}</span></td>` +
             `<td><span class="m-id">${esc(n.instance)}</span> <span class="muted">${esc(capName(n.capacity))}</span></td><td>${esc(poolName(n.pool))}</td><td>${esc(String(n.zone).slice(-2))}</td>` +
             `<td>${ubar(n.cpuPct, n.cpuReq, INFRA.cpuWarn)}</td><td>${ubar(n.memPct, n.memReq, INFRA.memWarn, INFRA.memBad)}</td>` +
-            `<td class="num">${n.pods.length}</td><td>${relTime(n.created)}</td><td class="num">${usd(n.hourly)}</td></tr>`,
+            `<td class="num">${n.pods.length}</td><td>${relTime(n.created)}</td><td class="num">${nodeUsd(n)}</td></tr>`,
         )
         .join('')
     : `<tr class="nolink"><td colspan="${INFRA_COLS.length}" class="muted">No platform node matches the filter.</td></tr>`;
@@ -1936,9 +1946,9 @@ function openModel(name, keep) {
   $('drawer').innerHTML = `<button class="drawer-x" onclick="closeDrawer()">×</button>
    <div style="display:flex;align-items:center;gap:10px">${mdot(m)}<span style="font-size:19px;font-weight:800">${esc(m.name)}</span>${tierBadge(m.tier)}${mpill(m)}</div>
    <div class="m-id" style="margin-top:4px">${esc(m.model)}</div>
-   <div class="mini-kpi"><div class="mk"><div class="mkv" style="color:var(--green)">${s ? num(m.rpm) : '—'}</div><div class="mkl">req/min</div></div><div class="mk"><div class="mkv">${s ? ms(m.p95) : '—'}</div><div class="mkl">p95</div></div><div class="mk"><div class="mkv">$${(m.costHr || 0).toFixed(2)}</div><div class="mkl">$/hr</div></div><div class="mk"><div class="mkv">${m.tokPerDollar != null ? num(m.tokPerDollar) : '—'}</div><div class="mkl">tok/$</div></div></div>
+   <div class="mini-kpi"><div class="mk"><div class="mkv" style="color:var(--green)">${s ? num(m.rpm) : '—'}</div><div class="mkl">req/min</div></div><div class="mk"><div class="mkv">${s ? ms(m.ttftP95) : '—'}</div><div class="mkl">first token p95</div></div><div class="mk"><div class="mkv">$${(m.costHr || 0).toFixed(2)}</div><div class="mkl">$/hr</div></div><div class="mk"><div class="mkv">${m.tokPerDollar != null ? num(m.tokPerDollar) : '—'}</div><div class="mkl">output tok/$</div></div></div>
    <div class="sec-title">Configuration</div>
-   <div class="kv"><span class="k">Serving tier</span><span class="v">${tierLabel(m.tier)}</span><span class="k">GPU</span><span class="v">${esc(m.gpu)}</span>${m.scale && m.scale.length ? '' : m.prefillReplicas != null ? `<span class="k">Prefill / Decode</span><span class="v">${m.prefillReplicas} / ${m.decodeReplicas} replicas</span>` : m.group ? groupKV(m) : m.replicas != null ? `<span class="k">Replicas</span><span class="v">${m.availableReplicas || 0} / ${m.replicas} ready</span>` : ''}${m.router ? `<span class="k">llm-d router</span><span class="v">${esc(m.router)}</span>` : ''}${s ? `<span class="k">Error rate</span><span class="v">${m.errPct == null ? '—' : m.errPct + '%'}</span><span class="k">Tokens/s</span><span class="v">${num(m.tps)}</span>` : ''}${m.health ? `<span class="k">Health</span><span class="v">${esc(m.health)}</span>` : ''}</div>
+   <div class="kv"><span class="k">Serving tier</span><span class="v">${tierLabel(m.tier)}</span><span class="k">GPU</span><span class="v">${esc(m.gpu)}</span>${m.scale && m.scale.length ? '' : m.prefillReplicas != null ? `<span class="k">Prefill / Decode</span><span class="v">${m.prefillReplicas} / ${m.decodeReplicas} replicas</span>` : m.group ? groupKV(m) : m.replicas != null ? `<span class="k">Replicas</span><span class="v">${m.availableReplicas || 0} / ${m.replicas} ready</span>` : ''}${m.router ? `<span class="k">llm-d router</span><span class="v">${esc(m.router)}</span>` : ''}${s ? `<span class="k">Error rate</span><span class="v">${m.errPct == null ? '—' : m.errPct + '%'}</span><span class="k">Output tokens/s</span><span class="v">${num(m.tps)}</span><span class="k">Input tokens/s</span><span class="v">${num(m.inTps)}</span><span class="k">Whole request p50 / p95</span><span class="v">${m.p50 == null ? '—' : ms(m.p50) + ' / ' + ms(m.p95)}</span>` : ''}${m.health ? `<span class="k">Health</span><span class="v">${esc(m.health)}</span>` : ''}</div>
    ${scaleHTML(m)}
    ${groupHTML(m)}
    ${deployHTML(m)}

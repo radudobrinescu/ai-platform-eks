@@ -320,6 +320,7 @@
       "errPct": 0.0,
       "gpu": "1\u00d7GPU",
       "health": "healthy",
+      "inTps": 0,
       "model": "Qwen/Qwen2.5-3B-Instruct",
       "name": "qwen2-5-3b-instruct",
       "p50": 420,
@@ -332,7 +333,9 @@
       "status": "running",
       "tier": "vllm",
       "tokPerDollar": 528828,
-      "tps": 85.2
+      "tps": 85.2,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": null,
@@ -341,6 +344,7 @@
       "errPct": 2.5,
       "gpu": "\u2014",
       "health": "",
+      "inTps": 0,
       "model": "bedrock/eu.amazon.nova-lite-v1:0",
       "name": "nova-lite",
       "p50": 610,
@@ -351,7 +355,9 @@
       "status": "running",
       "tier": "bedrock",
       "tokPerDollar": 960000,
-      "tps": 40.0
+      "tps": 40.0,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": 0,
@@ -369,6 +375,7 @@
       "errPct": 0,
       "gpu": "1\u00d7GPU",
       "health": "",
+      "inTps": 0,
       "model": "x/y",
       "name": "broken",
       "p50": null,
@@ -381,7 +388,9 @@
       "status": "error",
       "tier": "llm-d",
       "tokPerDollar": null,
-      "tps": 0
+      "tps": 0,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": null,
@@ -390,6 +399,7 @@
       "errPct": 0,
       "gpu": "\u2014",
       "health": "",
+      "inTps": 0,
       "model": "bedrock/eu.anthropic.claude-haiku",
       "name": "claude-static",
       "p50": null,
@@ -400,7 +410,9 @@
       "status": "running",
       "tier": "bedrock",
       "tokPerDollar": null,
-      "tps": 0
+      "tps": 0,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": 1,
@@ -438,6 +450,7 @@
       "errPct": 0,
       "gpu": "1\u00d7GPU",
       "health": "",
+      "inTps": 0,
       "model": "google/gemma-3-12b-it",
       "name": "gemma-12b",
       "p50": null,
@@ -477,7 +490,9 @@
       "status": "deploying",
       "tier": "llm-d",
       "tokPerDollar": null,
-      "tps": 0
+      "tps": 0,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": 1,
@@ -515,6 +530,7 @@
       "errPct": 0,
       "gpu": "1\u00d7GPU",
       "health": "",
+      "inTps": 0,
       "model": "mistralai/Mistral-7B-Instruct-v0.3",
       "name": "mistral-7b",
       "p50": null,
@@ -549,7 +565,9 @@
       "status": "waking",
       "tier": "llm-d",
       "tokPerDollar": null,
-      "tps": 0
+      "tps": 0,
+      "ttftP50": null,
+      "ttftP95": null
     },
     {
       "availableReplicas": 0,
@@ -559,6 +577,7 @@
       "errPct": 0,
       "gpu": "1\u00d7GPU",
       "health": "",
+      "inTps": 0,
       "model": "microsoft/Phi-4-mini-instruct",
       "name": "phi-4-mini",
       "p50": null,
@@ -593,7 +612,9 @@
       "status": "scaled-to-zero",
       "tier": "llm-d",
       "tokPerDollar": null,
-      "tps": 0
+      "tps": 0,
+      "ttftP50": null,
+      "ttftP95": null
     }
   ],
   "mts": 0,
@@ -623,6 +644,7 @@
       "memUsedMi": null,
       "name": "ip-10-10-1-10.eu-central-1.compute.internal",
       "pool": "__mng__",
+      "priceBasis": "on-demand",
       "region": "eu-central-1",
       "zone": "eu-central-1a"
     },
@@ -639,6 +661,7 @@
       "memUsedMi": 900,
       "name": "ip-10-10-1-11.eu-central-1.compute.internal",
       "pool": "default",
+      "priceBasis": "spot-estimate",
       "region": "eu-central-1",
       "zone": "eu-central-1b"
     },
@@ -655,6 +678,7 @@
       "memUsedMi": null,
       "name": "ip-10-10-1-12.eu-central-1.compute.internal",
       "pool": "default",
+      "priceBasis": "none",
       "region": "eu-central-1",
       "zone": "eu-central-1b"
     },
@@ -671,6 +695,7 @@
       "memUsedMi": 4096,
       "name": "ip-10-10-7-165.eu-central-1.compute.internal",
       "pool": "gpu-inference",
+      "priceBasis": "spot-estimate",
       "region": "eu-central-1",
       "zone": "eu-central-1b"
     }

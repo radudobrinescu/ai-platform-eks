@@ -37,7 +37,8 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     region = dcost.detect_region(nodes, settings.aws_region)
     live = (inputs.get("live_prices") or {}).get(region, {})
     prices = dict(tables.get(region, {}), **live)
-    cost = dcost.compute_cost(nodes, region, prices, bool(live))
+    spot = (inputs.get("spot_prices") or {}).get(region, {})
+    cost = dcost.compute_cost(nodes, region, prices, bool(live), spot)
 
     static = []
     if yaml_load is not None:

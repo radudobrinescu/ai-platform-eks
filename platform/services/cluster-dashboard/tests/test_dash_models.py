@@ -31,6 +31,20 @@ def test_dcgm_aggregate_orders_gpus_and_computes_memory_percent():
     assert dcgm.aggregate(samples) == {"n1": {"util": [90, 10], "mem": [75, None]}}
 
 
+def test_dcgm_reads_the_lowercase_hostname_of_newer_exporters():
+    """dcgm-exporter 4.x labels `hostname` (the node's full name). Read as
+    `Hostname` only, every GPU showed 0% while serving (2026-12-05)."""
+    s = prom.Sample
+    node = "ip-10-10-11-198.eu-north-1.compute.internal"
+    samples = [s("DCGM_FI_DEV_GPU_UTIL", {"hostname": node, "gpu": "0"}, 100),
+               s("DCGM_FI_DEV_FB_USED", {"hostname": node, "gpu": "0"}, 129577),
+               s("DCGM_FI_DEV_FB_FREE", {"hostname": node, "gpu": "0"}, 13000)]
+    util = dcgm.aggregate(samples)
+    assert util == {node: {"util": [100], "mem": [91]}}
+    nodes = [{"name": node, "gpu": 1, "instance": "p5e.48xlarge"}]
+    assert models.gpu_records(nodes, [], [], util)[0]["util"] == [100]
+
+
 def test_dcgm_scrape_reports_failing_exporters_and_falls_back():
     def fetch(url):
         if url == "bad":
