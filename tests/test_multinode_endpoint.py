@@ -61,7 +61,7 @@ class TestSchema:
         schema = rgd["spec"]["schema"]
         assert (schema["kind"], schema["apiVersion"]) == ("MultiNodeEndpoint", "v1alpha1")
         spec = schema["spec"]
-        assert spec["nodes"] == "integer | default=2 minimum=2 maximum=4"
+        assert spec["nodes"] == "integer | default=2 minimum=2 maximum=8"
         assert spec["gpuCount"] == "integer | default=8 minimum=1 maximum=8"
         assert spec["replicas"] == "integer | default=1 minimum=1 maximum=3"
         assert spec["efaPerNode"] == "integer | default=0 minimum=0 maximum=32"

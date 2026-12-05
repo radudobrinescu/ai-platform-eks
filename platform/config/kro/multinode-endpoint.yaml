@@ -35,7 +35,7 @@ spec:
     kind: MultiNodeEndpoint
     spec:
       model:                "string"
-      nodes:                "integer | default=2 minimum=2 maximum=4"   # pods (nodes) per group
+      nodes:                "integer | default=2 minimum=2 maximum=8"   # pods (nodes) per group
       gpuCount:             "integer | default=8 minimum=1 maximum=8"   # GPUs per node
       tensorParallelSize:   "integer | default=0"   # 0 = gpuCount
       pipelineParallelSize: "integer | default=0"                       # 0 = nodes
