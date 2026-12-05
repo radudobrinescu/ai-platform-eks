@@ -32,9 +32,9 @@ spec:
       # unaffected. The EKS Pod Identity webhook injects AWS_REGION here when
       # the role annotation is present, which the Bedrock model config reads.
       serviceAccountName: litellm
-      # Answers stream for minutes: a pod leaving (scale-down, roll) gets two
-      # minutes to finish them.
-      terminationGracePeriodSeconds: 120
+      # Answers stream for minutes: a pod leaving (scale-down, roll) gets
+      # fifteen minutes to finish them, longer than the 600 s request timeout.
+      terminationGracePeriodSeconds: 900
       containers:
         - name: litellm
           image: litellm/litellm:v1.108.10-lts
