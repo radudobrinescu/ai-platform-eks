@@ -98,3 +98,36 @@ class TestSharedLimits:
         (rule,) = np["spec"]["ingress"]
         assert rule["from"] == [{"podSelector": {"matchLabels": {"app": "litellm"}}}]
         assert rule["ports"] == [{"protocol": "TCP", "port": 6379}]
+
+
+class TestUnderLoad:
+    """Found live (2026-12-05, 128 users, 2,048 requests): a saturated worker
+    answers /health/liveliness after more than the probes' 1 s, so the kubelet
+    restarted busy pods and the Service dropped them (ready 4 -> 2 while 5 were
+    wanted; 138 streams reset). A busy pod is not a dead one."""
+
+    def probes(self):
+        return container(one("Deployment", "litellm"), "litellm")
+
+    def test_probes_wait_for_a_busy_worker(self):
+        c = self.probes()
+        for probe in ("readinessProbe", "livenessProbe"):
+            assert c[probe]["timeoutSeconds"] >= 5, probe
+
+    def test_only_a_stuck_pod_is_restarted(self):
+        live = self.probes()["livenessProbe"]
+        assert live["failureThreshold"] * live["periodSeconds"] >= 90
+
+    def test_start_up_has_its_own_probe(self):
+        start = self.probes()["startupProbe"]
+        assert start["failureThreshold"] * start["periodSeconds"] >= 300   # database migration at start
+
+    def test_the_autoscaler_adds_pods_before_they_saturate(self):
+        hpa = one("HorizontalPodAutoscaler", "litellm")
+        cpu = next(m for m in hpa["spec"]["metrics"] if m["type"] == "Resource")
+        assert cpu["resource"]["target"]["averageUtilization"] <= 60
+
+    def test_streams_finish_when_a_pod_is_removed(self):
+        spec = one("Deployment", "litellm")["spec"]["template"]["spec"]
+        assert spec["terminationGracePeriodSeconds"] >= 120
+        assert self.probes()["lifecycle"]["preStop"]["sleep"]["seconds"] >= 5

@@ -7,7 +7,7 @@
 # Uvicorn worker per pod, scale by adding pods, and Redis as soon as more than
 # one instance runs.
 #
-# - The autoscaler adds pods on CPU (metrics-server is an EKS add-on of every
+# - The autoscaler adds pods at half a core of CPU (metrics-server is an EKS add-on of every
 #   cluster here). The Deployment sets no replica count, so Argo CD does not
 #   reset the autoscaler's. Scale-down waits five minutes: answers stream for
 #   minutes, and a removed pod ends its streams.
@@ -38,7 +38,9 @@ spec:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 70
+          # Half a core: new pods take 30-60 s to be ready, so add them before
+          # the running ones saturate (at 70% they were saturated first).
+          averageUtilization: 50
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 0
