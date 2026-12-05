@@ -29,7 +29,9 @@
 # passed since the model was created. That time runs from creation; it does
 # not wait for the model. A model that needs longer than that to load (GPU
 # node + image + weights) and gets no request meanwhile is stopped before it
-# ever served, and loads for the first time on its first request. So
+# ever served, and loads for the first time on its first request
+# (`platformctl new-model --min-replicas 0` sets scaleToZeroAfterSeconds to at
+# least the model's expected cold start for this reason). So
 # `ready: True` with `scaledToZero: true` says the model is idle at zero; it
 # does not prove the model has ever loaded.
 #

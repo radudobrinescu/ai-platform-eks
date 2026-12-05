@@ -26,7 +26,7 @@ import yaml
 
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
-from recommend_instance.render import cold_start_seconds
+from recommend_instance.render import cold_start_seconds, scale_to_zero_after
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -77,6 +77,15 @@ def qwen4() -> ModelSpec:
                      active_params=int(3e9))
 
 
+def huge() -> ModelSpec:
+    """An Ergo-sized checkpoint: 626 GB of weights."""
+    return ModelSpec(model_id="org/huge", params=int(1.1e12), num_layers=64, hidden_size=8192, num_heads=64,
+                     num_kv_heads=8, head_dim=128, vocab_size=150000, max_position=131072,
+                     architecture="Qwen3MoeForCausalLM", is_moe=True, num_experts=256, active_experts=8,
+                     active_params=int(55e9), checkpoint_quant="mxfp4", checkpoint_quant_method="mxfp4",
+                     checkpoint_bytes=626_000_000_000)
+
+
 @pytest.fixture
 def new_model(monkeypatch, capsys):
     monkeypatch.setenv("NO_COLOR", "1")
@@ -118,13 +127,26 @@ class TestNewModel:
         assert 600 <= spec["coldStartTimeoutSeconds"] <= 900
         assert "cold start" in " ".join(out.split()).lower()
 
+    def test_a_model_that_loads_fast_idles_about_ten_minutes(self):
+        # node + image + engine alone are ~8.5 min; with the margin, 11 min
+        assert scale_to_zero_after(weights_gib=15, streamed=True) == 660
+
+    def test_a_downloaded_model_idles_longer_than_the_same_streamed(self):
+        assert scale_to_zero_after(weights_gib=65, streamed=False) > scale_to_zero_after(weights_gib=65, streamed=True)
+
+    def test_a_slow_loading_model_is_not_stopped_during_its_first_load(self, new_model):
+        """KEDA may stop a new model scaleToZeroAfterSeconds after it is created
+        (initialCooldownPeriod), loaded or not. Ergo (583 GiB) took ~20 min to
+        load and was stopped at 10 min without a request (2026-12-05)."""
+        code, out, err = new_model(["--min-replicas", "0"], huge())
+        assert code == 0, out + err
+        spec = _manifest(out)["spec"]
+        secs = cold_start_seconds(weights_gib=626e9 / 2**30, streamed=False)
+        assert spec["scaleToZeroAfterSeconds"] >= secs * 1.25
+        assert spec["scaleToZeroAfterSeconds"] % 60 == 0
+
     def test_a_model_too_slow_to_start_from_zero_is_warned_about(self, new_model):
-        big = ModelSpec(model_id="org/huge", params=int(1.1e12), num_layers=64, hidden_size=8192, num_heads=64,
-                        num_kv_heads=8, head_dim=128, vocab_size=150000, max_position=131072,
-                        architecture="Qwen3MoeForCausalLM", is_moe=True, num_experts=256, active_experts=8,
-                        active_params=int(55e9), checkpoint_quant="mxfp4", checkpoint_quant_method="mxfp4",
-                        checkpoint_bytes=626_000_000_000)
-        code, out, err = new_model(["--min-replicas", "0"], big)
+        code, out, err = new_model(["--min-replicas", "0"], huge())
         text = " ".join((out + err).split())
         assert "900" in text and "minutes" in text and "--min-replicas 1" in text
 
