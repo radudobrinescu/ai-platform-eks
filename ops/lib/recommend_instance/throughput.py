@@ -54,40 +54,139 @@ DECODE_KERNEL_EFFICIENCY_BY_DTYPE = {
 # Backwards-compat default (used if dtype not in table).
 DECODE_KERNEL_EFFICIENCY = 0.70
 
-# Multi-GPU parallelism overhead.
+# Multi-GPU parallelism: the time one engine step spends communicating.
 #
-# Tensor parallelism does an all-reduce after every layer. With N layers and
-# TP=k, that's 2(k-1)/k * N synchronization points per fwd pass — significant
-# cost even on fast interconnects. Validated against scenario C:
-#   gemma-3-12b (48 layers) on TP=4 over A100 NVLink → measured 0.45x of
-#   per-GPU bandwidth roofline. v2 was previously treating TP=4 as 1.0x,
-#   over-predicting throughput by 2-3x for multi-GPU dense models.
-#
-# Pipeline parallelism communicates less per step (only the activations
-# crossing a stage boundary, not all-reduces). The cost is the pipeline
-# "bubble" at start/end of each engine step. Much smaller penalty.
-#
-# These are first-order estimates calibrated to one measurement (C) plus
-# vLLM blog guidance. Refine with more benchmarks across TP/PP/interconnect
-# combinations.
-TP_OVERHEAD_NVLINK = {1: 1.00, 2: 0.85, 4: 0.50, 8: 0.35}
-TP_OVERHEAD_PCIE   = {1: 1.00, 2: 0.50, 4: 0.25, 8: 0.15}
-# PP_OVERHEAD calibrated against PP=4 on A100 NVLink (gemma-3-12b, May 2026):
-#   single-stream measured 35 tok/s vs raw bandwidth-roofline of 47 tok/s
-#   → real PP=4 effective penalty 0.75 (was 0.90 too optimistic).
-# At high concurrency (N=32), PP also under-performs the simple sqrt-decay
-# model — pipeline bubbles + cross-stage activation transfers add real cost.
-# Numbers below are first-order; refine with more PP test points across
-# different stage counts and interconnects.
+# Tensor parallelism all-reduces after the attention and the MLP of every
+# layer: per decoded token that is ~2 x layers small messages, a fixed cost
+# per layer whatever the model's size (until 2026-12-05 a fixed share of the
+# speed: PCIe TP2 0.5, TP4 0.25, fitted to one small model where this cost
+# dominates; two GPUs then came out no faster than one).
+#   NVLink: gemma-3-12b (48 layers) TP4 on A100 measured 87 tok/s against a
+#           4.6-6.0 ms weight read: 0.13 ms per layer.
+#   PCIe:   no measurement here; NCCL's small all-reduce over PCIe is ~1.5x
+#           NVLink's latency: 0.20 ms per layer (an estimate).
+# Expert parallelism adds an all-to-all (all-gather + reduce-scatter) per MoE
+# layer, and MoE kernels stream expert weights less efficiently than dense
+# GEMMs (each expert sees few tokens). Fitted to Amazon-FMR/Ergo, TP4 with
+# expert parallelism on H200 (2026-12-03): the step time is linear in the
+# experts a batch touches, 25.2 / 34.8 / 51.0 / 65.4 ms at 1 / 4 / 16 / 32
+# sequences per engine (8 / 30 / 70 / 92 experts): ~0.48 ms per touched expert
+# (0.47 of the dense kernels' efficiency) on a fixed 21.4 ms, of which the
+# all-to-all is 0.19 ms per MoE layer. One model, one GPU type: refine with more.
+TP_LAYER_LATENCY_S = {True: 0.13e-3, False: 0.20e-3}       # by has_nvlink
+EP_LAYER_LATENCY_S = 0.19e-3
+MOE_EXPERT_EFFICIENCY = 0.47
+# Pipeline parallelism: stages run one after the other for one sequence (no
+# bandwidth gain), plus the bubble. Calibrated: PP4 on A100 (gemma-3-12b)
+# measured 0.75 of the one-stage time.
 PP_OVERHEAD        = {1: 1.00, 2: 0.85, 4: 0.75, 8: 0.65}
+
+# Dense BF16 tensor TFLOPS per GPU (NVIDIA datasheets, without sparsity; the
+# RTX PRO Blackwell figures are derived from the published FP4 TOPS and are
+# approximate). Decode compute: 2 x active parameters per token.
+GPU_DENSE_BF16_TFLOPS = {
+    "T4": 65, "A10G": 70, "L4": 121, "L40S": 362, "RTX PRO 4500": 200, "RTX PRO 6000": 500,
+    "A100 40GB": 312, "A100 80GB": 312, "H100 80GB": 989, "H200 141GB": 989,
+    "B200 180GB": 2250, "B300 288GB": 2250,
+}
+DECODE_MFU = 0.35            # share of peak a decode step reaches at large batch (attention, sampling)
+PREFILL_MFU = 0.5            # prefill is one large GEMM per layer: closer to peak
 
 
 def _parallelism_efficiency(tp: int, pp: int, has_nvlink: bool) -> float:
-    """Combined TP + PP overhead multiplier vs the raw bandwidth roofline."""
-    tp_table = TP_OVERHEAD_NVLINK if has_nvlink else TP_OVERHEAD_PCIE
-    tp_eff = tp_table.get(tp, 0.20)
-    pp_eff = PP_OVERHEAD.get(pp, 0.80)
-    return tp_eff * pp_eff
+    """The pipeline-parallel share of the roofline (display only). Tensor
+    parallelism's cost is per layer now: see step_profile."""
+    return PP_OVERHEAD.get(pp, 0.80)
+
+
+def max_num_seqs(inst: Instance) -> int:
+    """vLLM's default limit of sequences one engine runs at once (v0.33,
+    engine/arg_utils.py): 1024 on GPUs of 70 GiB or more other than A100,
+    else 256. More users wait in its queue."""
+    return 1024 if inst.vram_gb >= 70 and "A100" not in inst.gpu else 256
+
+
+@dataclass(frozen=True)
+class StepProfile:
+    """The cost of one decode step of one engine (seconds). per_user_tok_s
+    evaluates it at a number of running sequences."""
+    weights_s:         float     # weights every step reads (an MoE: what is not an expert)
+    experts_s:         float     # an MoE: all routed experts (0 for a dense model)
+    active_ratio:      float     # an MoE: experts per token / experts
+    kv_s_per_seq:      float     # one sequence's KV cache at `context` tokens
+    compute_s_per_seq: float     # decode GEMMs of one sequence
+    comm_s:            float     # all-reduce (and all-to-all) per step
+    pp_factor:         float
+    dp:                int       # data-parallel engines the users spread over
+    max_seqs:          int       # vLLM's running-sequence limit per engine
+    context:           int
+    prefill_s:         float = 0.0   # one request's prompt (input_tokens), 0: not counted
+    input_tokens:      int = 0
+    output_tokens:     int = 0
+
+
+def _bytes_per_param(model: ModelSpec, weight_q: str) -> float:
+    return weight_bytes(model, weight_q) / model.params if model.params else WEIGHT_BYTES[weight_q]
+
+
+def _active_params(model: ModelSpec) -> float:
+    if model.active_params:
+        return float(model.active_params)
+    if model.is_moe and model.num_experts > 0 and model.active_experts > 0:
+        # A config without expert sizes: ~85 % of an MoE's weights are experts.
+        return model.params * (0.15 + 0.85 * model.active_experts / model.num_experts)
+    return float(model.params)
+
+
+def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "fp16", *, tp: int = 1,
+                 pp: int = 1, dp: int = 1, context: int = 1024, expert_parallel: bool = False,
+                 shared_mode: bool = False, input_tokens: int = 0, output_tokens: int = 0) -> StepProfile:
+    from .vram import kv_bytes
+    bw = inst.hbm_bandwidth_tb_s * 1e12 * max(1, tp)
+    if shared_mode:
+        bw /= TIME_SLICE_REPLICAS
+    eff = DECODE_KERNEL_EFFICIENCY_BY_DTYPE.get(weight_q, DECODE_KERNEL_EFFICIENCY)
+    if _quant_compat_warning(inst, weight_q, kv_q) is not None:
+        eff *= 0.5                                   # software kernels for an unsupported dtype
+    per_param = _bytes_per_param(model, weight_q)
+    moe = model.is_moe and model.num_experts > 0 and model.active_experts > 0
+    if moe:
+        experts = model.expert_params or model.params * 0.85
+        ratio = model.active_experts / model.num_experts
+    else:
+        experts, ratio = 0.0, 0.0
+    flops = GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp) * DECODE_MFU
+    comm = 0.0
+    if tp > 1:
+        comm = model.num_layers * TP_LAYER_LATENCY_S[inst.has_nvlink]
+        if moe and expert_parallel:
+            comm += model.num_layers * EP_LAYER_LATENCY_S
+    return StepProfile(
+        weights_s=(model.params - experts) * per_param / (bw * eff),
+        experts_s=experts * per_param / (bw * eff * MOE_EXPERT_EFFICIENCY),
+        active_ratio=ratio,
+        kv_s_per_seq=kv_bytes(model, kv_q, max(1, context)) / (bw * eff) if bw else 0.0,
+        compute_s_per_seq=2 * _active_params(model) / flops,
+        comm_s=comm,
+        pp_factor=PP_OVERHEAD.get(pp, 0.80),
+        dp=max(1, dp),
+        max_seqs=max_num_seqs(inst),
+        context=context,
+        prefill_s=(2 * _active_params(model) * input_tokens
+                   / (GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp) * PREFILL_MFU)
+                   if input_tokens and output_tokens else 0.0),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
+
+
+def step_time(p: StepProfile, seqs: int) -> float:
+    """One engine step with `seqs` sequences running."""
+    n = max(1, min(seqs, p.max_seqs))
+    touched = _touched_experts(p.active_ratio, n) if p.experts_s else 0.0
+    memory = p.weights_s + p.experts_s * touched + n * p.kv_s_per_seq
+    return max(memory, n * p.compute_s_per_seq) + p.comm_s
+
 
 # Concurrency curve: per-user tok/s = single_stream × decay(N).
 #
@@ -137,59 +236,20 @@ def single_stream_decode_tok_s(
     kv_q:        str = "fp16",
     tp_degree:   int = 1,
     pp_degree:   int = 1,
+    expert_parallel: bool = False,
 ) -> float:
-    """Estimated single-user decode tok/s (no concurrency contention).
-
-    With multi-GPU sharding (TP or PP), aggregate HBM bandwidth scales linearly
-    with GPU count — TP shards each layer across GPUs (parallel reads), PP
-    pipelines layer groups (sequential reads, but each stage reads less). For
-    first-order purposes both produce roughly the same speedup vs. single-GPU.
-    With time-slicing (shared_mode), 4 tenants share the same physical HBM, so
-    bandwidth per tenant is divided by TIME_SLICE_REPLICAS.
-
-    When the requested dtype lacks native tensor-core support on this GPU
-    (e.g. fp8 on Ampere, int4 on Turing), vLLM falls back to slow software
-    kernels — empirically ~50% throughput of the bandwidth-roofline estimate.
-    Apply that penalty so SLO checks reflect real-world performance, not the
-    paper-spec ceiling.
-
-    Multi-GPU parallelism adds all-reduce or pipeline-bubble overhead that
-    reduces effective throughput vs. raw bandwidth. The TP_OVERHEAD_*  /
-    PP_OVERHEAD tables encode measured penalties (calibrated against TP=4
-    NVLink: 0.45x measured for gemma-3-12b on A100).
-    """
-    if inst.hbm_bandwidth_tb_s <= 0:
+    """Estimated single-user decode tok/s: one sequence through one engine step
+    (step_profile). Decode is bound by HBM bandwidth: the step reads the active
+    weights once over the tensor-parallel GPUs' bandwidth, then communicates.
+    Pipeline parallelism does not add bandwidth for one sequence (its stages
+    run in turn); time-slicing (shared_mode) divides the bandwidth by the
+    number of tenants; a dtype without native kernels on this GPU runs at
+    about half speed."""
+    if inst.hbm_bandwidth_tb_s <= 0 or model.params <= 0:
         return 0.0
-    active_bytes = _active_param_bytes(model, weight_q)
-    if active_bytes <= 0:
-        return 0.0
-    # Effective HBM bandwidth for SINGLE-STREAM decode.
-    # - TP aggregates bandwidth: each layer's matmul is split across `tp_degree`
-    #   GPUs working in parallel (with all-reduce after).
-    # - PP does NOT aggregate bandwidth for single-stream: stages run
-    #   sequentially, so total time = sum-of-per-stage-times = roughly the
-    #   same as a single GPU traversing all the model's weights. PP only
-    #   helps at high concurrency where stages can overlap (pipelining).
-    # Validated against gemma-3-12b on A100 NVLink (May 2026):
-    #   TP=4: measured 87 tok/s — predicted 94 with TP-only aggregation
-    #   PP=4: measured 35 tok/s — would predict 42 with no PP aggregation
-    # The pre-fix v2 (which aggregated bandwidth across PP) over-predicted
-    # PP throughput by 2.5×.
-    effective_hbm_bs = inst.hbm_bandwidth_tb_s * 1e12 * tp_degree
-    if shared_mode:
-        effective_hbm_bs /= TIME_SLICE_REPLICAS
-    # Pick the kernel-efficiency factor that matches the requested weight dtype.
-    efficiency = DECODE_KERNEL_EFFICIENCY_BY_DTYPE.get(
-        weight_q, DECODE_KERNEL_EFFICIENCY,
-    )
-    base = effective_hbm_bs / active_bytes * efficiency
-    # Software-emulation penalty for unsupported dtypes.
-    if _quant_compat_warning(inst, weight_q, kv_q) is not None:
-        base *= 0.5
-    # Multi-GPU parallelism overhead (all-reduce for TP, pipeline bubble for PP).
-    if tp_degree > 1 or pp_degree > 1:
-        base *= _parallelism_efficiency(tp_degree, pp_degree, inst.has_nvlink)
-    return base
+    p = step_profile(inst, model, weight_q, kv_q, tp=tp_degree, pp=pp_degree, context=1,
+                     expert_parallel=expert_parallel, shared_mode=shared_mode)
+    return p.pp_factor / step_time(p, 1)
 
 
 # MoE under load. Each token reads its own top-k experts, so a batch of B tokens
@@ -218,29 +278,39 @@ def moe_profile(model: ModelSpec | None, dp: int = 1) -> MoeProfile | None:
     return MoeProfile(model.active_experts / model.num_experts, dp=max(1, dp))
 
 
+def _touched_experts(active_ratio: float, batch: int) -> float:
+    """Share of the experts a batch of `batch` tokens reads (see above)."""
+    b_eff = min(batch, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(batch))
+    return 1.0 - (1.0 - active_ratio) ** b_eff
+
+
 def _moe_load_ratio(moe: MoeProfile, per_engine: int) -> float:
     """Per-user speed at `per_engine` concurrent tokens, as a share of one."""
-    b_eff = min(per_engine, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(per_engine))
-    touched = 1.0 - (1.0 - moe.active_ratio) ** b_eff
+    touched = _touched_experts(moe.active_ratio, per_engine)
     s = moe.non_expert_share
     return (s + (1 - s) * moe.active_ratio) / (s + (1 - s) * touched)
 
 
-def per_user_tok_s(single_stream: float, concurrency: int, moe: MoeProfile | None = None) -> float:
-    """Decay per-user decode tok/s with concurrency.
+def per_user_tok_s(single_stream: float, concurrency: int, moe: "MoeProfile | StepProfile | None" = None) -> float:
+    """Per-user decode tok/s with `concurrency` users.
 
-    Below SATURATION_BATCH, per-user throughput is **flat** — vLLM's continuous
-    batching amortizes weight reads across the entire batch in the
-    bandwidth-bound regime, so adding more sequences is essentially free for
-    per-user throughput up to the saturation point. Verified empirically with
-    AWQ INT4 gemma-3-27b on L40S: per-user tok/s held within ±3% from N=1 to
-    N=24, then began to degrade.
-
-    Above SATURATION_BATCH, decay is sub-linear at 1/sqrt(N/B_sat) — continuous
-    batching still provides partial amortization even when compute-bound, so
-    degradation is gentler than the naive 1/N model. The formula is continuous
-    at the crossover (returns single_stream at N=B_sat from either side).
-    """
+    With a StepProfile: the users spread over its data-parallel engines, and
+    each engine's step (step_time) grows with the KV its sequences read, the
+    experts they touch and, at large batches, compute; above vLLM's
+    running-sequence limit the rest wait. Without one (callers that only know a
+    single-stream figure): the earlier curve, flat to SATURATION_BATCH, then
+    1/sqrt(N / SATURATION_BATCH), and an MoE's experts as below."""
+    if isinstance(moe, StepProfile):
+        per_engine = math.ceil(max(1, concurrency) / moe.dp)
+        running = min(per_engine, moe.max_seqs)
+        speed = moe.pp_factor / step_time(moe, running)
+        if moe.prefill_s and moe.output_tokens:
+            # Prompts take their share of the engine: each request's prefill
+            # pauses every running sequence for its duration.
+            turn = moe.output_tokens / speed + moe.prefill_s
+            busy = min(0.95, per_engine * moe.prefill_s / turn)
+            speed *= 1.0 - busy
+        return speed * running / per_engine           # the queued ones get a share of the time
     if concurrency <= 1 or single_stream <= 0:
         return single_stream
     per_engine = math.ceil(concurrency / moe.dp) if moe else concurrency

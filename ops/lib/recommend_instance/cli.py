@@ -19,7 +19,11 @@ from .vllm_support import explain, unsupported_reason
 from .recommend import apply_recipe_layouts, find_options
 from .render import print_human, print_json
 from .scaling import (
+    DEFAULT_INPUT_TOKENS,
+    DEFAULT_OUTPUT_TOKENS,
     DEFAULT_TARGET_TOK_S,
+    MAX_FLOOR_PREMIUM,
+    MIN_USABLE_TOK_S,
     DEFAULT_UTILIZATION_FACTOR,
     WORKLOAD_PRESETS,
     ScalingRecommendation,
@@ -75,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "Set equal to --seq for worst-case concurrency sizing.")
     p.add_argument("--batch", type=int, default=1,
                    help="Batch size per step (default: 1)")
-    p.add_argument("--users", type=int, default=1,
+    p.add_argument("--users", type=int, default=None,
                    help="Total concurrent users to serve (default: 1). "
                         "If one instance can handle all users, recommends a single instance. "
                         "Otherwise, auto-scales to a fleet of replicas.")
@@ -111,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"Target utilization factor for scaling mode — fraction of max "
                         f"concurrency to plan for (default: {DEFAULT_UTILIZATION_FACTOR}). "
                         f"Lower = more burst headroom.")
-    p.add_argument("--target-tok-s", type=float, default=DEFAULT_TARGET_TOK_S,
+    p.add_argument("--target-tok-s", type=float, default=None,
                    help="Per-user decode throughput SLO in fleet mode (default: disabled). "
                         "When set, caps per-instance concurrency so each user meets this "
                         "throughput — forces escalation to faster GPUs if needed.")
@@ -196,6 +200,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-cost", type=float, default=None, metavar="USD_PER_TOKEN",
                    help="With --source bedrock: override output $/token. See --input-cost.")
     return p
+
+
+def _cheapest_usable(opts: list, floor: float):
+    """The cheapest option whose users get at least `floor` tok/s each, unless
+    it costs more than MAX_FLOOR_PREMIUM times the cheapest that fits: then the
+    cheapest (the output says what the faster one would cost). The cheapest of
+    all when none is fast enough (a fleet, or a note, takes it from there)."""
+    if floor > 0 and opts:
+        cap = opts[0].price_usd_h * MAX_FLOOR_PREMIUM
+        for o in opts:
+            if o.per_user_tok_s_at_users >= floor:
+                return o if o.price_usd_h <= cap else opts[0]
+    return opts[0]
 
 
 def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
@@ -292,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit("error: --max-price must be > 0")
     if not 0.1 <= args.utilization <= 1.0:
         sys.exit("error: --utilization must be in [0.1, 1.0]")
-    if args.target_tok_s < 0:
+    if args.target_tok_s is not None and args.target_tok_s < 0:
         sys.exit("error: --target-tok-s must be >= 0")
     if args.instance_type is not None and not is_valid_instance_type(args.instance_type):
         sys.exit(f"error: --instance-type {args.instance_type!r} is not a valid EC2 instance "
@@ -303,22 +320,30 @@ def main(argv: list[str] | None = None) -> int:
     # Internal fleet-mode flag — set programmatically, not by CLI.
     args.target_users = None
 
-    if args.users < 1:
+    if args.users is not None and args.users < 1:
         sys.exit("error: --users must be >= 1")
 
-    # Apply workload preset (only fills fields the user didn't explicitly set).
+    # Apply workload preset: it fills only what was not given (None = not given).
     args._preset_applied: list[str] = []
+    args.input_tokens, args.output_tokens = DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS
+    target_given = args.target_tok_s is not None
     if args.workload:
         preset = WORKLOAD_PRESETS[args.workload]
+        args.input_tokens, args.output_tokens = preset["input_tokens"], preset["output_tokens"]
         if args.avg_context is None:
             args.avg_context = preset["avg_context"]
             args._preset_applied.append(f"--avg-context {preset['avg_context']}")
-        if args.target_tok_s == DEFAULT_TARGET_TOK_S:
+        if args.target_tok_s is None:
             args.target_tok_s = float(preset["target_tok_s"])
+            target_given = True
             args._preset_applied.append(f"--target-tok-s {preset['target_tok_s']}")
-        if args.users == 1:
+        if args.users is None:
             args.users = preset["users"]
             args._preset_applied.append(f"--users {preset['users']}")
+    args.users = args.users if args.users is not None else 1
+    args.target_tok_s = args.target_tok_s if args.target_tok_s is not None else DEFAULT_TARGET_TOK_S
+    # Without a target, plan for a usable speed (an explicit --target-tok-s 0 opts out).
+    args.speed_floor = args.target_tok_s if target_given else MIN_USABLE_TOK_S
 
     args.region = detect_region(args.region)
     prices, price_src = resolve_prices(args.region, args.refresh_prices, args.verbose)
@@ -370,7 +395,10 @@ def main(argv: list[str] | None = None) -> int:
         model=model,
         weight_q=args.quant,
         kv_q=args.kv_quant,
-        users=1,
+        users=args.users,                 # per-user speed (and the TP choice) at the real load
+        context=args.avg_context or min(1024, args.seq),
+        input_tokens=args.input_tokens,
+        output_tokens=args.output_tokens,
     )
     # A model with a recipe runs on the GPU types it documents (Karpenter then
     # chooses among them); an explicit --instance-type wins.
@@ -381,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     # The throughput of the layout the manifest will carry, not of plain TP.
     opts = apply_recipe_layouts(opts, recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
                                 args.users, args.tp)
-    best  = opts[0] if opts else None
+    best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:
         if multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin):
@@ -432,27 +460,32 @@ def main(argv: list[str] | None = None) -> int:
         max_conc = _max_concurrency_for_option(best, vram, args.safety_margin)
         effective_cap = max(1, int(max_conc * args.utilization))
 
-        # SLO check: does the best instance meet the tok/s target at this load?
-        if args.target_tok_s > 0:
+        # Speed check: does the best instance give each user the target (or, with
+        # none given, a usable speed) at this load?
+        if args.speed_floor > 0:
             slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.target_tok_s, effective_cap, best.moe,
+                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step or best.moe,
             )
             effective_cap = min(effective_cap, slo_cap)
 
-        if args.users > effective_cap:
-            # Best single instance can't handle all users → fleet mode.
-            # With --instance-type the fleet is sized on the pinned type only:
-            # the manifest pins that type, so its replica count must be the
-            # pinned type's, not the cheapest fleet's on some other hardware.
+        # A fleet when the best single instance cannot hold all users at the
+        # speed, or when replicas of a smaller type cost less than it does
+        # (600 users of a 7B model: a few 1-GPU nodes, not one 8-GPU node).
+        # With --instance-type the fleet is sized on the pinned type only: the
+        # manifest pins that type, so its replica count must be the pinned
+        # type's, not the cheapest fleet's on some other hardware.
+        fleets = compute_scaling(
+            opts=[best] if args.instance_type else opts,
+            vram=vram,
+            target_users=args.users,
+            utilization_factor=args.utilization,
+            safety_margin=args.safety_margin,
+            target_tok_s=args.speed_floor,
+        )
+        cheaper_fleet = bool(fleets) and fleets[0].fleet_cost_usd_h < best.price_usd_h - 1e-9
+        if fleets and (args.users > effective_cap or cheaper_fleet):
             args.target_users = args.users
-            scaling = compute_scaling(
-                opts=[best] if args.instance_type else opts,
-                vram=vram,
-                target_users=args.target_users,
-                utilization_factor=args.utilization,
-                safety_margin=args.safety_margin,
-                target_tok_s=args.target_tok_s,
-            )
+            scaling = fleets
 
     # The llm-d tiers run a model on one node with tensor parallelism only. If
     # the layout that goes into the manifest needs pipeline parallelism, an llm-d

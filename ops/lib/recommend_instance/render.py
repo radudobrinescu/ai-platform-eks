@@ -189,7 +189,7 @@ def _explain_recommendation(
         util_pct = 100.0 * anchor.per_gpu_need_gb / anchor.instance.vram_gb
         if anchor.single_stream_tok_s > 0:
             if args.users > 1:
-                actual_pu = per_user_tok_s(anchor.single_stream_tok_s, args.users, anchor.moe)
+                actual_pu = per_user_tok_s(anchor.single_stream_tok_s, args.users, anchor.step or anchor.moe)
                 parts.append(
                     f"At {args.users} concurrent users, each user gets "
                     f"~{actual_pu:.0f} tok/s "
@@ -507,7 +507,7 @@ def print_human(
               f"{best.instance.vram_gb} GB ({util_pct:.0f}%){C.RESET}  "
               f"— {best.headroom_gb:.1f} GB headroom")
         if best.single_stream_tok_s > 0:
-            actual_per_user = per_user_tok_s(best.single_stream_tok_s, args.users, best.moe)
+            actual_per_user = per_user_tok_s(best.single_stream_tok_s, args.users, best.step or best.moe)
             per_user_label = (
                 f"~{actual_per_user:.0f} tok/s/user @ {args.users} concurrent"
                 if args.users > 1 else
@@ -633,7 +633,7 @@ def print_human(
             useful: list[Option] = []
             best_tok_s_so_far = 0.0
             for o in within_budget:
-                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.moe)
+                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
                 if o_tok_s > best_tok_s_so_far or o is best:
                     useful.append(o)
                     best_tok_s_so_far = max(best_tok_s_so_far, o_tok_s)
@@ -681,7 +681,7 @@ def print_human(
 def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str = "") -> None:
     strategy = o.parallelism_label or "1 GPU"
     usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.moe):.0f}"
+    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe):.0f}"
               if o.single_stream_tok_s > 0 else "?")
     price  = f"${o.price_usd_h:.2f}"
     month  = _fmt_monthly(o.price_usd_h)
