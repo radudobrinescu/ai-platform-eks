@@ -145,3 +145,8 @@ variable "ack_service_controllers" {
   type        = map(list(string))
   default     = {}
 }
+variable "adopt_model_cache_bucket" {
+  description = "Set by platformctl up (TF_VAR_adopt_model_cache_bucket) when the environment's S3 model cache bucket exists but is not in the state: it was kept by platformctl down, and is imported again instead of being created."
+  type        = bool
+  default     = false
+}

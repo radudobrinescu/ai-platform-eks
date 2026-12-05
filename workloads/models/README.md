@@ -103,7 +103,9 @@ cache instead:
 `cache-model` streams every file from Hugging Face into
 `s3://<model cache>/weights/<org>/<model>/`, checks it against the hash Hugging
 Face publishes, and marks the copy complete only when every file is verified. A
-rerun keeps what is already there. Its Job runs under its own service account,
+rerun keeps what is already there. The cache outlives undeploying the model and,
+unless you choose otherwise, tearing down the cluster (`platformctl down` asks; the
+next `up` of the environment uses it again). Its Job runs under its own service account,
 which may write that prefix and nothing else; the model pods can only read it.
 With `streamFromCache: true`, vLLM's Run:ai Model Streamer reads the weights from
 S3 straight into GPU memory, without staging them on disk, each GPU its own part

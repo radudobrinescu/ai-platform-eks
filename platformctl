@@ -170,6 +170,75 @@ _up_record_release() {
   _release_marker_set "$env" "$rel" "$(git -C "$REPO_ROOT" rev-parse "$rev" 2>/dev/null || echo unknown)" || true
 }
 
+# ---- the S3 model cache across teardowns ------------------------------------ #
+# The cache (s3://<cluster>-<account>-model-cache) holds model weights copied
+# once (platformctl cache-model): a large model's copy takes an hour (Ergo,
+# 626 GB). `down` keeps it unless the operator says otherwise, by taking its
+# bucket out of the Terraform state; the next `up` of the environment adopts
+# it again (TF_VAR_adopt_model_cache_bucket, import blocks in capabilities.tf).
+MODEL_CACHE_TF_ADDRS=(
+  'aws_s3_bucket.model_cache[0]'
+  'aws_s3_bucket_public_access_block.model_cache[0]'
+  'aws_s3_bucket_server_side_encryption_configuration.model_cache[0]'
+  'aws_s3_bucket_lifecycle_configuration.model_cache[0]'
+)
+
+# Terraform in the cluster module, on the env's workspace and backend.
+_cluster_tf() {
+  local env="$1"; shift
+  make -C "$TF_DIR" init tf-select-ws MODULE="./${CLUSTER_STAGE}" ENVIRONMENT="$env" >/dev/null 2>&1 || return 1
+  terraform -chdir="${TF_DIR}/${CLUSTER_STAGE}" "$@"
+}
+
+# The model cache bucket the env's state manages, or nothing.
+_state_model_cache_bucket() {
+  _cluster_tf "$1" state show -no-color 'aws_s3_bucket.model_cache[0]' 2>/dev/null \
+    | sed -nE 's/^[[:space:]]*bucket[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1
+}
+
+# Before a teardown: keep the model cache (default) or delete it with the
+# cluster. PLATFORM_DELETE_MODEL_CACHE=1 / =0 decides without asking (E2E);
+# without it a terminal is asked, and anything else keeps the cache.
+_down_model_cache() {
+  local env="$1" bucket summary answer
+  bucket="$(_state_model_cache_bucket "$env")"
+  [ -n "$bucket" ] || return 0
+  summary="$(aws s3 ls "s3://${bucket}" --recursive --summarize 2>/dev/null \
+    | awk '/Total Objects/{o=$3} /Total Size/{s=$3} END{printf "%d objects, %.1f GB", o, s/1e9}')"
+  case "${PLATFORM_DELETE_MODEL_CACHE:-}" in
+    1|true|yes) answer=y ;;
+    0|false|no) answer=n ;;
+    *)
+      if [ -t 0 ]; then
+        read -r -p "Also delete the S3 model cache s3://${bucket} (${summary})? Kept, the next './platformctl up ${env}' uses it again. [y/N] " answer || answer=n
+      else
+        answer=n
+      fi ;;
+  esac
+  case "$answer" in
+    y|Y|yes|YES)
+      warn "The model cache s3://${bucket} (${summary}) is deleted with the cluster." ;;
+    *)
+      local addr
+      for addr in "${MODEL_CACHE_TF_ADDRS[@]}"; do
+        _cluster_tf "$env" state rm "$addr" >/dev/null 2>&1 || true
+      done
+      ok "Keeping the model cache s3://${bucket} (${summary}); the next './platformctl up ${env}' uses it again. To delete it later: aws s3 rb s3://${bucket} --force" ;;
+  esac
+}
+
+# Before an `up`: adopt a model cache bucket a teardown kept.
+_up_adopt_model_cache() {
+  local env="$1" account bucket
+  account="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" || return 0
+  bucket="$(cluster_of "$env")-${account}-model-cache"
+  aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 || return 0
+  if [ -z "$(_state_model_cache_bucket "$env")" ]; then
+    log "Adopting the model cache s3://${bucket}, kept by an earlier teardown."
+    export TF_VAR_adopt_model_cache_bucket=true
+  fi
+}
+
 cmd_up() {
   local env; env=$(need_env "${1:-}" "up")
   # kubectl: the release record below, and every command after `up`, use it.
@@ -179,6 +248,7 @@ cmd_up() {
   # bash suppresses errexit inside the function, so a failed make would
   # otherwise fall through to the "Done" banner and return 0.
   make -C "$TF_DIR" bootstrap ENVIRONMENT="$env" || { warn "state backend bootstrap failed"; return 1; }
+  _up_adopt_model_cache "$env"
   make -C "$TF_DIR" apply-all ENVIRONMENT="$env" || { warn "terraform apply failed (see above)"; return 1; }
   # Terraform's own update-kubeconfig names the context after the cluster ARN.
   # The release record, `status --check` and `upgrade` look for one named after
@@ -635,6 +705,7 @@ cmd_down() {
   fi
   read -r -p "Type the environment name ('${env}') to confirm: " confirm
   [ "$confirm" = "$env" ] || die "confirmation mismatch — aborted (nothing changed)."
+  _down_model_cache "$env"
   # The CloudFront edge's data.aws_lb lookup fails once the ALB is drained (next
   # step), so disable the edge in the tfvars first: Terraform then drops the edge
   # resources + that data source from the destroy plan and clears them from state.

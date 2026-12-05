@@ -415,6 +415,13 @@ been actively running models, expect **30–45 min**. The script does **not** to
 the bootstrap state (S3 `tfstate-<account>` + DynamoDB `tfstate-lock`), so a
 subsequent `./platformctl up <env>` still works.
 
+**The S3 model cache is kept by default.** `down` asks whether to delete it too
+(`s3://<cluster>-<account>-model-cache`, the weights `cache-model` copied; a large
+model takes an hour to copy again). Kept, the next `./platformctl up <env>` uses it
+again. Without a terminal it is kept; `PLATFORM_DELETE_MODEL_CACHE=1` (or `=0`)
+decides without asking. Delete a kept cache later with
+`aws s3 rb s3://<bucket> --force`. Undeploying a model never touches the cache.
+
 ### If `down` stops
 
 * **`Error acquiring the state lock`** - a previous `terraform` run was
