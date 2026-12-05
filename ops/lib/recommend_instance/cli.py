@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--region", default=None,
                    help="AWS region for pricing (default: $AWS_REGION, $AWS_DEFAULT_REGION, "
                         "boto3 session, or us-east-1)")
-    p.add_argument("--max-price", type=float, default=20.0,
+    p.add_argument("--max-price", type=float, default=None,
                    help="Per-hour price ceiling in USD. Options above are still shown "
                         "but flagged (default: 20.0)")
     p.add_argument("--refresh-prices", action="store_true",
@@ -355,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not 0.0 <= args.safety_margin < 0.5:
         sys.exit("error: --safety-margin must be in [0.0, 0.5)")
+    args.max_price_given = args.max_price is not None
+    args.max_price = args.max_price if args.max_price is not None else 20.0
     if args.max_price <= 0:
         sys.exit("error: --max-price must be > 0")
     if not 0.1 <= args.utilization <= 1.0:

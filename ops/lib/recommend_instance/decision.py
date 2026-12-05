@@ -1,0 +1,127 @@
+"""The decision box new-model prints first: what to deploy and what it gives.
+
+Always the same five rows, in plain words, so an operator reads the decision
+before the reasoning:
+
+    Cost     what it costs per hour and month
+    Speed    tokens per second each user gets, at the load asked for
+    Users    how many users that speed holds for
+    Context  how long a request can be
+    GPUs     how many GPUs, how the model is split, how full they are
+
+Warnings follow as bullets, each with what to do. The reasoning, tables, recipe
+details and the manifest come after the box (render.py).
+"""
+
+from __future__ import annotations
+
+import textwrap
+
+from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
+from .scaling import MIN_USABLE_TOK_S, _max_concurrency_for_option, _slo_capacity
+from .throughput import per_user_tok_s
+
+WIDTH = 100
+LABEL = 10                     # width of the row labels
+
+
+def _row(label: str, text: str, C: type) -> list[str]:
+    """One row, wrapped at WIDTH with the continuation under the text."""
+    lead = f"    {C.BOLD}{label:<{LABEL}}{C.RESET}"
+    wrapped = textwrap.wrap(text, width=WIDTH - 4 - LABEL, break_on_hyphens=False) or [""]
+    return [lead + wrapped[0]] + [" " * (4 + LABEL) + w for w in wrapped[1:]]
+
+
+def bullets(lines: list[str], C: type, tone: str = "") -> list[str]:
+    out = []
+    for text in lines:
+        wrapped = textwrap.wrap(text, width=WIDTH - 6, break_on_hyphens=False) or [""]
+        out.append(f"    {tone}⚠ {wrapped[0]}{C.RESET}")
+        out += [f"      {tone}{w}{C.RESET}" for w in wrapped[1:]]
+    return out
+
+
+def gpus_text(opt, need_gb: float) -> str:
+    inst, n = opt.instance, opt.total_gpus
+    if opt.dp_degree > 1:
+        split = (f"{opt.dp_degree} copies of the model, each on {opt.tp_degree} GPUs "
+                 f"(data x tensor parallel)")
+    elif opt.pp_degree > 1:
+        split = (f"the model split across {n} GPUs: {opt.tp_degree} per stage x {opt.pp_degree} stages "
+                 f"(tensor x pipeline parallel)")
+    elif n > 1:
+        split = f"the model split across {n} GPUs (tensor parallel)"
+    else:
+        split = "1 GPU"
+    used = f"{opt.per_gpu_need_gb:.0f} of {inst.vram_gb} GB used per GPU"
+    return f"{n}x {inst.gpu} · {split} · {used}" if n > 1 else f"1x {inst.gpu} · {used}"
+
+
+def context_text(model, vram, opt, args) -> str:
+    if getattr(args, "max_model_len", None) != AUTO_MAX_MODEL_LEN:
+        return f"{args.seq:,} tokens per request (--seq)"
+    window = model.max_position
+    held = kv_capacity_tokens(model, args.kv_quant, opt.total_gpus * opt.instance.vram_gb,
+                              weights_gb=vram.weights_gb, engines=max(1, opt.dp_degree))
+    sized = f"the instance is sized for an {args.seq:,}-token sequence" if str(args.seq).startswith("8") \
+        else f"the instance is sized for a {args.seq:,}-token sequence"
+    if held >= window:
+        return f"the model's full window, {window:,} tokens per request ({sized})"
+    return (f"about {held:,} of the model's {window:,} tokens per request: what the GPU memory holds; vLLM "
+            f"sets the exact value at start ({sized}). More: a larger node, or --kv-quant fp8")
+
+
+def _users_capacity(opt, vram, args, floor: float) -> int:
+    max_conc = _max_concurrency_for_option(opt, vram, args.safety_margin)
+    cap = max(1, int(max_conc * args.utilization))
+    if floor > 0:
+        cap, _, _ = _slo_capacity(opt.single_stream_tok_s, floor, cap, opt.step or opt.moe)
+    return cap
+
+
+def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) -> None:
+    """The headline and the five rows."""
+    fleet = scaling[0] if scaling and args.target_users is not None else None
+    opt = fleet.option if fleet else best
+    floor = getattr(args, "speed_floor", 0.0) or 0.0
+    pinned = " (pinned with --instance-type)" if getattr(args, "instance_type", None) else ""
+    ruler = f"  {C.DIM}{'─' * (WIDTH - 2)}{C.RESET}"
+    print()
+    if fleet:
+        tone = C.YELLOW if fleet.slo_unmet else C.GREEN
+        mark = "⚠" if fleet.slo_unmet else "✓"
+        verdict = "FLEET DOES NOT REACH THE TARGET" if fleet.slo_unmet else "RECOMMENDED FLEET"
+        print(f"  {tone}{mark}{C.RESET} {C.BOLD}{tone}{verdict}{C.RESET}{C.BOLD}: {fleet.replicas}× "
+              f"{opt.instance.name}{C.RESET}{pinned} — {opt.total_gpus}× NVIDIA {opt.instance.gpu} per replica")
+    else:
+        print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}RECOMMENDED{C.RESET}{C.BOLD}: {opt.instance.name}{C.RESET}"
+              f"{pinned} — {opt.total_gpus}× NVIDIA {opt.instance.gpu}, {opt.instance.vram_gb} GB per GPU")
+    print(ruler)
+    rows: list[str] = []
+    if fleet:
+        r_word = "replica" if fleet.replicas == 1 else "replicas"
+        rows += _row("Cost", f"${fleet.fleet_cost_usd_h:,.2f}/hr for {fleet.replicas} {r_word} "
+                             f"(${opt.price_usd_h:,.2f}/hr each) · ~${fleet.fleet_monthly_usd:,.0f}/month", C)
+        target = (f"target {args.target_tok_s:.0f}" if args.target_tok_s > 0
+                  else f"at least {MIN_USABLE_TOK_S:.0f}, a usable speed")
+        rows += _row("Speed", f"~{fleet.estimated_tok_s_per_user:.0f} tok/s per user with {fleet.target_users:,} "
+                              f"users ({target})", C)
+        rows += _row("Users", f"{fleet.target_users:,} asked · {fleet.replicas} × {fleet.effective_capacity} = "
+                              f"{fleet.replicas * fleet.effective_capacity:,} at that speed", C)
+    else:
+        rows += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
+        users = max(1, args.users)
+        speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step or opt.moe)
+        who = "for one user" if users == 1 else f"per user with {users:,} users"
+        rows += _row("Speed", f"~{speed:.0f} tok/s {who}", C)
+        cap = _users_capacity(opt, vram, args, floor or MIN_USABLE_TOK_S)
+        rows += _row("Users", f"{users:,} asked · up to ~{cap:,} at {max(floor, MIN_USABLE_TOK_S):.0f} tok/s "
+                              f"or more each", C)
+    rows += _row("Context", context_text(model, vram, opt, args), C)
+    rows += _row("GPUs", gpus_text(opt, vram.total_gb), C)
+    for line in rows:
+        print(line)
+    print(ruler)
+    if warnings:
+        for line in bullets(warnings, C, C.YELLOW):
+            print(line)

@@ -97,3 +97,23 @@ class TestMoe:
 def test_gpt2_window_is_n_positions():
     assert arch.context_window(cfg("openai-community_gpt2")) == 1024
     assert arch.context_window(cfg("mistralai_Mistral-7B-Instruct-v0.3")) == 32768
+
+
+class TestNamedActiveParams:
+    """An MoE's name often states its active parameters (Qwen3-30B-A3B, Qwen4-35B-A3B,
+    Qwen3-235B-A22B). Qwen/Qwen4-35B-A3B's checkpoint holds 56.8B parameters, of which
+    the config's experts, vision tower and MTP layer explain ~35B: the rest would be read
+    as if every token used it (25.6B "active"). When the config's figure is far above the
+    name's, the name wins."""
+
+    @pytest.mark.parametrize("mid,expected", [("Qwen/Qwen4-35B-A3B", 3e9), ("Qwen/Qwen3-235B-A22B-Instruct-2507", 22e9),
+                                              ("org/Model-80B-A3.5B", 3.5e9), ("org/plain-7B", 0), ("org/A3B-thing", 0)])
+    def test_the_name(self, mid, expected):
+        assert arch.named_active_params(mid) == expected
+
+    def test_far_above_the_name_the_name_wins(self):
+        assert arch.reconcile_active(computed=25.6e9, named=3e9) == 3e9
+
+    def test_close_to_the_name_the_config_stays(self):
+        assert arch.reconcile_active(computed=3.3e9, named=3e9) == 3.3e9
+        assert arch.reconcile_active(computed=5.7e9, named=0) == 5.7e9

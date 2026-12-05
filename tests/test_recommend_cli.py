@@ -167,7 +167,8 @@ class TestTypesTheNodePoolsRefuse:
         monkeypatch.setattr(recommend, "INSTANCES", t4)
         code, out, _err = new_model(self.SMALL_FP16, model=_model(3.0))
         assert code == 0 and "g4dn.xlarge" in out
-        assert "cannot be launched by this cluster" in out and "instance-family NotIn" in out
+        text = " ".join(out.split())        # warnings wrap at 100 columns
+        assert "cannot be launched by this cluster" in text and "instance-family NotIn" in text
 
 
 class TestTypesWithoutARegionalPrice:
