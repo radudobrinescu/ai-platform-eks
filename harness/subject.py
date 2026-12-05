@@ -32,7 +32,11 @@ class Subject:
                   # `./platformctl upgrade` refuses a release without its tag (forkers
                   # must only get published releases). The harness upgrades to the
                   # candidate, which is tagged only after these runs pass.
-                  "UPGRADE_ALLOW_UNTAGGED": "1"})
+                  "UPGRADE_ALLOW_UNTAGGED": "1",
+                  # An E2E environment is gone after its run, its S3 model cache
+                  # too: `platformctl down` keeps the cache unless told (from the
+                  # release after v2026.12.1; an older one ignores the variable).
+                  "PLATFORM_DELETE_MODEL_CACHE": "1"})
         return e
 
     def plan(self, step: str) -> None:
