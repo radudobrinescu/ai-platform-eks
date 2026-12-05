@@ -115,6 +115,8 @@ tbody tr:hover{background:var(--surface-2)}
 .b-vllm{background:var(--green-soft);color:var(--green)}
 .b-llmd{background:var(--purple-soft);color:var(--purple)}
 .b-disagg{background:var(--purple-soft);color:var(--purple);box-shadow:inset 0 0 0 1px var(--purple)}
+/* A multi-node model is vLLM on a group of nodes: vLLM's colour, outlined as P/D is for llm-d. */
+.b-mn{background:var(--green-soft);color:var(--green);box-shadow:inset 0 0 0 1px var(--green)}
 .dep-warn{margin:8px 0;padding:10px 12px;border-radius:8px;background:var(--orange-soft);color:var(--orange);font-size:13px}
 .dep-warn ul{margin:6px 0 0;padding-left:18px}
 .dep-warn li{margin:2px 0}
@@ -426,7 +428,7 @@ const TIERS = {
   vllm: ['vLLM', 'b-vllm'],
   'llm-d': ['llm-d', 'b-llmd'],
   'llm-d-disagg': ['llm-d P/D', 'b-disagg'],
-  'multi-node': ['vLLM multi-node', 'b-vllm'],
+  'multi-node': ['vLLM multi-node', 'b-mn'],
   ft: ['fine-tuned', 'b-ft'],
 };
 const MTABS = [
@@ -435,6 +437,7 @@ const MTABS = [
   ['vllm', 'vLLM'],
   ['llm-d', 'llm-d'],
   ['llm-d-disagg', 'llm-d P/D'],
+  ['multi-node', 'Multi-node'],
   ['ft', 'Fine-tuned'],
 ];
 let D = {
@@ -533,6 +536,9 @@ const mstate = (s) =>
           : ['warn', 'deploying'];
 const mdot = (m) => `<span class="dot ${mstate(m.status)[0]}"></span>`;
 const mpill = (m) => `<span class="st ${mstate(m.status)[0]}">${mstate(m.status)[1]}</span>`;
+// A multi-node model counts nodes: a group serves once every node of it is ready.
+const groupReady = (m) => `${m.group.ready} of ${m.group.nodes * (m.replicas || 1)} nodes ready`;
+const groupProgress = (m) => (m.group && m.status !== 'running' ? ` <span class="muted">${groupReady(m)}</span>` : '');
 const mquiet = (m) => m.status === 'scaled-to-zero' || m.status === 'waking';
 const modeCls = (t) => (t === 'ft' ? 'b-ft' : (TIERS[t] || ['', 'b-ray'])[1]);
 const spark = (pts, c = 'var(--accent)', w = 54, h = 18) => {
@@ -831,7 +837,9 @@ function alertList() {
         t: `${m.name} · ${m.status}`,
         d: reason
           ? `${tierLabel(m.tier)} · ${reason}`
-          : `${tierLabel(m.tier)} · ${m.availableReplicas || 0}/${m.replicas || 1} replicas ready`,
+          : m.group
+            ? `${tierLabel(m.tier)} · ${groupReady(m)}`
+            : `${tierLabel(m.tier)} · ${m.availableReplicas || 0}/${m.replicas || 1} replicas ready`,
         open: ['model', m.name],
       });
     } else if ((m.tier === 'llm-d' || m.tier === 'llm-d-disagg') && m.router && m.router !== 'Healthy')
@@ -1103,7 +1111,7 @@ function modelsBody() {
       ? rows
           .map(
             (m) =>
-              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td><div class="m-name">${esc(m.name)}</div><div class="m-id">${esc(m.model)}</div></td><td>${tierBadge(m.tier)}</td><td>${mpill(m)}${scaleBadge(m)}</td><td class="num">${esc(m.gpu)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${mu ? (m.p50 == null ? '—' : m.p50 + ' / ' + m.p95 + 'ms') : '—'}</td><td class="num">${mu ? num(m.tps) : '—'}</td><td class="num">${mu && m.errPct != null ? m.errPct + '%' : '—'}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td><td><div class="act"><button title="Copy a ready-to-run curl for this model" onclick="event.stopPropagation();copyCurl(this.closest('tr').dataset.model,event)">⧉ curl</button><button title="Langfuse" onclick="event.stopPropagation();openLink('langfuse')">📊</button><button title="WebUI" onclick="event.stopPropagation();openLink('webui')">💬</button></div></td></tr>`,
+              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)"><td><div class="m-name">${esc(m.name)}</div><div class="m-id">${esc(m.model)}</div></td><td>${tierBadge(m.tier)}</td><td>${mpill(m)}${scaleBadge(m)}${groupProgress(m)}</td><td class="num">${esc(m.gpu)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${mu ? (m.p50 == null ? '—' : m.p50 + ' / ' + m.p95 + 'ms') : '—'}</td><td class="num">${mu ? num(m.tps) : '—'}</td><td class="num">${mu && m.errPct != null ? m.errPct + '%' : '—'}</td><td class="num">$${(m.costHr || 0).toFixed(2)}</td><td><div class="act"><button title="Copy a ready-to-run curl for this model" onclick="event.stopPropagation();copyCurl(this.closest('tr').dataset.model,event)">⧉ curl</button><button title="Langfuse" onclick="event.stopPropagation();openLink('langfuse')">📊</button><button title="WebUI" onclick="event.stopPropagation();openLink('webui')">💬</button></div></td></tr>`,
           )
           .join('')
       : '<tr><td colspan=10 class="muted" style="padding:20px">No models in this tier</td></tr>');
@@ -1258,6 +1266,7 @@ const POOLMAP = {
   'gpu-shared': 'GPU · time-sliced',
   'gpu-prefill': 'GPU · split serving, prefill',
   'gpu-decode': 'GPU · split serving, decode',
+  'gpu-large': 'GPU · large models (p5, p6), local NVMe',
   'default': 'platform services',
   '__mng__': 'critical addons',
 };
@@ -1266,7 +1275,7 @@ const POOLMAP = {
 // `nodePools` and `nodeClaims` (read from S: they are not part of /data.json).
 // ---------------------------------------------------------------------------
 const INFRA = { memWarn: 80, memBad: 92, cpuWarn: 85, stuckMin: 5, pendingMin: 2, expandUpTo: 4 };
-const POOL_ORDER = ['gpu-shared', 'gpu-inference', 'gpu-prefill', 'gpu-decode', 'default', '__mng__'];
+const POOL_ORDER = ['gpu-shared', 'gpu-inference', 'gpu-large', 'gpu-prefill', 'gpu-decode', 'default', '__mng__'];
 const infraUi = { free: false, allOpen: null, toggled: new Set(), sort: 'pool', dir: 1 };
 const poolName = (p) => (p === '__mng__' ? 'managed node group' : p);
 const poolRank = (p) => (POOL_ORDER.indexOf(p) + 99) % 99;
@@ -1275,6 +1284,15 @@ const minsSince = (iso) => {
   return isNaN(t) ? 0 : Math.max(0, (Date.now() - t) / 60000);
 };
 const usd = (v) => '$' + (Number(v) || 0).toFixed(2);
+// A multi-node model's pod: the leader (vLLM's API server) or worker N of its group.
+const groupRole = (g) => (g.worker === 0 ? 'leader' : 'worker ' + g.worker);
+// What a GPU node shows for a pod: its model, and its place in the group.
+const podLabel = (p) => (p.model || p.name) + (p.model && p.group ? ' · ' + groupRole(p.group) : '');
+// Orders a model's group nodes together, leader first.
+const groupKey = (n) => {
+  const p = n.gpuPods.find((x) => x.group);
+  return p ? `${p.model}/${String(p.group.index).padStart(3, '0')}/${String(p.group.worker).padStart(3, '0')}` : '';
+};
 // EKS node groups say ON_DEMAND, Karpenter says on-demand.
 const capName = (c) => String(c || '').toLowerCase().replace('_', '-');
 const pctOf = (a, b) => (b ? Math.round((100 * (a || 0)) / b) : 0);
@@ -1325,7 +1343,7 @@ function infraModel() {
       memReq: pctOf(pods.reduce((a, p) => a + (p.memReqMi || 0), 0), n.memAllocMi),
       stats: (D.gpu || []).find((g) => g.node === host),
       hay: [n.name, n.instance, poolName(n.pool), n.zone, capName(n.capacity), n.gpuProduct]
-        .concat(gpuPods.map((p) => p.model || p.name))
+        .concat(gpuPods.map(podLabel))
         .join(' ')
         .toLowerCase(),
     });
@@ -1452,7 +1470,7 @@ function infraSlots(n, m) {
             ? num(rate) + ' req/min'
             : 'no requests right now';
     return (
-      `<div class="gs ${p.model ? 'used' : 'none'}" style="flex:${Math.max(1, p.gpu)}" title="${esc(p.name)}"><b>${esc(p.model || p.name)}</b>` +
+      `<div class="gs ${p.model ? 'used' : 'none'}" style="flex:${Math.max(1, p.gpu)}" title="${esc(p.name)}"><b>${esc(podLabel(p))}</b>` +
       `<small>${p.model ? load : 'not a platform model'}${p.gpu > 1 ? ' · ' + num(p.gpu) + ' GPUs' : ''} · ${usd(share * p.gpu)}/hr</small></div>`
     );
   });
@@ -1505,7 +1523,9 @@ function infraGpu(m, shown) {
   const pools = [...new Set(list.map((n) => n.pool))].sort((a, b) => poolRank(a) - poolRank(b) || (a < b ? -1 : 1));
   let rows = '';
   for (const pool of pools) {
-    const mine = list.filter((n) => n.pool === pool).sort((a, b) => b.free - a.free || (a.host < b.host ? -1 : 1));
+    const mine = list
+      .filter((n) => n.pool === pool)
+      .sort((a, b) => b.free - a.free || (groupKey(a) < groupKey(b) ? -1 : groupKey(a) > groupKey(b) ? 1 : a.host < b.host ? -1 : 1));
     const unit = pool === 'gpu-shared' ? 'slices' : 'GPUs';
     const slots = mine.reduce((a, n) => a + (n.gpu || 0), 0),
       taken = mine.reduce((a, n) => a + n.taken, 0);
@@ -1515,7 +1535,7 @@ function infraGpu(m, shown) {
       const mini =
         n.gpuPods.map((p) => `<i class="${p.model ? 'u' : 'o'}"></i>`.repeat(Math.max(1, p.gpu))).join('') +
         '<i class="f"></i>'.repeat(n.free);
-      const names = [...new Set(n.gpuPods.map((p) => p.model || p.name))];
+      const names = [...new Set(n.gpuPods.map(podLabel))];
       const util = n.stats && n.stats.util && n.stats.util.length ? Math.round(Math.max.apply(null, n.stats.util.map((x) => x || 0))) + '%' : '—';
       rows +=
         `<tr data-toggle="${esc(n.name)}" onclick="infraToggle(this.dataset.toggle)" aria-expanded="${open}"><td><span class="dot ${n.gpu ? 'ok' : 'bad'}"></span><button class="nlink" data-node="${esc(n.name)}" onclick="event.stopPropagation();openNode(this.dataset.node)">${esc(n.host)}</button></td>` +
@@ -1803,6 +1823,33 @@ function copyCurl(name, ev) {
   }
 }
 
+// A multi-node model in its drawer: groups and nodes, the network between
+// them, and each node with its place in the group (opens the node's drawer).
+function groupKV(m) {
+  const g = m.group,
+    n = m.replicas || 1;
+  return (
+    `<span class="k">Groups</span><span class="v">${n} group${n === 1 ? '' : 's'} × ${g.nodes} nodes · ${m.availableReplicas || 0} of ${n} serving</span>` +
+    `<span class="k">Between nodes</span><span class="v">${g.efaPerNode ? `EFA, ${g.efaPerNode} devices per node` : 'TCP (no EFA devices requested)'}</span>`
+  );
+}
+function groupHTML(m) {
+  const g = m && m.group;
+  if (!g || !g.members.length) return '';
+  const state = (x) => (x.ready ? 'ready' : x.node ? 'loading' : 'waiting for a node');
+  const rows = g.members
+    .map(
+      (x) =>
+        `<span class="k">${manyGroups(m) ? 'Group ' + x.index + ', ' : ''}${groupRole(x)}</span><span class="v">` +
+        (x.node
+          ? `<button class="nlink" data-node="${esc(x.node)}" onclick="openNode(this.dataset.node)">${esc(x.node.split('.')[0])}</button>`
+          : '<span class="muted">no node yet</span>') +
+        ` <span class="muted">· ${state(x)}</span></span>`,
+    )
+    .join('');
+  return `<div class="sec-title">Nodes · ${groupReady(m)}</div><div class="kv">${rows}</div>`;
+}
+const manyGroups = (m) => (m.replicas || 1) > 1;
 function deployHTML(m) {
   const d = m && m.deploy;
   const rerr = m && m.reconcileError;
@@ -1891,8 +1938,9 @@ function openModel(name, keep) {
    <div class="m-id" style="margin-top:4px">${esc(m.model)}</div>
    <div class="mini-kpi"><div class="mk"><div class="mkv" style="color:var(--green)">${s ? num(m.rpm) : '—'}</div><div class="mkl">req/min</div></div><div class="mk"><div class="mkv">${s ? ms(m.p95) : '—'}</div><div class="mkl">p95</div></div><div class="mk"><div class="mkv">$${(m.costHr || 0).toFixed(2)}</div><div class="mkl">$/hr</div></div><div class="mk"><div class="mkv">${m.tokPerDollar != null ? num(m.tokPerDollar) : '—'}</div><div class="mkl">tok/$</div></div></div>
    <div class="sec-title">Configuration</div>
-   <div class="kv"><span class="k">Serving tier</span><span class="v">${tierLabel(m.tier)}</span><span class="k">GPU</span><span class="v">${esc(m.gpu)}</span>${m.scale && m.scale.length ? '' : m.prefillReplicas != null ? `<span class="k">Prefill / Decode</span><span class="v">${m.prefillReplicas} / ${m.decodeReplicas} replicas</span>` : m.replicas != null ? `<span class="k">Replicas</span><span class="v">${m.availableReplicas || 0} / ${m.replicas} ready</span>` : ''}${m.router ? `<span class="k">llm-d router</span><span class="v">${esc(m.router)}</span>` : ''}${s ? `<span class="k">Error rate</span><span class="v">${m.errPct == null ? '—' : m.errPct + '%'}</span><span class="k">Tokens/s</span><span class="v">${num(m.tps)}</span>` : ''}${m.health ? `<span class="k">Health</span><span class="v">${esc(m.health)}</span>` : ''}</div>
+   <div class="kv"><span class="k">Serving tier</span><span class="v">${tierLabel(m.tier)}</span><span class="k">GPU</span><span class="v">${esc(m.gpu)}</span>${m.scale && m.scale.length ? '' : m.prefillReplicas != null ? `<span class="k">Prefill / Decode</span><span class="v">${m.prefillReplicas} / ${m.decodeReplicas} replicas</span>` : m.group ? groupKV(m) : m.replicas != null ? `<span class="k">Replicas</span><span class="v">${m.availableReplicas || 0} / ${m.replicas} ready</span>` : ''}${m.router ? `<span class="k">llm-d router</span><span class="v">${esc(m.router)}</span>` : ''}${s ? `<span class="k">Error rate</span><span class="v">${m.errPct == null ? '—' : m.errPct + '%'}</span><span class="k">Tokens/s</span><span class="v">${num(m.tps)}</span>` : ''}${m.health ? `<span class="k">Health</span><span class="v">${esc(m.health)}</span>` : ''}</div>
    ${scaleHTML(m)}
+   ${groupHTML(m)}
    ${deployHTML(m)}
    <div class="sec-title">Call it (via LiteLLM)</div>
    <div class="code">curl $LITELLM/v1/chat/completions \
