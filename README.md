@@ -39,7 +39,7 @@ The custom resources **are** the platform's interface. Operators commit them to 
 | **`VLLMEndpoint`** | Serve a model on vLLM - the simple default: one model, one pod, one instance (any Hugging Face model ID) |
 | **`LLMDEndpoint`** | Serve a model on the llm-d scale tier - KV-cache/load/prefix-aware routing across replicas (the `inference-gateway` substrate ships on every cluster; no toggle) |
 | **`LLMDDisaggEndpoint`** | Serve on the llm-d scale + performance tier - independently autoscaled prefill/decode pools (same llm-d substrate; no toggle) |
-| **`MultiNodeEndpoint`** | Serve a model too large for one node across 2-4 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` picks it on its own, or `--nodes N`) |
+| **`MultiNodeEndpoint`** | Serve a model too large for one node across 2-8 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` picks it on its own, or `--nodes N`) |
 | **`BedrockModel`** | Enroll a managed Amazon Bedrock model - no GPUs, no serving pod (`platformctl new-model --source bedrock`); litellm-sync registers it on the same `/v1` API |
 | **`AITeam`** | Onboard a team: namespace, RBAC, budget, rate limits, scoped API key |
 

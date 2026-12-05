@@ -144,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "A JSON object value (e.g. a --speculative-config payload) is kept "
                         "as one literal token, not expanded.")
     p.add_argument("--nodes", type=int, default=None, metavar="N",
-                   help="Serve the model across N nodes (2 to 4) as a MultiNodeEndpoint: tensor "
+                   help="Serve the model across N nodes (2 to 8) as a MultiNodeEndpoint: tensor "
                         "parallel inside a node, pipeline parallel across them, EFA between them. "
                         "Default: only when no single instance type holds the model.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",

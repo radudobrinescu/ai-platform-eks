@@ -41,6 +41,9 @@ class Recipe:
     reasoning_parser: str = ""
     extra_args:       tuple[str, ...] = ()
     extra_env:        tuple[tuple[str, str], ...] = ()          # the vLLM container's environment (extraEnv)
+    # Flags for a GPU type the recipe documents no layout for (a layout's own
+    # flags replace them).
+    fallback_args:    tuple[str, ...] = ()
     layouts:          Mapping[str, Layout] = field(default_factory=dict)   # by catalog GPU label
     notes:            tuple[str, ...] = ()
 
@@ -56,6 +59,11 @@ _ERGO = Recipe(
     tool_call_parser="ergo",
     reasoning_parser="ergo",
     extra_args=("--tool-strict-level", "function"),
+    # On a GPU the guide does not cover, the MoE kernel must still be one Ergo's
+    # routing accepts (DeepGEMM, Marlin or Triton experts; vLLM's own choice on
+    # H200 was rejected, 2026-12-03). vLLM's MXFP4 Marlin runs from compute
+    # capability 7.5 (is_fp4_marlin_supported), so on L4, L40S, A10G and newer.
+    fallback_args=("--moe-backend", "marlin"),
     # The image's vLLM kernels are built with CUDA 13.2. On a node whose NVIDIA
     # driver is older (Bottlerocket 1.70 ships 580.178, CUDA 13.0, for B200),
     # their PTX cannot be compiled: "the provided PTX was compiled with an
@@ -168,7 +176,7 @@ def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layou
     """The recipe's raw flags, and its layout's, that the user does not pass."""
     if recipe is None:
         return []
-    tokens = recipe.extra_args + (layout.extra_args if layout else ())
+    tokens = recipe.extra_args + (layout.extra_args if layout else recipe.fallback_args)
     return [t for g in _flag_groups(tokens) if g[0] not in user_flags for t in g]
 
 

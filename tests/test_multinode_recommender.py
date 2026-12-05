@@ -1,8 +1,8 @@
 """new-model writes a MultiNodeEndpoint when one node is too small.
 
 - Automatically, when no single instance type fits the model: the cheapest
-  group of 2 to 4 identical nodes of an EFA-capable type that fits.
-- On request with --nodes N (2 to 4), e.g. to test the multi-node path with a
+  group of 2 to 8 identical nodes of an EFA-capable type that fits.
+- On request with --nodes N (2 to 8), e.g. to test the multi-node path with a
   small model.
 - The layout is tensor parallel over a node's GPUs and pipeline parallel over
   the nodes; every node of a group is the same type (instanceType is pinned);
@@ -120,7 +120,7 @@ class TestForced:
         assert _manifest(out)["spec"]["instanceType"] == "g6.8xlarge"
 
     @pytest.mark.parametrize("argv, why", [
-        (["--nodes", "1"], "2 to 4"), (["--nodes", "5"], "2 to 4"),
+        (["--nodes", "1"], "2 to 8"), (["--nodes", "9"], "2 to 8"),
         (["--nodes", "2", "--instance-type", "g6.xlarge"], "EFA"),
         (["--nodes", "2", "--tier", "llm-d"], "llm-d"),
     ])
