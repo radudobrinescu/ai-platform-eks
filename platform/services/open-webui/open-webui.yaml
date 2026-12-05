@@ -267,7 +267,7 @@ spec:
       serviceAccountName: litellm-openwebui-key
       containers:
         - name: mint-key
-          image: alpine/k8s:1.37.2
+          image: alpine/k8s:1.37.3
           env:
             - name: MASTER_KEY
               valueFrom:
