@@ -55,7 +55,7 @@ class TestAutoscaling:
 
     def test_scale_down_waits_for_long_streams(self):
         hpa = one("HorizontalPodAutoscaler", "litellm")
-        assert hpa["spec"]["behavior"]["scaleDown"]["stabilizationWindowSeconds"] >= 300
+        assert hpa["spec"]["behavior"]["scaleDown"]["stabilizationWindowSeconds"] >= 900
 
     def test_the_deployment_leaves_the_replica_count_to_the_autoscaler(self):
         assert "replicas" not in one("Deployment", "litellm")["spec"]
@@ -129,5 +129,5 @@ class TestUnderLoad:
 
     def test_streams_finish_when_a_pod_is_removed(self):
         spec = one("Deployment", "litellm")["spec"]["template"]["spec"]
-        assert spec["terminationGracePeriodSeconds"] >= 120
+        assert spec["terminationGracePeriodSeconds"] >= 900
         assert self.probes()["lifecycle"]["preStop"]["sleep"]["seconds"] >= 5

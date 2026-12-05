@@ -402,7 +402,10 @@ def main(argv: list[str] | None = None) -> int:
     # Only what the region offers is recommended (None: unknown, nothing left out).
     offered = resolve_offerings(args.region, args.refresh_prices, args.verbose)
     set_region_offerings(offered)
-    if args.instance_type and offered is not None and args.instance_type not in offered:
+    # The region list covers catalog types only: a type outside the catalog is
+    # reported as such below, not as missing from the region.
+    in_catalog = any(i.name == args.instance_type for i in INSTANCES)
+    if args.instance_type and in_catalog and offered is not None and args.instance_type not in offered:
         sys.exit(f"error: --instance-type {args.instance_type} is not offered in {args.region} "
                  f"(EC2 DescribeInstanceTypeOfferings). Pick a type the region offers, or another region "
                  f"(--region, or the environment's region in its tfvars).")
