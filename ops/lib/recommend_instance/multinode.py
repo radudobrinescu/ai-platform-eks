@@ -114,7 +114,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     if not is_valid_hf_model_id(model.model_id) or not is_valid_model_name(name):
         sys.exit(f"error: refusing to emit a manifest for {model.model_id!r} (not a safe model id / name).")
     inst = opt.instance
-    recipe = recipe_for(model.architecture or "")
+    recipe = recipe_for(model.architecture or "", model.model_id)
     per_gpu = opt.per_node_gb / inst.num_gpus
     lines = [
         "apiVersion: kro.run/v1alpha1",
@@ -166,11 +166,11 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
     # one node does, though the group's parallelism is its own.
     gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
-    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout)]
+    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout, inst.gpu)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout))
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout, inst.gpu))
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
@@ -194,7 +194,7 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     if inst.needs_capacity_block:
         print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
               f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")
-    recipe = recipe_for(model.architecture or "")
+    recipe = recipe_for(model.architecture or "", model.model_id)
     if recipe is not None:
         print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
               f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "

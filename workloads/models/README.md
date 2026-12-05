@@ -70,13 +70,53 @@ disk. `--quant fp8` on an unquantized checkpoint becomes `quantization: fp8`
 Other precisions need a checkpoint that is already quantized: they are shown as a
 what-if and `--deploy` refuses them.
 
-For model families the platform has a **recipe** for, `new-model` applies what the
-model's own serving guide states and prints its source: the serving image when no
-vLLM release supports the architecture yet (`image`), expert parallelism, the tool
-and reasoning parsers, extra flags, and the layout per GPU type
-(`tensorParallelSize`, `dataParallelSize`, with the flags and environment that GPU
-type needs, such as the MoE kernel). Recipes live in
-`ops/lib/recommend_instance/recipes.py`, each with the date it was checked.
+When a model has a **recipe**, `new-model` applies what the model's own serving
+guide states and prints its source: the serving image when no vLLM release
+supports the architecture yet (`image`), expert parallelism, the tool and
+reasoning parsers, extra flags, and the layout per GPU type (`tensorParallelSize`,
+`dataParallelSize`, with the flags and environment that GPU type needs, such as
+the MoE kernel).
+
+Recipes come from two places:
+
+- **recipes.vllm.ai**, for any model. `new-model` reads the model's recipe there
+  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs. It applies the
+  image, parsers, base flags and environment, the single-node layouts for GPUs that
+  EC2 offers, and the flags per GPU generation. It leaves out speculative decoding
+  (a draft model the sizing does not count), opt-in features, and the flags the
+  platform sets itself, and says so. A model without a recipe there, or a site that
+  cannot be reached, is sized and served as before.
+- **The platform's built-in recipes** (`ops/lib/recommend_instance/recipes.py`), for
+  the models proven live on the platform. They take precedence, because they also
+  carry what was learned on the platform's nodes (Ergo's Marlin experts on L4, for
+  example).
+
+A model's own image is usually built for a newer CUDA than the GPU nodes' NVIDIA
+driver. `new-model` therefore puts the image's CUDA forward-compatibility libraries
+first on the library path (`LD_LIBRARY_PATH` in `extraEnv`).
+
+### When the platform's vLLM is too old for a model
+
+A new model often needs a vLLM newer than the platform's image: its authors publish
+a dedicated image (for example `vllm/vllm-openai:qwen4`) weeks before a vLLM
+release includes it. Deployed on the platform's image, such a model stops while
+loading ("Transformers does not recognize this architecture") and restarts on its
+GPU node forever. `new-model` checks first: it compares the model's architecture
+(`architectures` in its `config.json`) with the models the platform's vLLM release
+serves (vLLM's model registry at that release). When the architecture is missing
+and no recipe names an image, it stops before writing anything and says what to do:
+
+```text
+error: org/new-model: its architecture NewForCausalLM is not in vLLM v0.33.0, the platform's serving image ...
+  The model is newer than the platform's vLLM release. Either:
+    - serve it from an image that supports it: --vllm-image IMAGE ...
+    - or wait for a vLLM release that includes it ...
+```
+
+Passing `--vllm-image` (the model's own image, or `vllm/vllm-openai:nightly`) is
+your decision, and is not checked. A model that ships its own modelling code
+(`auto_map` in `config.json`) runs through vLLM's Transformers backend, so it is not
+stopped. If the registry cannot be read, nothing is checked.
 
 A recipe's flags depend on the GPU type, so a model with a recipe runs on the GPU
 type of the layout `new-model` chose: the manifest sets `gpuNames` (for example
@@ -103,7 +143,25 @@ cache instead:
 `cache-model` streams every file from Hugging Face into
 `s3://<model cache>/weights/<org>/<model>/`, checks it against the hash Hugging
 Face publishes, and marks the copy complete only when every file is verified. A
-rerun keeps what is already there. The cache outlives undeploying the model and,
+rerun keeps what is already there.
+
+The cache holds **safetensors** checkpoints only: that is what the streamer reads
+and what vLLM serves on this platform. A repository with only GGUF files
+(llama.cpp's format, typically named `-GGUF`), PyTorch pickles or ONNX is refused
+before a Job starts, with the repository to cache instead when its model card
+names the model it was made from:
+
+```text
+cannot cache unsloth/Qwen4-35B-A3B-GGUF: the repo has no .safetensors files (it holds GGUF, llama.cpp's format) ...
+Cache the model it was made from instead: ./platformctl cache-model Qwen/Qwen4-35B-A3B
+```
+
+If the repository cannot be checked from your machine (gated without
+`HF_TOKEN`), the Job checks it with the cluster's token and fails at once
+(`podFailurePolicy`, exit code 3), without retrying. Other failures, such as a hash
+mismatch or a network error, are retried, and each retry resumes the copy.
+
+The cache outlives undeploying the model and,
 unless you choose otherwise, tearing down the cluster (`platformctl down` asks; the
 next `up` of the environment uses it again). Its Job runs under its own service account,
 which may write that prefix and nothing else; the model pods can only read it.

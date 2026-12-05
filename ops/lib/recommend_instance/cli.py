@@ -14,6 +14,7 @@ from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
 from .recipes import recipe_for, restrict_to_documented
+from .vllm_support import explain, unsupported_reason
 from .recommend import apply_recipe_layouts, find_options
 from .render import print_human, print_json
 from .scaling import (
@@ -204,7 +205,7 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
         found, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or ""), found, lambda o: o.instance.gpu)
+            recipe_for(model.architecture or "", model.model_id), found, lambda o: o.instance.gpu)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
@@ -332,6 +333,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
                  f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
+    # A model newer than the platform's vLLM release would crash-loop on its GPU
+    # node: stop before anything is written, unless an image is chosen for it.
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    unsupported = unsupported_reason(model, args.vllm_image or (recipe.image if recipe else ""))
+    if unsupported:
+        sys.exit(explain(model.model_id, unsupported))
     try:
         args.quant = resolve_weight_quant(model, args.quant)
     except ValueError as e:
@@ -364,9 +371,9 @@ def main(argv: list[str] | None = None) -> int:
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
         opts, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or ""), opts, lambda o: o.instance.gpu)
+            recipe_for(model.architecture or "", model.model_id), opts, lambda o: o.instance.gpu)
     # The throughput of the layout the manifest will carry, not of plain TP.
-    opts = apply_recipe_layouts(opts, recipe_for(model.architecture or ""), model, args.quant, args.kv_quant,
+    opts = apply_recipe_layouts(opts, recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
                                 args.users, args.tp)
     best  = opts[0] if opts else None
     # No single instance type holds the model: a group of nodes may.

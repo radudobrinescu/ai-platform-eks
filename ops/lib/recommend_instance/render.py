@@ -1177,7 +1177,7 @@ def build_endpoint_yaml(
         "spec:",
         f'  model: "{model.model_id}"',
     ]
-    recipe = recipe_for(getattr(model, "architecture", "") or "")
+    recipe = recipe_for(getattr(model, "architecture", "") or "", getattr(model, "model_id", ""))
     image = getattr(args, "vllm_image", None) or (recipe.image if recipe else "")
     if image:
         origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
@@ -1330,14 +1330,15 @@ def build_endpoint_yaml(
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
             emitted.add(FIELD_FLAGS[fname])
-    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout)]
+    gpu = inst.gpu if inst is not None else ""
+    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout, gpu)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
     # The llm-d kinds have no extraEnv field (their CRDs would refuse it).
     if kind == "VLLMEndpoint":
-        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout))
+        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1357,8 +1358,12 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
 def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommendation] | None,
                   C: type, args: argparse.Namespace | None = None) -> None:
     """Which recipe was applied, where it comes from, and what it leaves out."""
-    recipe = recipe_for(model.architecture)
+    recipe = recipe_for(model.architecture, model.model_id)
     if recipe is None:
+        from .vllm_recipes import lookup_note
+        note = lookup_note(model.model_id)
+        if note:
+            print(f"{C.YELLOW}  recipe: {note}.{C.RESET}")
         return
     chosen = scaling[0].option if scaling else best
     print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source} (checked {recipe.checked}).{C.RESET}")
@@ -1373,6 +1378,8 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
     if layout is not None:
         dp = f" x DP{layout.dp}" if layout.dp > 1 else ""
         print(f"{C.DIM}    layout for {chosen.instance.gpu}: TP{layout.tp}{dp}.{C.RESET}")
+    elif not recipe.layouts:
+        print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
     else:
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
@@ -1382,6 +1389,9 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
               f"the instance.{C.RESET}")
     if getattr(args, "gpu_note", ""):
         print(f"{C.YELLOW}    {args.gpu_note}{C.RESET}")
+    gpu_args = recipe.gpu_args.get(chosen.instance.gpu, ())
+    if gpu_args:
+        print(f"{C.DIM}    flags for {chosen.instance.gpu}: {' '.join(gpu_args)}.{C.RESET}")
     for note in recipe.notes:
         print(f"{C.DIM}    note: {note}{C.RESET}")
 
@@ -1415,7 +1425,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
             print(f"{C.DIM}  tool calling: disabled — chat-only (via --tool-call-parser none).{C.RESET}")
         else:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {ov} (via --tool-call-parser).{C.RESET}")
-    elif recipe_for(model.architecture) is None:
+    elif recipe_for(model.architecture, model.model_id) is None:
         parser = tool_call_parser_for(model.architecture)
         if parser:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parser} "

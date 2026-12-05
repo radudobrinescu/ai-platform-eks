@@ -59,6 +59,9 @@ class ModelSpec:
     checkpoint_quant:        str = ""
     checkpoint_quant_method: str = ""
     checkpoint_bytes:        int = 0
+    # config.json names its own modelling code (auto_map): vLLM's Transformers
+    # backend can run an architecture its registry does not list.
+    has_remote_code:         bool = False
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -250,4 +253,5 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_quant=ckpt_quant,
         checkpoint_quant_method=ckpt_method,
         checkpoint_bytes=ckpt_bytes,
+        has_remote_code=bool(cfg.get("auto_map")),
     )
