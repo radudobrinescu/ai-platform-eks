@@ -195,3 +195,52 @@ class TestVerification:
     def test_the_model_id_is_validated(self):
         with pytest.raises(job.CacheError, match="model id"):
             run(Repo(FILES, LFS), S3(), model="../etc")
+
+
+class TestRefusalsAreFinal:
+    """A repo the cache cannot serve is refused once, with what to do instead:
+    the Job fails without retrying (exit code 3, its podFailurePolicy), and
+    `platformctl cache-model` says so before it starts a Job at all. Found live
+    (Stockholm, 2026-12-05): a -GGUF repo was retried four times."""
+
+    def test_gguf_only_names_the_format_and_the_repo_to_cache_instead(self):
+        siblings = Repo({"config.json": b"{}", "Qwen4-35B-A3B-Q4_K_M.gguf": b"w"}).info()["siblings"]
+        with pytest.raises(job.RepoNotServable) as e:
+            job.select_files(siblings, card={"base_model": "Qwen/Qwen4-35B-A3B"})
+        msg = str(e.value)
+        assert "GGUF" in msg and "safetensors" in msg
+        assert "./platformctl cache-model Qwen/Qwen4-35B-A3B" in msg
+
+    def test_base_model_as_a_list(self):
+        siblings = Repo({"m.gguf": b"w"}).info()["siblings"]
+        with pytest.raises(job.RepoNotServable, match="cache-model org/base"):
+            job.select_files(siblings, card={"base_model": ["org/base"]})
+
+    def test_without_a_base_model_it_says_what_to_look_for(self):
+        siblings = Repo({"pytorch_model.bin": b"w"}).info()["siblings"]
+        with pytest.raises(job.RepoNotServable, match="publishes .safetensors"):
+            job.select_files(siblings)
+
+    def test_an_unsafe_path_is_final_too(self):
+        with pytest.raises(job.RepoNotServable):
+            job.select_files([{"rfilename": "../x.safetensors", "size": 1}])
+
+    def test_a_refusal_is_still_a_cache_error(self):
+        assert issubclass(job.RepoNotServable, job.CacheError)
+
+    def test_the_job_exits_3_on_a_refusal_and_1_on_a_failure(self, monkeypatch):
+        monkeypatch.setenv("MODEL_ID", "org/m")
+        monkeypatch.setenv("BUCKET", "b")
+        monkeypatch.setattr(job, "BotoS3", lambda bucket: object())
+        monkeypatch.setattr(job, "cache_model", lambda *a, **k: (_ for _ in ()).throw(job.RepoNotServable("no")))
+        assert job.main() == job.EXIT_REFUSED == 3
+        monkeypatch.setattr(job, "cache_model", lambda *a, **k: (_ for _ in ()).throw(job.CacheError("hash")))
+        assert job.main() == 1
+
+    def test_the_card_comes_from_the_api_answer(self):
+        repo = Repo({"m.gguf": b"w"})
+        info = repo.info()
+        info["cardData"] = {"base_model": "org/base"}
+        repo.info = lambda: info
+        with pytest.raises(job.RepoNotServable, match="cache-model org/base"):
+            job.cache_model("org/m-GGUF", "main", None, open_url=repo.open, s3=S3())

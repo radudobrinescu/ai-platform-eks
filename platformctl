@@ -1254,6 +1254,11 @@ $usage" ;;
     || die "the kubectl context '$env' is not the cluster $cluster: run ./platformctl use $env"
   bucket="$(model_cache_bucket "$env")"
   [ -n "$bucket" ] || die "the cluster has no model cache bucket (platform-config modelCacheBucket in namespace inference)"
+  # A repo that cannot be cached (no safetensors) is refused here, with what to
+  # cache instead, before a Job starts (exit 3; other outcomes leave it to the Job).
+  local refusal="" rc=0
+  refusal="$(python3 "${LIB_DIR}/cache_model.py" check "$model" --revision "$revision" 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -ne 3 ] || die "cannot cache ${refusal#error: }"
   manifest="$(python3 "${LIB_DIR}/cache_model.py" render "$model" --revision "$revision" --bucket "$bucket")" \
     || die "cannot cache $model@$revision"
   name="$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(next(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i["kind"]=="Job"))')"
@@ -1282,7 +1287,13 @@ $usage" ;;
   done
   case " $outcome " in
     *" Complete "*) ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3." ;;
-    *" Failed "*) die "the copy failed: kubectl --context $env -n inference describe job $name" ;;
+    *" Failed "*)
+      # podFailurePolicy: the copy refused the repo (the error above says why).
+      if [ "$(kubectl --context "$env" -n inference get job "$name" \
+             -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}' 2>/dev/null || true)" = "PodFailurePolicy" ]; then
+        die "the copy refused $model (the error above says why); a retry will not help"
+      fi
+      die "the copy failed: kubectl --context $env -n inference describe job $name" ;;
     *) die "the copy has not finished yet (a retry may be running): kubectl --context $env -n inference logs -f job/$name" ;;
   esac
 }

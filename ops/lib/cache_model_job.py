@@ -44,8 +44,23 @@ _PATH_SEGMENT = re.compile(r"\A[A-Za-z0-9_.][A-Za-z0-9._ +@=-]*\Z")   # "." and 
 CHUNK = 8 * 1024 * 1024
 
 
+# A refusal no retry can change (the Job's podFailurePolicy fails it at once).
+EXIT_REFUSED = 3
+# What other weight formats are, for the message that refuses them.
+_FORMAT_NAMES = (
+    (".gguf", "GGUF, llama.cpp's format"),
+    ((".bin", ".pt", ".pth", ".ckpt", ".pkl"), "PyTorch pickles"),
+    (".onnx", "ONNX"),
+    ((".h5", ".msgpack", ".tflite"), "TensorFlow/Flax files"),
+)
+
+
 class CacheError(Exception):
     pass
+
+
+class RepoNotServable(CacheError):
+    """The repo cannot be cached for streaming at all: retrying will not help."""
 
 
 def _log(msg: str) -> None:
@@ -56,14 +71,35 @@ def _safe_path(path: str) -> bool:
     return bool(path) and all(_PATH_SEGMENT.match(seg) and seg not in (".", "..") for seg in path.split("/"))
 
 
-def select_files(siblings: list[dict]) -> list[str]:
+def _base_models(card: dict | None) -> list[str]:
+    base = (card or {}).get("base_model")
+    found = [base] if isinstance(base, str) else list(base) if isinstance(base, list) else []
+    return [b for b in found if isinstance(b, str) and _MODEL_ID.match(b)]
+
+
+def no_safetensors_message(names: list[str], card: dict | None = None) -> str:
+    """Why a repo without safetensors cannot be cached, and what to cache instead."""
+    formats = [label for ext, label in _FORMAT_NAMES if any(n.endswith(ext) for n in names)]
+    held = f" (it holds {' and '.join(formats)})" if formats else ""
+    lines = [f"the repo has no .safetensors files{held}. The model cache streams safetensors into vLLM, "
+             "which on this platform serves safetensors checkpoints."]
+    bases = _base_models(card)
+    if bases:
+        lines.append(f"Cache the model it was made from instead: ./platformctl cache-model {bases[0]}")
+    else:
+        lines.append("Cache a repository of the same model that publishes .safetensors files "
+                     "(usually the original one, not a -GGUF or other converted copy).")
+    return " ".join(lines)
+
+
+def select_files(siblings: list[dict], card: dict | None = None) -> list[str]:
     """The repo files to copy: everything vLLM reads, without other weight formats."""
     names = [str(s.get("rfilename", "")) for s in siblings]
     for name in names:
         if not _safe_path(name):
-            raise CacheError(f"refusing a repo file whose path leaves the model directory: {name!r}")
+            raise RepoNotServable(f"refusing a repo file whose path leaves the model directory: {name!r}")
     if not any(n.endswith(".safetensors") for n in names):
-        raise CacheError("the repo has no .safetensors files; the streamer reads safetensors only")
+        raise RepoNotServable(no_safetensors_message(names, card))
     return sorted(n for n in names
                   if n not in SKIP_FILES and not n.startswith(SKIP_DIRS) and not n.endswith(OTHER_WEIGHTS))
 
@@ -125,14 +161,14 @@ def cache_model(model: str, revision: str, token: str | None, *, open_url: Calla
                 concurrency: int = 4) -> dict:
     """Copy `model` at `revision` into the cache. Returns a summary."""
     if not _MODEL_ID.match(model):
-        raise CacheError(f"not a Hugging Face model id: {model!r}")
+        raise RepoNotServable(f"not a Hugging Face model id: {model!r}")
     info_url = f"{HF}/api/models/{model}/revision/{urllib.parse.quote(revision, safe='')}?blobs=true"
     info = json.load(open_url(info_url, token))
     sha = str(info.get("sha") or "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise CacheError(f"Hugging Face did not resolve {model}@{revision} to a commit")
     siblings = {s["rfilename"]: s for s in info.get("siblings") or []}
-    files = select_files(list(siblings.values()))
+    files = select_files(list(siblings.values()), info.get("cardData"))
 
     def current(path: str) -> bool:
         head = s3.head(_key(model, path))
@@ -217,6 +253,9 @@ def main() -> int:
         summary = cache_model(model, os.environ.get("REVISION", "main") or "main",
                               os.environ.get("HF_TOKEN") or None, open_url=open_url, s3=BotoS3(bucket),
                               concurrency=int(os.environ.get("CONCURRENCY", "4")))
+    except RepoNotServable as e:
+        _log(f"error: {e}")
+        return EXIT_REFUSED
     except CacheError as e:
         _log(f"error: {e}")
         return 1
