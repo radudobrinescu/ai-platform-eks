@@ -6,12 +6,11 @@ metadata:
   labels:
     app: litellm
 spec:
-  # 2 replicas: LiteLLM is the single front door for ALL inference (Open WebUI,
-  # every team API key, the Bedrock path), and it's stateless (state lives in
-  # platform-db), so a second replica removes it as a single point of failure and
-  # makes the PodDisruptionBudget below meaningful (maxUnavailable:1 on 1 replica
-  # was a no-op). Requests are idempotent proxy calls, so round-robin is fine.
-  replicas: 2
+  # No replica count: the HorizontalPodAutoscaler in litellm-scaling.yaml sets
+  # it (at least 2: LiteLLM is the single front door for all inference, and the
+  # PodDisruptionBudget below needs a second replica). State lives in
+  # platform-db and the shared rate-limit counters in Redis (same file), so
+  # round-robin across replicas is fine.
   selector:
     matchLabels:
       app: litellm
@@ -40,6 +39,12 @@ spec:
           ports:
             - containerPort: 4000
           env:
+            # Shared rate-limit counters (rpm, tpm, parallel requests) for all
+            # replicas: litellm-scaling.yaml.
+            - name: REDIS_HOST
+              value: litellm-redis
+            - name: REDIS_PORT
+              value: "6379"
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -172,8 +177,10 @@ spec:
             # replica at idle after boot + prisma migrate. With a 1Gi request the
             # kubelet evicted a replica from a 4GiB node under memory pressure
             # (found in testing on Kubernetes 1.37). The 2Gi limit is unchanged.
+            # CPU: one worker uses one core (an async Python process); the
+            # autoscaler adds pods at 70% of it (litellm-scaling.yaml).
             requests:
-              cpu: 500m
+              cpu: "1"
               memory: 1536Mi
             limits:
               cpu: "1"

@@ -1,0 +1,146 @@
+# LiteLLM scales out with its load; its limits hold across replicas.
+#
+# One LiteLLM pod runs one worker, a single async Python process: it uses one
+# core, and proxies about 1,100 streamed tokens/s (measured 2026-12-05: Qwen4
+# served 7,815 tok/s at 64 users directly, 1,104 through one LiteLLM pod). A
+# bigger pod does not help; more pods do. LiteLLM's production guide: one
+# Uvicorn worker per pod, scale by adding pods, and Redis as soon as more than
+# one instance runs.
+#
+# - The autoscaler adds pods on CPU (metrics-server is an EKS add-on of every
+#   cluster here). The Deployment sets no replica count, so Argo CD does not
+#   reset the autoscaler's. Scale-down waits five minutes: answers stream for
+#   minutes, and a removed pod ends its streams.
+# - Redis holds the rate-limit counters (rpm, tpm, parallel requests) all
+#   replicas share; without it each replica counts on its own, and a team's
+#   rpmLimit / tpmLimit (AITeam) apply per replica. Counters only: no
+#   persistence (they reset within a minute anyway), a memory cap, no response
+#   caching (that is a separate LiteLLM setting, off). If Redis is down,
+#   LiteLLM counts per replica again, as before this file.
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: litellm
+  namespace: ai-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: litellm
+  # Two at least: LiteLLM is the single front door for all inference (Open
+  # WebUI, every team key, Bedrock), and the PodDisruptionBudget needs a second.
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm-redis
+  namespace: ai-platform
+  labels:
+    app: litellm-redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: litellm-redis
+  template:
+    metadata:
+      labels:
+        app: litellm-redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:8.12.1-alpine
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "200mb", "--maxmemory-policy", "allkeys-lru",
+                 "--protected-mode", "no"]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: 6379
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 6379
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: litellm-redis
+  namespace: ai-platform
+spec:
+  selector:
+    app: litellm-redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+---
+# Only the LiteLLM pods reach Redis: the counters decide who may send requests,
+# so no other workload (team namespaces included) may read or change them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm-redis
+  namespace: ai-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: litellm-redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: litellm
+      ports:
+        - protocol: TCP
+          port: 6379
