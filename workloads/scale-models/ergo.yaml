@@ -18,7 +18,7 @@ spec:
   minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start
   scaleToZeroAfterSeconds: 600   # idle time before the last replica stops
   coldStartTimeoutSeconds: 900   # how long a request waits for the model to start (expected cold start ~19 min)
-  maxReplicas: 2
+  maxReplicas: 1   # one 8x H200 node at most (test: no second node under load)
   targetInflight: 16   # requests in flight per replica before KEDA adds one
   routingProfile: balanced   # EPP KV/prefix/load-aware weights for this workload
   toolCallParser: ergo   # from the model's recipe — enables tool calling; remove for chat-only
