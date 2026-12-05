@@ -32,6 +32,9 @@ spec:
       # unaffected. The EKS Pod Identity webhook injects AWS_REGION here when
       # the role annotation is present, which the Bedrock model config reads.
       serviceAccountName: litellm
+      # Answers stream for minutes: a pod leaving (scale-down, roll) gets two
+      # minutes to finish them.
+      terminationGracePeriodSeconds: 120
       containers:
         - name: litellm
           image: litellm/litellm:v1.108.10-lts
@@ -161,17 +164,38 @@ spec:
             - name: config
               mountPath: /app/config.yaml
               subPath: config.yaml
+          # Under load a worker is busy, not dead: it answers these after more
+          # than a second (found at 128 users, 2026-12-05: with 1 s timeouts the
+          # kubelet restarted busy pods and the Service dropped them, resetting
+          # their streams). Generous timeouts; liveness restarts only a pod stuck
+          # for 90 s; start-up (database migration) has its own probe.
+          startupProbe:
+            httpGet:
+              path: /health/liveliness
+              port: 4000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /health/liveliness
               port: 4000
-            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /health/liveliness
               port: 4000
-            initialDelaySeconds: 30
             periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # On scale-down: leave the Service's endpoints first, then let the
+          # streams in flight finish (uvicorn waits for open requests on SIGTERM).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             # Request sized to observed use on LiteLLM v1.83.14: 1.0-1.35Gi per
             # replica at idle after boot + prisma migrate. With a 1Gi request the
