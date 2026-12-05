@@ -778,12 +778,24 @@ ROUTING_EFFICIENCY = {"prefix": 0.75, "throughput": 0.90, "latency": 0.85, "bala
 COLD_START_NODE_S, COLD_START_IMAGE_S, COLD_START_ENGINE_S = 120, 180, 210
 STREAM_GIB_S, DOWNLOAD_GIB_S = 0.85, 0.15
 COLD_START_MIN_S, COLD_START_MAX_S = 600, 900
+SCALE_TO_ZERO_MIN_S = 600   # the LLMDEndpoint default idle time before the last replica stops
 
 
 def cold_start_seconds(weights_gib: float, streamed: bool) -> int:
     """Seconds from a request at zero replicas to the model serving it."""
     load = weights_gib / (STREAM_GIB_S if streamed else DOWNLOAD_GIB_S)
     return int(COLD_START_NODE_S + COLD_START_IMAGE_S + load + COLD_START_ENGINE_S)
+
+
+def scale_to_zero_after(weights_gib: float, streamed: bool) -> int:
+    """scaleToZeroAfterSeconds: at least the expected cold start with a
+    quarter's margin, in whole minutes, and never under the 600 s default.
+    KEDA may stop a new model that long after it is created
+    (initialCooldownPeriod), whether or not it has loaded: with less, a model
+    that loads slowly and gets no request meanwhile is stopped before it ever
+    served (Ergo, ~20 min to load, was stopped at 10 min on 2026-12-05)."""
+    want = math.ceil(cold_start_seconds(weights_gib, streamed) * 1.25 / 60) * 60
+    return max(SCALE_TO_ZERO_MIN_S, want)
 
 
 def cold_start_timeout(weights_gib: float, streamed: bool) -> int:
@@ -1089,8 +1101,10 @@ def build_endpoint_yaml(
         peak = max(peak, floor, 1)
         if floor == 0:
             lines.append("  minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start")
-            lines.append("  scaleToZeroAfterSeconds: 600   # idle time before the last replica stops")
             streamed = bool(getattr(args, "stream_from_cache", False))
+            idle = scale_to_zero_after(vram.weights_gb, streamed)
+            lines.append(f"  scaleToZeroAfterSeconds: {idle}   # idle time before the last replica stops"
+                         + ("" if idle == SCALE_TO_ZERO_MIN_S else "; at least a cold start, so the first load finishes"))
             lines.append(f"  coldStartTimeoutSeconds: {cold_start_timeout(vram.weights_gb, streamed)}   "
                          f"# how long a request waits for the model to start (expected cold start "
                          f"~{cold_start_seconds(vram.weights_gb, streamed) // 60} min)")
