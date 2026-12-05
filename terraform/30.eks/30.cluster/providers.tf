@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.5.7"
+  required_version = ">= 1.7.0" # import blocks with for_each (the kept model cache)
 
   required_providers {
     aws = {
