@@ -226,3 +226,83 @@ def test_price_list_client_gives_up_quickly_on_a_silent_endpoint(monkeypatch, tm
     assert not th.is_alive(), "the lookup is still blocked"
     assert result["error"] == "ReadTimeoutError" and result["seconds"] < 8
     assert attempts == pricing.MAX_ATTEMPTS, "one connection per attempt, and no more attempts than configured"
+
+
+# ---------------------------------------------------------------------------
+# Spot prices (2026-12-05: a p5e.48xlarge Spot node in eu-north-1 showed no
+# price; that type has no On-Demand price there, only Spot and Capacity Blocks)
+# ---------------------------------------------------------------------------
+
+def _zoned(instance, zone, capacity="spot", gpu=8):
+    return dict(_node(instance, capacity, gpu, region="eu-north-1"), zone=zone)
+
+
+def test_a_spot_node_costs_its_zones_spot_price():
+    nodes = [_zoned("p5e.48xlarge", "eu-north-1a"), _zoned("p5en.48xlarge", "eu-north-1b")]
+    out = cost.compute_cost(nodes, "eu-north-1", {"p5en.48xlarge": 67.73}, True,
+                            spot={"p5e.48xlarge/eu-north-1a": 27.75, "p5en.48xlarge/eu-north-1b": 30.1})
+    assert [n["hourly"] for n in nodes] == [27.75, 30.1]
+    assert [n["priceBasis"] for n in nodes] == ["spot", "spot"]
+    assert (out["unpriced"], out["gpuHourly"]) == (0, 57.85)
+
+
+def test_a_spot_node_without_its_spot_price_is_estimated_and_says_so():
+    nodes = [_zoned("p5en.48xlarge", "eu-north-1c")]
+    cost.compute_cost(nodes, "eu-north-1", {"p5en.48xlarge": 67.73}, True, spot={"p5en.48xlarge/eu-north-1a": 30.1})
+    assert nodes[0]["hourly"] == round(67.73 * cost.SPOT_FACTOR, 4) and nodes[0]["priceBasis"] == "spot-estimate"
+
+
+def test_on_demand_nodes_keep_the_on_demand_price():
+    nodes = [_zoned("m6g.large", "eu-north-1a", capacity="on-demand", gpu=0)]
+    cost.compute_cost(nodes, "eu-north-1", {"m6g.large": 0.0864}, True, spot={"m6g.large/eu-north-1a": 0.03})
+    assert (nodes[0]["hourly"], nodes[0]["priceBasis"]) == (0.0864, "on-demand")
+
+
+class _EC2:
+    def __init__(self, history=None, error=None):
+        self.history, self.error, self.calls = history or [], error, []
+
+    def describe_spot_price_history(self, **kw):
+        self.calls.append(kw)
+        if self.error:
+            raise self.error
+        return {"SpotPriceHistory": self.history}
+
+
+def test_spot_prices_are_the_newest_per_type_and_zone():
+    from datetime import datetime, timezone
+    from dashboard.pricing import SpotPrices
+    t = lambda h: datetime(2026, 12, 5, h, tzinfo=timezone.utc)  # noqa: E731
+    ec2 = _EC2([{"InstanceType": "p5e.48xlarge", "AvailabilityZone": "eu-north-1a", "SpotPrice": "27.6", "Timestamp": t(9)},
+                {"InstanceType": "p5e.48xlarge", "AvailabilityZone": "eu-north-1a", "SpotPrice": "27.75", "Timestamp": t(13)},
+                {"InstanceType": "p5e.48xlarge", "AvailabilityZone": "eu-north-1b", "SpotPrice": "26.9", "Timestamp": t(12)}])
+    sp = SpotPrices(lambda region: ec2, monotonic=lambda: 0.0)
+    assert sp.refresh("eu-north-1", ("p5e.48xlarge",)) is None
+    assert sp.get("eu-north-1") == {"p5e.48xlarge/eu-north-1a": 27.75, "p5e.48xlarge/eu-north-1b": 26.9}
+    assert ec2.calls[0]["InstanceTypes"] == ["p5e.48xlarge"] and ec2.calls[0]["ProductDescriptions"] == ["Linux/UNIX"]
+    sp.refresh("eu-north-1", ("p5e.48xlarge",))
+    assert len(ec2.calls) == 1, "not asked again within SPOT_REFRESH_S"
+
+
+def test_spot_price_errors_are_reported_and_keep_the_last_prices():
+    """Before the Terraform apply that grants ec2:DescribeSpotPriceHistory the
+    call is denied: the estimate stays, and the pricing source says why."""
+    from dashboard.pricing import SpotPrices
+    sp = SpotPrices(lambda region: _EC2(error=RuntimeError("AccessDenied")), monotonic=lambda: 0.0)
+    assert "AccessDenied" in sp.refresh("eu-north-1", ("p5e.48xlarge",))
+    assert sp.get("eu-north-1") == {}
+
+
+def test_the_on_demand_lookup_skips_capacity_block_prices():
+    """p6-b200 in eu-north-1 has a $0 CapacityBlock entry next to its
+    On-Demand price; one result could be that one."""
+    from dashboard.pricing import fetch_ondemand
+
+    class Client:
+        def get_products(self, **kw):
+            self.kw = kw
+            return {"PriceList": []}
+    c = Client()
+    fetch_ondemand(c, "eu-north-1", "p6-b200.48xlarge")
+    assert {"Type": "TERM_MATCH", "Field": "marketoption", "Value": "OnDemand"} in c.kw["Filters"]
+    assert c.kw["MaxResults"] >= 10

@@ -10,10 +10,12 @@ METRICS = {"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_FB_FREE"}
 
 
 def aggregate(samples: list[prom.Sample]) -> dict:
-    """{host: {"util": [pct per GPU], "mem": [pct per GPU or None]}}, GPUs in index order."""
+    """{host: {"util": [pct per GPU], "mem": [pct per GPU or None]}}, GPUs in index order.
+    The host is the `Hostname` label (dcgm-exporter 3.x) or `hostname` (4.x,
+    the node's full name); dashboard.models.gpu_records matches either form."""
     acc: dict = {}
     for s in samples:
-        host = s.labels.get("Hostname", "")
+        host = s.labels.get("Hostname") or s.labels.get("hostname") or ""
         if host:
             acc.setdefault(host, {}).setdefault(s.labels.get("gpu", "0"), {})[s.name] = s.value
     out = {}
