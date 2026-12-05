@@ -21,6 +21,7 @@ from .cache import extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
+from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
@@ -134,7 +135,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  gpuCount: {inst.num_gpus}           # GPUs per node; tensor parallel inside a node",
         f"  instanceType: {inst.name}   # every node of a group the same type",
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
-        f"  maxModelLen: {args.seq}",
+        f"  maxModelLen: {getattr(args, 'max_model_len', None) or args.seq}"
+        + (_AUTO_COMMENT if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN else ""),
         f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
         *([f"  gpuNames: [{gpu_name(inst.gpu)}]   # a GPU type the model's recipe documents"]
           if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()) else []),
@@ -177,6 +179,9 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
 
+_AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)"
+
+
 def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
                          args: argparse.Namespace, forced: bool, prices: dict | None = None) -> None:
     from .render import _deploy_command, print_alternatives, single_node_alternatives
@@ -193,6 +198,9 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
               f"(no group of nodes holds the model for less).{C.RESET}")
     print(f"    Needs ~{vram.total_gb:,.0f} GiB ({vram.weights_gb:,.0f} GiB weights); "
           f"~{opt.per_node_gb:,.0f} GiB per node of {inst.total_vram_gb:,} GiB")
+    if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
+        capacity = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
+        print(f"    {C.DIM}{context_summary(model.max_position, capacity, args.seq)}{C.RESET}")
     if inst.needs_capacity_block:
         print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
               f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")

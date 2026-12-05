@@ -61,6 +61,28 @@ To serve any open-source model instead, point a `VLLMEndpoint` at a HuggingFace
 model ID — including a model you've fine-tuned and pushed to HF (private repos need
 a token). The platform serves models; it does not train them.
 
+## Context length
+
+By default a model gets its **full context window**, as much of it as its node's
+KV cache holds. The manifest says `maxModelLen: -1`. At start, vLLM uses the
+model's window (`max_position_embeddings`) when the KV cache holds it, otherwise
+the longest context it holds, and logs the value it chose ("Auto-fit
+max_model_len: reduced from N to M"). The instance is still sized for an
+8,192-token sequence (or the model's window, when shorter), so a long window
+never makes a recommendation more expensive. `new-model` prints what to expect,
+for example for Ergo on 8x H200:
+
+```text
+context: about 706,043 of the model's 1,048,576 tokens (what the KV cache holds; vLLM fits maxModelLen to it at start ...)
+```
+
+The estimate counts every layer as full attention, so a model with sliding-window
+layers usually gets more. `--seq N` pins `maxModelLen: N` and sizes the instance
+for it. A value longer than the model's window is refused, because vLLM would
+refuse it at start, unless the model's config extends the window by RoPE scaling.
+For more context on the same node, use `--kv-quant fp8` (half the KV bytes per
+token).
+
 ## Pre-quantized checkpoints, model recipes and a model's own image
 
 `platformctl new-model` reads a checkpoint's own quantization (MXFP4, FP8, AWQ,

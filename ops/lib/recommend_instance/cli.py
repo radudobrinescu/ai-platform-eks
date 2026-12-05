@@ -13,6 +13,7 @@ from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
+from . import context
 from .recipes import recipe_for, restrict_to_documented
 from .vllm_support import explain, unsupported_reason
 from .recommend import apply_recipe_layouts, find_options
@@ -54,8 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "checkpoint and are shown as a what-if.")
     p.add_argument("--kv-quant", choices=sorted(KV_BYTES),
                    default="fp16", help="KV cache quantisation (default: fp16)")
-    p.add_argument("--seq", type=int, default=8192,
-                   help="Max sequence length / maxModelLen (default: 8192)")
+    p.add_argument("--seq", type=int, default=None,
+                   help="Pin the context length (maxModelLen) and size the instance for it. Default: the "
+                        "model's full window, as much as the node's KV cache holds (maxModelLen: -1, vLLM "
+                        "fits it at start); the instance is sized for 8192 tokens (or the window, if shorter).")
     p.add_argument("--workload", choices=sorted(WORKLOAD_PRESETS),
                    default=None,
                    help="Workload preset that fills sensible defaults for "
@@ -333,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
                  f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
+    args.seq, args.max_model_len, too_long = context.resolve(args.seq, model.max_position, model.rope_scaled)
+    if too_long:
+        sys.exit(f"error: {too_long}")
     # A model newer than the platform's vLLM release would crash-loop on its GPU
     # node: stop before anything is written, unless an image is chosen for it.
     recipe = recipe_for(model.architecture or "", model.model_id)
