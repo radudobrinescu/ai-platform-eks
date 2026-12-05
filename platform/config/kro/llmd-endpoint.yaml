@@ -255,8 +255,10 @@ spec:
                     - name: HF_HUB_ENABLE_HF_TRANSFER
                       value: "1"
                   # spec.extraEnv, only when set: a model without it keeps the
-                  # pod template it had (no restart on upgrade).
-                  envFrom: '${schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : []}'
+                  # pod template it had (no restart on upgrade; an empty list is
+                  # not rendered). dyn(): kro type-checks a map literal against
+                  # the struct (EnvFromSource has a bool field), proven on kro.
+                  envFrom: '${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}'
                   ports:
                     - name: modelserver
                       containerPort: 8000

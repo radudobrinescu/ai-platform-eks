@@ -63,8 +63,11 @@ class TestServingKinds:
         doc = rgd(name)
         for rid in deployments:
             env_from = vllm_container(resource(doc, rid))["envFrom"]
-            assert env_from == ('${schema.spec.?extraEnv.orValue({}).size() > 0 ? '
-                                '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : []}')
+            # dyn(): kro type-checks a map literal against EnvFromSource (its bool
+            # field fails a map of strings); proven live, kro renders no envFrom
+            # without extraEnv (2026-12-05).
+            assert env_from == ('${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? '
+                                '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}')
 
 
 def qwen4() -> ModelSpec:
