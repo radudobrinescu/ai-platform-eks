@@ -37,15 +37,17 @@ KEY_REFRESH = 30                  # re-read the key Secret at most this often (s
 
 REQUESTS = "litellm_proxy_total_requests_metric"
 FAILED = "litellm_proxy_failed_requests_metric"
-LATENCY = "litellm_request_total_latency_metric"
-TOKENS = "litellm_total_tokens_metric"
+LATENCY = "litellm_request_total_latency_metric"      # the whole request, to its last token
+TTFT = "litellm_llm_api_time_to_first_token_metric"   # until the first token (streamed requests)
+TOKENS = "litellm_total_tokens_metric"                 # input + output
+OUTPUT_TOKENS = "litellm_output_tokens_metric"         # generated
 SPEND = "litellm_spend_metric"
-FAMILIES = (REQUESTS, FAILED, LATENCY, TOKENS, SPEND)
+FAMILIES = (REQUESTS, FAILED, LATENCY, TTFT, TOKENS, OUTPUT_TOKENS, SPEND)
 _COUNTERS = {REQUESTS + "_total": "requests", FAILED + "_total": "failed",
-             TOKENS + "_total": "tokens", SPEND + "_total": "spend"}
-_BUCKET = LATENCY + "_bucket"
-_SAMPLE_NAMES = set(_COUNTERS) | {_BUCKET}
-FIELDS = ("requests", "failed", "tokens", "spend")
+             TOKENS + "_total": "tokens", OUTPUT_TOKENS + "_total": "output", SPEND + "_total": "spend"}
+_HISTOGRAMS = {LATENCY + "_bucket": "buckets", TTFT + "_bucket": "ttft"}
+_SAMPLE_NAMES = set(_COUNTERS) | set(_HISTOGRAMS)
+FIELDS = ("requests", "failed", "tokens", "output", "spend")
 
 
 class LiteLLMError(Exception):
@@ -273,8 +275,9 @@ def missing_families(text: str) -> list[str]:
 
 
 def parse_metrics(text: str) -> dict[str, dict]:
-    """{requested_model: {requests, failed, tokens, spend, buckets: {le: count}}},
-    summed over all series of the model. Raises LiteLLMError if a family is
+    """{requested_model: {requests, failed, tokens, output, spend,
+    buckets: {le: count}, ttft: {le: count}}}, summed over all series of the
+    model (`buckets` is the whole request's latency). Raises LiteLLMError if a family is
     missing (renamed by a LiteLLM upgrade): zeros would look like no traffic."""
     missing = missing_families(text)
     if missing:
@@ -284,13 +287,14 @@ def parse_metrics(text: str) -> dict[str, dict]:
         model = s.labels.get("requested_model")
         if not model or math.isnan(s.value):
             continue
-        c = out.setdefault(model, {"requests": 0.0, "failed": 0.0, "tokens": 0.0, "spend": 0.0, "buckets": {}})
-        if s.name == _BUCKET:
+        c = out.setdefault(model, {f: 0.0 for f in FIELDS} | {h: {} for h in _HISTOGRAMS.values()})
+        if s.name in _HISTOGRAMS:
             try:
                 le = float(s.labels.get("le", ""))
             except ValueError:
                 continue
-            c["buckets"][le] = c["buckets"].get(le, 0.0) + s.value
+            hist = c[_HISTOGRAMS[s.name]]
+            hist[le] = hist.get(le, 0.0) + s.value
         else:
             c[_COUNTERS[s.name]] += s.value
     return out
@@ -331,6 +335,10 @@ def quantile(q: float, buckets: dict[float, float]) -> float | None:
     return prev_b
 
 
+def _ms(seconds: float | None) -> int | None:
+    return round(seconds * 1000) if seconds is not None else None
+
+
 class Traffic:
     """Per-pod scrape windows and the per-model figures computed from them.
     Thread-safe; used by the `litellm-metrics` source only."""
@@ -354,8 +362,10 @@ class Traffic:
                 del self._pods[p]
 
     def figures(self) -> dict[str, dict] | None:
-        """{model: {rpm, p50, p95, tps, errPct, spendHr}}, or None while no pod
-        has two samples yet (warming up)."""
+        """{model: {rpm, p50, p95, ttftP50, ttftP95, tps, inTps, errPct,
+        spendHr}}, or None while no pod has two samples yet (warming up).
+        p50/p95: whole request, ms; ttft*: first token, ms; tps: generated
+        tokens/s; inTps: input tokens/s."""
         with self._lock:
             pods = {p: list(s) for p, s in self._pods.items() if len(s) >= 2}
         if not pods:
@@ -368,20 +378,24 @@ class Traffic:
             for (_, prev), (_, cur) in zip(samples, samples[1:]):
                 for model, c in cur.items():
                     p = prev.get(model) or {}          # new model on a known pod counts from 0
-                    acc = inc.setdefault(model, {f: 0.0 for f in FIELDS} | {"buckets": {}})
+                    acc = inc.setdefault(model, {f: 0.0 for f in FIELDS} | {h: {} for h in _HISTOGRAMS.values()})
                     for f in FIELDS:
-                        acc[f] += _increase(p.get(f, 0.0), c[f])
-                    pb = p.get("buckets") or {}
-                    for le, v in c["buckets"].items():
-                        acc["buckets"][le] = acc["buckets"].get(le, 0.0) + _increase(pb.get(le, 0.0), v)
+                        acc[f] += _increase(p.get(f, 0.0), c.get(f, 0.0))
+                    for h in _HISTOGRAMS.values():
+                        prev_h = p.get(h) or {}
+                        for le, v in (c.get(h) or {}).items():
+                            acc[h][le] = acc[h].get(le, 0.0) + _increase(prev_h.get(le, 0.0), v)
         out = {}
         for model, a in inc.items():
-            p50, p95 = quantile(0.5, a["buckets"]), quantile(0.95, a["buckets"])
             out[model] = {
                 "rpm": round(a["requests"] / elapsed * 60, 1),
-                "p50": round(p50 * 1000) if p50 is not None else None,
-                "p95": round(p95 * 1000) if p95 is not None else None,
-                "tps": round(a["tokens"] / elapsed, 1),
+                # the whole request (a long streamed answer is one slow request)
+                "p50": _ms(quantile(0.5, a["buckets"])), "p95": _ms(quantile(0.95, a["buckets"])),
+                # what a user waits for before the answer starts
+                "ttftP50": _ms(quantile(0.5, a["ttft"])), "ttftP95": _ms(quantile(0.95, a["ttft"])),
+                # generated tokens; input (prompts, re-sent context) apart
+                "tps": round(a["output"] / elapsed, 1),
+                "inTps": round(max(0.0, a["tokens"] - a["output"]) / elapsed, 1),
                 "errPct": round(a["failed"] / a["requests"] * 100, 1) if a["requests"] > 0 else 0,
                 "spendHr": a["spend"] / elapsed * 3600,
             }

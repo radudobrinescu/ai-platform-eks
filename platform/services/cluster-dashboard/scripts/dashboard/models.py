@@ -399,7 +399,10 @@ def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
         m["rpm"] = pm["rpm"] if pm else 0
         m["p50"] = pm["p50"] if pm else None
         m["p95"] = pm["p95"] if pm else None
-        m["tps"] = pm["tps"] if pm else 0
+        m["tps"] = pm["tps"] if pm else 0            # generated tokens/s
+        m["inTps"] = pm.get("inTps", 0) if pm else 0  # input tokens/s
+        m["ttftP50"] = pm.get("ttftP50") if pm else None
+        m["ttftP95"] = pm.get("ttftP95") if pm else None
         m["errPct"] = pm["errPct"] if pm else 0
         if pm and m["tier"] == "bedrock":
             m["costHr"] = round(pm["spendHr"], 2)

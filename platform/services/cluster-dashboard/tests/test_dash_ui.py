@@ -396,3 +396,28 @@ def test_every_font_the_page_uses_is_shipped():
     for name in os.listdir(fonts):
         if name.endswith((".woff2", ".txt")):
             assert f"fonts/{name}" in kust, f"{name} missing from the cluster-dashboard-fonts generator"
+
+
+def test_models_show_first_token_latency_and_generated_tokens():
+    """2026-12-05: the table showed the whole request's latency as "p50 / p95"
+    and input plus output tokens as tok/s (Ergo: 51,141 tok/s, 99.5% of it
+    OpenCode's re-sent context)."""
+    _, sections = store_sections()
+    name = sections["models"][0]["name"]
+    s = with_model(sections, name, ttftP50=410, ttftP95=980, p50=28636, p95=58184, tps=31.5, inTps=4100.0)
+    last, drawers = panels(s)
+    r = row(last["models-body"], name)
+    assert "410 / 980ms" in r and "28636" not in r and ">31.5<" in r
+    assert ">first token p50 / p95</th>" in page() and ">out tok/s</th>" in page()
+    d = drawer_of(drawers, name)
+    assert "first token p95" in d and "Output tokens/s" in d and "Input tokens/s" in d
+    assert "Whole request p50 / p95" in d and "output tok/$" in d
+
+
+def test_infra_marks_an_estimated_spot_price_and_a_missing_price():
+    _, sections = store_sections()
+    gpu_node = next(n for n in sections["nodes"] if n["gpu"])
+    est = dict(sections, nodes=[dict(n, priceBasis="spot-estimate") if n is gpu_node else n for n in sections["nodes"]])
+    assert 'title="estimate: no Spot price for this zone yet' in infra_panels(est)["infra-gpu"]
+    none = dict(sections, nodes=[dict(n, priceBasis="none", hourly=0.0) if n is gpu_node else n for n in sections["nodes"]])
+    assert ">no price</span>" in infra_panels(none)["infra-gpu"]
