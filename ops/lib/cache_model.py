@@ -23,7 +23,7 @@ SERVICE_ACCOUNT = "model-cache-writer"
 SCRIPT_CONFIGMAP = "cache-model-script"
 SCRIPT = Path(__file__).with_name("cache_model_job.py")
 IMAGE = "python:3.15-slim"
-BOTO3 = "boto3==1.44.18"
+BOTO3 = "boto3==1.44.19"
 _MODEL_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _REVISION = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 _BUCKET = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
