@@ -54,7 +54,7 @@ def _run(script: str, env: dict, tty: bool = False) -> subprocess.CompletedProce
            '"$IN_STATE"; return 0 ;; state) if [ "$2" = show ]; then [ -n "${IN_STATE:-}" ] && printf '
            '"  bucket = \\"%s\\"\\n" "$IN_STATE"; return 0; fi; echo "STATE $*" >> "$CALLS" ;; esac; }\n'
            'aws(){ case "$*" in "sts get-caller-identity"*) echo 123456789012 ;; "s3 ls"*) '
-           'printf "Total Objects: 79\\nTotal Size: 626100593396\\n" ;; "s3api head-bucket"*) '
+           'printf "Total Objects: 79\\nTotal Size: 1126100593396\\n" ;; "s3api head-bucket"*) '
            '[ -n "${EXISTS:-}" ] ;; esac; }\n')
     text = (ROOT / "platformctl").read_text(encoding="utf-8")
     arr = re.search(r"^MODEL_CACHE_TF_ADDRS=\(\n.*?^\)\n", text, flags=re.S | re.M).group(0)
@@ -76,7 +76,7 @@ class TestDown:
         r = _run('_down_model_cache dev\n', {"IN_STATE": "ai-platform-dev-123456789012-model-cache"})
         removed = re.findall(r"STATE state rm (\S+)", r.stdout)
         assert removed == _addrs(), r.stdout + r.stderr
-        assert "Keeping the model cache" in r.stdout and "626.1 GB" in r.stdout
+        assert "Keeping the model cache" in r.stdout and "1126.1 GB" in r.stdout
 
     @pytest.mark.parametrize("value, kept", [("1", False), ("yes", False), ("0", True)])
     def test_the_variable_decides(self, value, kept):
