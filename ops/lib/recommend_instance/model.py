@@ -164,7 +164,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         cfg = _http_get_json(HF_RAW_CONFIG.format(model_id), token)
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            sys.exit(f"error: {model_id} is gated. Set HF_TOKEN=hf_... and retry.")
+            sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
+                     f"(Hugging Face answers both the same without a token). If it is gated: accept its "
+                     f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
         if e.code == 404:
             # Distinguish "model doesn't exist" from "model exists but has no
             # config.json" (typical for GGUF-only repos, ONNX exports, etc).
@@ -181,6 +183,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         sys.exit(f"error: failed to fetch config.json for {model_id}: {e}")
     except urllib.error.URLError as e:
         sys.exit(f"error: network failure fetching {model_id}: {e.reason}")
+    except ValueError:
+        sys.exit(f"error: unexpected reply from Hugging Face for {model_id}: its config.json is not JSON. "
+                 f"Check the model id (org/name).")
 
     # Some multi-modal models nest the text config.
     if "text_config" in cfg and isinstance(cfg["text_config"], dict):
@@ -193,7 +198,10 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         num_heads    = int(cfg.get("num_attention_heads") or cfg["n_head"])
         vocab_size   = int(cfg.get("vocab_size", 32000))
     except (KeyError, TypeError, ValueError):
-        sys.exit(f"error: {model_id} config.json missing required transformer fields.")
+        arch_name = (cfg.get("architectures") or ["unknown"])[0]
+        sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
+                 f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
+                 f"models such as Mamba are not supported by its sizing.")
 
     num_kv_heads = int(cfg.get("num_key_value_heads", num_heads))
     head_dim     = int(cfg.get("head_dim", hidden_size // num_heads))

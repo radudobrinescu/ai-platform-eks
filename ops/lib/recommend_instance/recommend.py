@@ -232,6 +232,13 @@ def _best_config_for_instance(
     return configs[0]
 
 
+def host_memory_required_gib(model: ModelSpec, weight_q: str) -> int:
+    """Host memory a node needs for the model's pod: workerMemory (the weights
+    plus 4 GiB: vLLM stages them through host memory while loading, at least
+    8 GiB) and 4 GiB for Kubernetes and the system."""
+    return max(8, math.ceil(weight_bytes(model, weight_q) / (1024 ** 3) + 4)) + 4
+
+
 def find_options(
     total_need_gb:      float,
     num_heads:          int,
@@ -285,12 +292,8 @@ def find_options(
         # instance must have enough host RAM after the K8s system reservation
         # and daemonsets (~4 GiB). Use a 4 GiB safety buffer above the
         # workerMemory request.
-        if model is not None:
-            weights_gb_for_check = weight_bytes(model, weight_q) / (1024 ** 3)
-            required_worker_mem_gib = max(8, math.ceil(weights_gb_for_check + 4))
-            host_mem_required_gib = required_worker_mem_gib + 4   # K8s + system overhead
-            if inst.mem_gb < host_mem_required_gib:
-                continue   # instance can't host the worker pod even before scheduling overhead
+        if model is not None and inst.mem_gb < host_memory_required_gib(model, weight_q):
+            continue   # instance can't host the worker pod even before scheduling overhead
 
         nodepool, shared_eligible = _classify_nodepool(
             inst, tp, per_gpu, safety_margin,
