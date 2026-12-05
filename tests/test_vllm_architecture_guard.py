@@ -157,3 +157,9 @@ class TestNewModel:
         assert spec["extraArgs"][spec["extraArgs"].index("--kv-cache-dtype") + 1] == "nvfp4"
         assert spec["extraEnv"]["VLLM_USE_RUST_FRONTEND"] == "1"
         assert spec["extraEnv"]["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:")
+
+
+def test_the_explanation_names_the_way_to_go_ahead_on_the_platform_image():
+    msg = vllm_support.explain("org/m", "org/m: its architecture X is not in vLLM v0.33.0 ...")
+    tag = vllm_support.platform_vllm_tag()
+    assert f"--vllm-image vllm/vllm-openai:{tag}" in msg       # e.g. vLLM's Transformers backend loads it

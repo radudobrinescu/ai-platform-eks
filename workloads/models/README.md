@@ -81,11 +81,15 @@ Recipes come from two places:
 
 - **recipes.vllm.ai**, for any model. `new-model` reads the model's recipe there
   (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs. It applies the
-  image, parsers, base flags and environment, the single-node layouts for GPUs that
-  EC2 offers, and the flags per GPU generation. It leaves out speculative decoding
-  (a draft model the sizing does not count), opt-in features, and the flags the
-  platform sets itself, and says so. A model without a recipe there, or a site that
-  cannot be reached, is sized and served as before.
+  parsers, base flags and environment, the single-node layouts for GPUs that EC2
+  offers, and the flags per GPU generation. It uses the recipe's image only when the
+  platform's vLLM release cannot load the model; a model the platform's image
+  serves stays on it. It leaves out speculative decoding (a draft model the sizing
+  does not count), opt-in features, and the flags the platform sets itself, and says
+  so. The site is external data, so every value is checked first: image
+  reference, parser, flag and variable names. A recipe that fails a check is not
+  used. A model without a recipe there, or a site that cannot be reached, is sized
+  and served as before.
 - **The platform's built-in recipes** (`ops/lib/recommend_instance/recipes.py`), for
   the models proven live on the platform. They take precedence, because they also
   carry what was learned on the platform's nodes (Ergo's Marlin experts on L4, for
@@ -114,7 +118,9 @@ error: org/new-model: its architecture NewForCausalLM is not in vLLM v0.33.0, th
 ```
 
 Passing `--vllm-image` (the model's own image, or `vllm/vllm-openai:nightly`) is
-your decision, and is not checked. A model that ships its own modelling code
+your decision, and is not checked. If you know the platform's own image loads the
+model anyway (for example through vLLM's Transformers backend), name it with
+`--vllm-image vllm/vllm-openai:<platform tag>` to go ahead. A model that ships its own modelling code
 (`auto_map` in `config.json`) runs through vLLM's Transformers backend, so it is not
 stopped. If the registry cannot be read, nothing is checked.
 

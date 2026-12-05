@@ -97,5 +97,7 @@ def explain(model_id: str, reason: str) -> str:
         "      with the model (e.g. vllm/vllm-openai:<model-family>; see the model card), or use the latest",
         "      vLLM build, vllm/vllm-openai:nightly;",
         "    - or wait for a vLLM release that includes it (the platform's image follows vLLM releases).",
+        "  If you know the platform's image loads it anyway (for example through vLLM's Transformers backend),",
+        f"  name it to go ahead: --vllm-image vllm/vllm-openai:{platform_vllm_tag() or '<tag>'}",
         f"  recipes.vllm.ai has no recipe for {model_id} that names an image; with one, new-model uses it.",
     ))

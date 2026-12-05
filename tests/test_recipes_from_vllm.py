@@ -197,3 +197,99 @@ class TestFormatDetails:
     def test_rust_frontend_marked_unsupported_is_not_forced(self):
         r = vllm_recipes.from_json(self._minimal(default_frontend="rust", rust_frontend="unsupported"), "o/m")
         assert "VLLM_USE_RUST_FRONTEND" not in dict(r.extra_env)
+
+
+def _doc(**model):
+    return {"meta": {"date_updated": "2026-12-01", "hardware": {}}, "model": {"base_args": [], **model},
+            "features": {}, "opt_in_features": [], "presets": {}, "hardware_overrides": {}}
+
+
+class TestUntrustedRecipe:
+    """recipes.vllm.ai is external data: nothing in it may shape the manifest
+    beyond the values the platform expects (review, 2026-12-05)."""
+
+    @pytest.mark.parametrize("image", ['x"\n  extraEnv:\n    A: b', "vllm/vllm-openai:qwen4 # c", "a b", "UPPER/Case:x"])
+    def test_an_invalid_image_discards_the_recipe(self, monkeypatch, image):
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: _doc(docker_image=image))
+        assert recipes.recipe_for("NewForCausalLM", "org/hostile") is None
+        assert "not a valid image" in vllm_recipes.lookup_note("org/hostile")
+
+    @pytest.mark.parametrize("feature,args", [
+        ("tool_calling", ["--enable-auto-tool-choice", "--tool-call-parser", "x\n  image: evil"]),
+        ("reasoning", ["--reasoning-parser", "a: b"]),
+    ])
+    def test_an_invalid_parser_name_discards_the_recipe(self, monkeypatch, feature, args):
+        doc = _doc()
+        doc["features"] = {feature: {"args": args}}
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: doc)
+        assert recipes.recipe_for("NewForCausalLM", "org/hostile2") is None
+
+    @pytest.mark.parametrize("key", ["A: b", "X\nY", "1ABC", ""])
+    def test_an_invalid_env_name_discards_the_recipe(self, monkeypatch, key):
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: _doc(base_env={key: "1"}))
+        assert recipes.recipe_for("NewForCausalLM", "org/hostile3") is None
+
+    def test_a_flag_that_is_not_a_flag_name_discards_the_recipe(self, monkeypatch):
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: _doc(base_args=["--ok", "1", "--bad\nflag"]))
+        assert recipes.recipe_for("NewForCausalLM", "org/hostile4") is None
+
+
+class TestRecipeImageOnlyWhenNeeded:
+    """A recipe's image replaces the platform's tested image only for a model
+    the platform's vLLM release cannot load."""
+
+    def _with(self, monkeypatch, served):
+        from recommend_instance import vllm_support
+        monkeypatch.setattr(vllm_support, "supported_architectures", lambda tag: served)
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: _doc(docker_image="vllm/vllm-openai:gemma4"))
+
+    def test_served_architecture_keeps_the_platform_image(self, monkeypatch):
+        self._with(monkeypatch, frozenset({"Gemma4ForCausalLM"}))
+        r = recipes.recipe_for("Gemma4ForCausalLM", "org/gemma")
+        assert r is not None and r.image == ""
+        assert "LD_LIBRARY_PATH" not in dict(r.extra_env)
+        assert any("vllm/vllm-openai:gemma4" in n and "not needed" in n for n in r.notes)
+
+    def test_unserved_architecture_takes_the_recipe_image(self, monkeypatch):
+        self._with(monkeypatch, frozenset({"LlamaForCausalLM"}))
+        r = recipes.recipe_for("Gemma4ForCausalLM", "org/gemma2")
+        assert r.image == "vllm/vllm-openai:gemma4"
+        assert dict(r.extra_env)["LD_LIBRARY_PATH"] == CUDA_COMPAT_LD_LIBRARY_PATH
+
+    def test_unknown_registry_takes_the_recipe_image_and_says_so(self, monkeypatch):
+        self._with(monkeypatch, None)
+        r = recipes.recipe_for("Gemma4ForCausalLM", "org/gemma3")
+        assert r.image == "vllm/vllm-openai:gemma4"
+        assert any("could not be checked" in n for n in r.notes)
+
+    def test_a_moving_tag_is_flagged(self, monkeypatch):
+        from recommend_instance import vllm_support
+        monkeypatch.setattr(vllm_support, "supported_architectures", lambda tag: frozenset())
+        monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: _doc(docker_image="vllm/vllm-openai:nightly"))
+        r = recipes.recipe_for("NewForCausalLM", "org/nightly")
+        assert any("moving tag" in n for n in r.notes)
+
+    def test_the_recipes_own_library_path_is_kept(self):
+        r = vllm_recipes.from_json(_doc(docker_image="vllm/vllm-openai:x", base_env={"LD_LIBRARY_PATH": "/opt/x"}),
+                                   "o/m")
+        assert dict(r.extra_env)["LD_LIBRARY_PATH"] == "/opt/x"
+
+
+class TestFlagForms:
+    def test_equals_form_is_filtered_like_the_spaced_form(self):
+        r = vllm_recipes.from_json(_doc(base_args=["--max-model-len=32768", "--gpu-memory-utilization=0.9",
+                                                   "--enable-prefix-caching"]), "o/m")
+        assert r.extra_args == ("--enable-prefix-caching",)
+
+    def test_short_parallelism_flags_are_filtered(self):
+        r = vllm_recipes.from_json(_doc(base_args=["--trust-remote-code", "-tp", "8", "-dp", "2"]), "o/m")
+        assert r.extra_args == ("--trust-remote-code",)
+
+    def test_a_preset_in_equals_form_still_gives_its_layout(self):
+        doc = _doc()
+        doc["presets"] = {"h200": {"hardware": "h200", "strategy": "single_node_tp", "default": True,
+                                   "args": ["--tensor-parallel-size=8", "--max-num-seqs=64"]}}
+        r = vllm_recipes.from_json(doc, "o/m")
+        layout = r.layouts["H200 141GB"]
+        assert (layout.tp, layout.dp) == (8, 1)
+        assert layout.extra_args == ("--max-num-seqs", "64")

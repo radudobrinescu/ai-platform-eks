@@ -22,17 +22,26 @@ platform sets itself (model length, parallelism, parsers, ports).
 The site is read once per model and new-model run, with a short timeout. A
 model without a recipe there, or a site that cannot be reached, simply has no
 recipe: new-model goes on as before and says so.
+
+The site is external data. Every value that reaches the manifest is checked
+here (an image reference, parser names, flag names, environment names, no
+control characters); a recipe with anything else is not used at all. A
+recipe's image replaces the platform's tested image only when the platform's
+vLLM release cannot load the model (vllm_support).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from types import MappingProxyType
 
 from .catalog import INSTANCES
 from .model import _SSL_CONTEXT   # the CA bundle that works for Hugging Face here
+from .paths import is_valid_image_ref
 from .recipes import CUDA_COMPAT_LD_LIBRARY_PATH, Layout, Recipe, _flag_groups, gpu_name
 
 SITE = "https://recipes.vllm.ai"
@@ -61,6 +70,14 @@ PLATFORM_FLAGS = frozenset({
 _DP_DEPLOYMENT_PREFIX = "--data-parallel-"
 _EXPERT_PARALLEL_STRATEGIES = ("_tep", "_dep")
 _SPECULATIVE = "--speculative-config"
+# vLLM's short forms, written out so the platform's flags are recognised.
+_SHORT_FLAGS = MappingProxyType({"-tp": "--tensor-parallel-size", "-dp": "--data-parallel-size",
+                                 "-pp": "--pipeline-parallel-size"})
+_FLAG_NAME = re.compile(r"\A--[a-z0-9][a-z0-9_.-]*\Z")
+_PARSER_NAME = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
+_ENV_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_MOVING_TAGS = ("nightly", "latest")
 
 
 class RecipeUnavailable(Exception):
@@ -115,19 +132,60 @@ def _read(model_id: str, architecture: str) -> tuple[Recipe | None, str]:
     if doc is None:
         return None, ""
     try:
-        return from_json(doc, model_id, architecture), ""
+        recipe = from_json(doc, model_id, architecture)
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         return None, f"could not read the recipe for {model_id} on recipes.vllm.ai ({e}): no recipe applied"
+    return _image_only_if_needed(recipe, architecture), ""
+
+
+def _image_only_if_needed(recipe: Recipe, architecture: str) -> Recipe:
+    """The recipe's image only for a model the platform's vLLM release cannot
+    load: a model it serves keeps the platform's tested image."""
+    if not recipe.image:
+        return recipe
+    from . import vllm_support
+    tag = vllm_support.platform_vllm_tag()
+    served = vllm_support.supported_architectures(tag) if tag else None
+    notes = list(recipe.notes)
+    if served is not None and architecture in served:
+        env = tuple((k, v) for k, v in recipe.extra_env
+                    if not (k == "LD_LIBRARY_PATH" and v == CUDA_COMPAT_LD_LIBRARY_PATH))
+        notes.append(f"The recipe's image {recipe.image} is not needed: vLLM {tag} serves {architecture}, "
+                     "so the platform's image is used.")
+        return replace(recipe, image="", extra_env=env, notes=tuple(notes))
+    if served is None:
+        notes.append(f"The recipe's image {recipe.image} is used: whether vLLM {tag or '(unknown)'} serves "
+                     f"{architecture} could not be checked.")
+    tag_part = recipe.image.split("@", 1)[0].rsplit("/", 1)[-1]
+    image_tag = tag_part.split(":", 1)[1] if ":" in tag_part else "latest"
+    if "@sha256:" not in recipe.image and (image_tag in _MOVING_TAGS or image_tag.endswith("-nightly")):
+        notes.append(f"{recipe.image} is a moving tag: each restart may pull another build. Pin a digest with "
+                     "--vllm-image to keep one.")
+    return replace(recipe, notes=tuple(notes))
 
 
 # --------------------------------------------------------------------------- #
 
 def _strs(value, what: str) -> tuple[str, ...]:
+    """Raw vLLM arguments, checked and normalised: `--a=1` -> `--a 1`, `-tp` ->
+    `--tensor-parallel-size`."""
     if value is None:
         return ()
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ValueError(f"{what} is not a list of strings")
-    return tuple(value)
+    out: list[str] = []
+    for tok in value:
+        if _CONTROL.search(tok):
+            raise ValueError(f"{what}: a control character in {tok!r}")
+        if tok.startswith("--") and "=" in tok:
+            name, val = tok.split("=", 1)
+            out += [name, val]
+        else:
+            out.append(_SHORT_FLAGS.get(tok, tok))
+    for g in _flag_groups(tuple(out)):
+        if g[0].startswith("-") and not _FLAG_NAME.match(g[0]):
+            raise ValueError(f"{what}: not a vLLM flag name: {g[0]!r}")
+    return tuple(out)
 
 
 def _env(value, what: str) -> dict[str, str]:
@@ -135,7 +193,20 @@ def _env(value, what: str) -> dict[str, str]:
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"{what} is not a mapping")
-    return {str(k): str(v) for k, v in value.items()}
+    env = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not _ENV_NAME.match(k):
+            raise ValueError(f"{what}: not an environment variable name: {k!r}")
+        if not isinstance(v, (str, int, float, bool)) or _CONTROL.search(str(v)):
+            raise ValueError(f"{what}.{k}: not a plain value")
+        env[k] = str(v)
+    return env
+
+
+def _parser(name: str, what: str) -> str:
+    if name and not _PARSER_NAME.match(name):
+        raise ValueError(f"{what}: not a parser name: {name!r}")
+    return name
 
 
 def _keep(args: tuple[str, ...]) -> tuple[str, ...]:
@@ -149,6 +220,8 @@ def _json_args(value) -> tuple[str, ...]:
         return ()
     if not isinstance(value, dict):
         raise ValueError("json_args is not a mapping")
+    flags = tuple(str(f) for f in value)
+    _strs(list(flags), "json_args")                      # flag names only
     return tuple(t for flag, obj in value.items() for t in (str(flag), json.dumps(obj, separators=(",", ":"))))
 
 
@@ -161,11 +234,10 @@ def _flag_value(args: tuple[str, ...], *flags: str) -> str:
 
 def _image(model: dict) -> str:
     img = model.get("docker_image")
-    if isinstance(img, str):
-        return img
-    if isinstance(img, dict):
-        return str(img.get("nvidia") or "")
-    return ""
+    ref = img if isinstance(img, str) else str(img.get("nvidia") or "") if isinstance(img, dict) else ""
+    if ref and not is_valid_image_ref(ref):
+        raise ValueError(f"docker_image is not a valid image reference: {ref!r}")
+    return ref
 
 
 def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str]]:
@@ -178,10 +250,10 @@ def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str]]:
     for name, feat in features.items():
         args = _strs((feat or {}).get("args"), f"features.{name}.args")
         if name == "tool_calling":
-            tool = _flag_value(args, "--tool-call-parser")
+            tool = _parser(_flag_value(args, "--tool-call-parser"), "tool-call parser")
             extra += _keep(args)
         elif name == "reasoning":
-            reasoning = _flag_value(args, "--reasoning-parser")
+            reasoning = _parser(_flag_value(args, "--reasoning-parser"), "reasoning parser")
             extra += _keep(args)
         elif _SPECULATIVE in args:
             notes.append(f"The recipe's {name} (speculative decoding) is not enabled: its draft model "
@@ -210,10 +282,10 @@ def _layouts(doc: dict) -> dict[str, Layout]:
     layouts = {}
     for gpu, preset in chosen.items():
         args = _strs(preset.get("args"), "preset args")
-        tp = _flag_value(args, "--tensor-parallel-size", "-tp")
+        tp = _flag_value(args, "--tensor-parallel-size")
         if not tp.isdigit():
             continue
-        dp = _flag_value(args, "--data-parallel-size", "-dp")
+        dp = _flag_value(args, "--data-parallel-size")
         layouts[gpu] = Layout(tp=int(tp), dp=int(dp) if dp.isdigit() else 1,
                               extra_args=_keep(args) + _json_args(preset.get("json_args")),
                               env=tuple(_env(preset.get("env"), "preset env").items()))
@@ -258,7 +330,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         env.setdefault("VLLM_USE_RUST_FRONTEND", "1")
     env.update(_env(variant.get("extra_env"), "variant extra_env"))
     if image:
-        env["LD_LIBRARY_PATH"] = CUDA_COMPAT_LD_LIBRARY_PATH
+        env.setdefault("LD_LIBRARY_PATH", CUDA_COMPAT_LD_LIBRARY_PATH)   # a recipe's own path wins
 
     strategies = [str((doc.get("recommended_command") or {}).get("strategy", ""))]
     strategies += [str(p.get("strategy", "")) for p in (doc.get("presets") or {}).values()

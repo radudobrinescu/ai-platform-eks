@@ -159,14 +159,16 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         lines.append(f"  toolCallParser: {parser}")
     if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:
         lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
+    emitted: set[str] = set()
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
+            emitted.add(FIELD_FLAGS[fname])
     # A recipe layout's flags and environment are its GPU type's (the MoE kernel
     # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
     # one node does, though the group's parallelism is its own.
     gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
-    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout, inst.gpu)]
+    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, gpu_layout, inst.gpu)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
