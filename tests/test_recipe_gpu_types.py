@@ -97,10 +97,17 @@ def test_karpenters_gpu_name_is_ec2s_lower_cased():
 
 
 def ergo() -> ModelSpec:
+    # As fetch_model reads it: the attention layout and expert sizes from its config.json.
+    import json
+
+    from recommend_instance import arch
+    cfg = json.loads((Path(__file__).resolve().parent / "fixtures/hf_configs/Amazon-FMR_Ergo.json").read_text())
+    moe = arch.moe(cfg, 1_105_550_933_760)
     return ModelSpec(model_id="Amazon-FMR/Ergo", params=1_105_550_933_760, num_layers=64, hidden_size=8192,
                      num_heads=64, num_kv_heads=8, head_dim=128, vocab_size=262144, max_position=1048576,
                      architecture="ErgoForCausalLM", is_moe=True, num_experts=256, active_experts=8,
-                     checkpoint_quant="mxfp4", checkpoint_quant_method="mxfp4", checkpoint_bytes=625_993_710_592)
+                     checkpoint_quant="mxfp4", checkpoint_quant_method="mxfp4", checkpoint_bytes=625_993_710_592,
+                     attn=arch.attention(cfg), active_params=moe.active_params, expert_params=moe.expert_params)
 
 
 def llama() -> ModelSpec:

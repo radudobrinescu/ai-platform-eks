@@ -38,20 +38,33 @@ def resolve(seq: int | None, window: int, rope_scaled: bool) -> tuple[int, int, 
     return seq, seq, ""
 
 
-def kv_bytes_per_token(model, kv_q: str) -> int:
-    """KV cache bytes per token, every layer with full attention (an upper bound
-    for models with sliding-window layers)."""
-    return 2 * model.num_layers * model.num_kv_heads * model.head_dim * KV_BYTES[kv_q]
+def kv_bytes_per_token(model, kv_q: str) -> float:
+    """KV cache bytes per token of a long sequence (layers that keep only a
+    sliding window add nothing once it is full)."""
+    from .vram import kv_bytes
+    return kv_bytes(model, kv_q, 1_000_000) / 1_000_000
 
 
 def kv_capacity_tokens(model, kv_q: str, total_vram_gb: float, *, weights_gb: float, engines: int = 1) -> int:
-    """Tokens of KV cache one engine holds: the GPU memory vLLM may use, less the
-    weights and their overhead, shared among `engines` data-parallel engines."""
-    free_gib = total_vram_gb * GPU_MEMORY_UTILIZATION - weights_gb * OVERHEAD
-    per_token = kv_bytes_per_token(model, kv_q)
-    if free_gib <= 0 or per_token <= 0:
+    """Tokens of KV cache one engine holds for one sequence: the GPU memory vLLM
+    may use, less the weights and their overhead, shared among `engines`
+    data-parallel engines. Sliding-window layers hold at most their window."""
+    from .vram import kv_bytes
+    free = (total_vram_gb * GPU_MEMORY_UTILIZATION - weights_gb * OVERHEAD) * 1024 ** 3 / max(1, engines)
+    if free <= 0:
         return 0
-    return int(free_gib * 1024 ** 3 / per_token) // max(1, engines)
+    attn = getattr(model, "attn", None)
+    if attn is None:                                   # every layer full attention
+        per_token = kv_bytes(model, kv_q, 1)
+        return int(free / per_token) if per_token > 0 else 0
+    elem = KV_BYTES[kv_q] * attn.elems_per_layer       # one token in one layer
+    if attn.full_layers == 0:                          # only windows (or fixed state): any length fits
+        return model.max_position if attn.window_layers * attn.window * elem <= free else 0
+    # Past the window: full layers grow per token, window layers stay at `window`.
+    tokens = int((free - attn.window_layers * attn.window * elem) / (attn.full_layers * elem))
+    if tokens < attn.window:                           # the windows are not full yet: every layer grows
+        tokens = int(free / ((attn.full_layers + attn.window_layers) * elem))
+    return max(0, tokens)
 
 
 def summary(window: int, capacity: int, sizing_seq: int) -> str:
