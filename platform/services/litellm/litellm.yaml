@@ -24,7 +24,7 @@ spec:
         # in the same commit as any change to the settings in config.yaml below
         # (comments do not count; tests/test_litellm_metrics_scrape.py records
         # the config each revision stands for and fails otherwise).
-        ai-platform/config-revision: "2"
+        ai-platform/config-revision: "3"
     spec:
       # ServiceAccount carries the Bedrock IRSA role when enable_bedrock=true
       # (annotation injected by Terraform). Without it, this is a plain SA with
@@ -280,11 +280,14 @@ data:
       # break down per user without issuing per-user API keys. Inert when the
       # headers are absent (e.g. direct API calls).
       extra_spend_tag_headers: ["x-openwebui-user-id", "x-openwebui-user-email"]
-      # Defaults for every model. An llm-d model that scales to zero gets its own
-      # timeout and retry count from litellm-sync (the llm-d router holds its
-      # first request while the model starts; see platform/config/kro/llmd-endpoint.yaml).
+      # Defaults for every model. Long-thinking models (Ergo, Qwen) can spend
+      # minutes before the first token and between streamed chunks while they
+      # reason; 120 s cut those streams (aiohttp "Timeout on reading data from
+      # socket"). 600 s covers that, and a per-model timeout from litellm-sync
+      # (e.g. an llm-d model that scales to zero) still overrides it.
       num_retries: 5
-      request_timeout: 120
+      request_timeout: 600
+      stream_timeout: 600
       # --- Per-user budgets & rate limits (governance) ---
       # 1a — Open WebUI chat path. Open WebUI authenticates to LiteLLM with one
       # scoped, non-admin virtual key that all its users share (minted by the
