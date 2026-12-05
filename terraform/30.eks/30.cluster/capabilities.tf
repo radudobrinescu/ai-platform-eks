@@ -253,9 +253,12 @@ resource "kubernetes_config_map" "platform_config" {
 ################################################################################
 
 resource "aws_s3_bucket" "model_cache" {
-  count         = local.capabilities.gitops ? 1 : 0
-  bucket        = local.model_cache_bucket
-  force_destroy = true # cache is regeneratable; safe to destroy with the cluster
+  count  = local.capabilities.gitops ? 1 : 0
+  bucket = local.model_cache_bucket
+  # Deleted with the cluster only when the operator says so: `platformctl down`
+  # asks, and by default keeps it (it takes the bucket out of the state first).
+  # A large model's copy takes an hour to rebuild (Ergo, 626 GB).
+  force_destroy = true
 
   tags = merge(local.tags, { Purpose = "hf-model-weights-cache" })
 
@@ -267,6 +270,33 @@ resource "aws_s3_bucket" "model_cache" {
   lifecycle {
     ignore_changes = [bucket]
   }
+}
+
+# A bucket kept by `platformctl down` (out of the state, still in the account)
+# is adopted again by the next `platformctl up` of the same environment, which
+# sets adopt_model_cache_bucket when the bucket exists and the state lacks it.
+import {
+  for_each = var.adopt_model_cache_bucket && local.capabilities.gitops ? toset([local.model_cache_bucket]) : toset([])
+  to       = aws_s3_bucket.model_cache[0]
+  id       = each.key
+}
+
+import {
+  for_each = var.adopt_model_cache_bucket && local.capabilities.gitops ? toset([local.model_cache_bucket]) : toset([])
+  to       = aws_s3_bucket_public_access_block.model_cache[0]
+  id       = each.key
+}
+
+import {
+  for_each = var.adopt_model_cache_bucket && local.capabilities.gitops ? toset([local.model_cache_bucket]) : toset([])
+  to       = aws_s3_bucket_server_side_encryption_configuration.model_cache[0]
+  id       = each.key
+}
+
+import {
+  for_each = var.adopt_model_cache_bucket && local.capabilities.gitops ? toset([local.model_cache_bucket]) : toset([])
+  to       = aws_s3_bucket_lifecycle_configuration.model_cache[0]
+  id       = each.key
 }
 
 resource "aws_s3_bucket_public_access_block" "model_cache" {
@@ -465,7 +495,7 @@ resource "kubernetes_secret" "argocd_cluster" {
 # templates are the platform + workloads ApplicationSets. This is the ONLY ArgoCD
 # Application rendered by Terraform; it passes the repo URL(s) down as Helm values
 # so every ApplicationSet inherits them. Forking the platform = set
-# var.gitops_repo_url in tfvars — ONE place. (Optionally point self-service
+# var.gitops_repo_url in tfvars — ONE place. (Optionally point the
 # workloads at a separate repo with var.gitops_workloads_repo_url.)
 ################################################################################
 resource "kubectl_manifest" "argocd_bootstrap" {

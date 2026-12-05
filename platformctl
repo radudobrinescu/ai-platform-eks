@@ -154,6 +154,54 @@ check_env_name_length() {
   die "env name '${env}' is too long: cluster '${cluster}' makes the node group prefix '${prefix}' ${#prefix} characters (EKS allows 37). Use at most ${max} characters for the env name."
 }
 
+# `up` builds the AWS side, then reaches the cluster's Kubernetes API from this
+# machine (Helm, kubectl). The public API endpoint answers only the CIDRs in
+# cluster_endpoint_public_access_cidrs, so an IP not in that list fails about 20
+# minutes in, as a timeout that does not name the cause. Check it up front.
+# PLATFORM_SKIP_IP_CHECK=1 skips it (e.g. a proxy whose egress IP differs).
+_public_ip() { curl -fsS --max-time 10 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]'; }
+
+# Prints "in", "out <cidrs>", or "none" (no list set) for IP $2 against the
+# cluster_endpoint_public_access_cidrs in tfvars file $1.
+_allowlist_verdict() {
+  python3 -I - "$1" "$2" <<'PY'
+import ipaddress, re, sys
+text = re.sub(r"(#|//).*", "", open(sys.argv[1], encoding="utf-8").read())
+m = re.search(r"^\s*cluster_endpoint_public_access_cidrs\s*=\s*\[(.*?)\]", text, flags=re.S | re.M)
+cidrs = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+nets = []
+for c in cidrs:
+    try:
+        nets.append(ipaddress.ip_network(c, strict=False))
+    except ValueError:
+        pass
+if not nets:
+    print("none")  # unset or placeholder: Terraform's plan-time check explains it
+else:
+    ip = ipaddress.ip_address(sys.argv[2])
+    print("in" if any(ip in n for n in nets) else "out " + ", ".join(cidrs))
+PY
+}
+
+check_api_allowlist() {
+  local env="$1" f ip verdict
+  f="${TF_DIR}/00.global/vars/${env}.tfvars"
+  [ "${PLATFORM_SKIP_IP_CHECK:-0}" = "1" ] && return 0
+  # A private endpoint is reached from inside the VPC; the allowlist does not apply.
+  sed 's/#.*//' "$f" | grep -qE '^[[:space:]]*private_eks_cluster[[:space:]]*=[[:space:]]*true' && return 0
+  command -v python3 >/dev/null 2>&1 || { warn "python3 not found; skipping the EKS API allowlist check"; return 0; }
+  ip="$(_public_ip || true)"
+  [ -n "$ip" ] || { warn "could not detect your public IP; skipping the EKS API allowlist check"; return 0; }
+  verdict="$(_allowlist_verdict "$f" "$ip")" || { warn "could not read cluster_endpoint_public_access_cidrs; skipping the EKS API allowlist check"; return 0; }
+  case "$verdict" in
+    out*) die "your public IP ${ip} is not in the EKS API allowlist of '${env}' (${verdict#out }).
+  Terraform would create the cluster, then time out reaching its Kubernetes API.
+  Fix, cluster already created:  ./platformctl allow-ip ${env} --keep   (then re-run up)
+  Fix, new environment:          add \"${ip}/32\" to cluster_endpoint_public_access_cidrs in ${f#"$REPO_ROOT"/}
+  (PLATFORM_SKIP_IP_CHECK=1 skips this check, e.g. behind a proxy with another egress IP.)" ;;
+  esac
+}
+
 # A fresh install records the release it was built from (see _release_marker_get),
 # so its first upgrade starts from the right one. Best-effort, and never over an
 # existing record: on an installed env only a completed `upgrade` moves it.
@@ -170,15 +218,86 @@ _up_record_release() {
   _release_marker_set "$env" "$rel" "$(git -C "$REPO_ROOT" rev-parse "$rev" 2>/dev/null || echo unknown)" || true
 }
 
+# ---- the S3 model cache across teardowns ------------------------------------ #
+# The cache (s3://<cluster>-<account>-model-cache) holds model weights copied
+# once (platformctl cache-model): a large model's copy takes an hour (Ergo,
+# 626 GB). `down` keeps it unless the operator says otherwise, by taking its
+# bucket out of the Terraform state; the next `up` of the environment adopts
+# it again (TF_VAR_adopt_model_cache_bucket, import blocks in capabilities.tf).
+MODEL_CACHE_TF_ADDRS=(
+  'aws_s3_bucket.model_cache[0]'
+  'aws_s3_bucket_public_access_block.model_cache[0]'
+  'aws_s3_bucket_server_side_encryption_configuration.model_cache[0]'
+  'aws_s3_bucket_lifecycle_configuration.model_cache[0]'
+)
+
+# Terraform in the cluster module, on the env's workspace and backend.
+_cluster_tf() {
+  local env="$1"; shift
+  make -C "$TF_DIR" init tf-select-ws MODULE="./${CLUSTER_STAGE}" ENVIRONMENT="$env" >/dev/null 2>&1 || return 1
+  terraform -chdir="${TF_DIR}/${CLUSTER_STAGE}" "$@"
+}
+
+# The model cache bucket the env's state manages, or nothing.
+_state_model_cache_bucket() {
+  _cluster_tf "$1" state show -no-color 'aws_s3_bucket.model_cache[0]' 2>/dev/null \
+    | sed -nE 's/^[[:space:]]*bucket[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1
+}
+
+# Before a teardown: keep the model cache (default) or delete it with the
+# cluster. PLATFORM_DELETE_MODEL_CACHE=1 / =0 decides without asking (E2E);
+# without it a terminal is asked, and anything else keeps the cache.
+_down_model_cache() {
+  local env="$1" bucket summary answer
+  bucket="$(_state_model_cache_bucket "$env")"
+  [ -n "$bucket" ] || return 0
+  summary="$(aws s3 ls "s3://${bucket}" --recursive --summarize 2>/dev/null \
+    | awk '/Total Objects/{o=$3} /Total Size/{s=$3} END{printf "%d objects, %.1f GB", o, s/1e9}')"
+  case "${PLATFORM_DELETE_MODEL_CACHE:-}" in
+    1|true|yes) answer=y ;;
+    0|false|no) answer=n ;;
+    *)
+      if [ -t 0 ]; then
+        read -r -p "Also delete the S3 model cache s3://${bucket} (${summary})? Kept, the next './platformctl up ${env}' uses it again. [y/N] " answer || answer=n
+      else
+        answer=n
+      fi ;;
+  esac
+  case "$answer" in
+    y|Y|yes|YES)
+      warn "The model cache s3://${bucket} (${summary}) is deleted with the cluster." ;;
+    *)
+      local addr
+      for addr in "${MODEL_CACHE_TF_ADDRS[@]}"; do
+        _cluster_tf "$env" state rm "$addr" >/dev/null 2>&1 || true
+      done
+      ok "Keeping the model cache s3://${bucket} (${summary}); the next './platformctl up ${env}' uses it again. To delete it later: aws s3 rb s3://${bucket} --force" ;;
+  esac
+}
+
+# Before an `up`: adopt a model cache bucket a teardown kept.
+_up_adopt_model_cache() {
+  local env="$1" account bucket
+  account="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" || return 0
+  bucket="$(cluster_of "$env")-${account}-model-cache"
+  aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 || return 0
+  if [ -z "$(_state_model_cache_bucket "$env")" ]; then
+    log "Adopting the model cache s3://${bucket}, kept by an earlier teardown."
+    export TF_VAR_adopt_model_cache_bucket=true
+  fi
+}
+
 cmd_up() {
   local env; env=$(need_env "${1:-}" "up")
   # kubectl: the release record below, and every command after `up`, use it.
   need terraform; need aws; need make; need kubectl; require_tfvars "$env"; check_tfvars_filled "$env"; check_env_name_length "$env"; pin_region "$env"
+  check_api_allowlist "$env"
   log "Provisioning '${env}' — EKS + capabilities + Karpenter (takes a while)"
   # Explicit checks: when cmd_up is invoked in a `||` context
   # bash suppresses errexit inside the function, so a failed make would
   # otherwise fall through to the "Done" banner and return 0.
   make -C "$TF_DIR" bootstrap ENVIRONMENT="$env" || { warn "state backend bootstrap failed"; return 1; }
+  _up_adopt_model_cache "$env"
   make -C "$TF_DIR" apply-all ENVIRONMENT="$env" || { warn "terraform apply failed (see above)"; return 1; }
   # Terraform's own update-kubeconfig names the context after the cluster ARN.
   # The release record, `status --check` and `upgrade` look for one named after
@@ -635,6 +754,7 @@ cmd_down() {
   fi
   read -r -p "Type the environment name ('${env}') to confirm: " confirm
   [ "$confirm" = "$env" ] || die "confirmation mismatch — aborted (nothing changed)."
+  _down_model_cache "$env"
   # The CloudFront edge's data.aws_lb lookup fails once the ALB is drained (next
   # step), so disable the edge in the tfvars first: Terraform then drops the edge
   # resources + that data source from the destroy plan and clears them from state.
@@ -1134,6 +1254,11 @@ $usage" ;;
     || die "the kubectl context '$env' is not the cluster $cluster: run ./platformctl use $env"
   bucket="$(model_cache_bucket "$env")"
   [ -n "$bucket" ] || die "the cluster has no model cache bucket (platform-config modelCacheBucket in namespace inference)"
+  # A repo that cannot be cached (no safetensors) is refused here, with what to
+  # cache instead, before a Job starts (exit 3; other outcomes leave it to the Job).
+  local refusal="" rc=0
+  refusal="$(python3 "${LIB_DIR}/cache_model.py" check "$model" --revision "$revision" 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -ne 3 ] || die "cannot cache ${refusal#error: }"
   manifest="$(python3 "${LIB_DIR}/cache_model.py" render "$model" --revision "$revision" --bucket "$bucket")" \
     || die "cannot cache $model@$revision"
   name="$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(next(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i["kind"]=="Job"))')"
@@ -1162,7 +1287,13 @@ $usage" ;;
   done
   case " $outcome " in
     *" Complete "*) ok "$model is in the model cache. Run ./platformctl new-model $model again: it streams the weights from S3." ;;
-    *" Failed "*) die "the copy failed: kubectl --context $env -n inference describe job $name" ;;
+    *" Failed "*)
+      # podFailurePolicy: the copy refused the repo (the error above says why).
+      if [ "$(kubectl --context "$env" -n inference get job "$name" \
+             -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}' 2>/dev/null || true)" = "PodFailurePolicy" ]; then
+        die "the copy refused $model (the error above says why); a retry will not help"
+      fi
+      die "the copy failed: kubectl --context $env -n inference describe job $name" ;;
     *) die "the copy has not finished yet (a retry may be running): kubectl --context $env -n inference logs -f job/$name" ;;
   esac
 }
@@ -1185,7 +1316,7 @@ cmd_capacity() {
 # ---- onboard-team ---------------------------------------------------------- #
 
 # Scaffold an AITeam manifest into workloads/teams/<name>.yaml — the GitOps
-# self-service path for onboarding a team (creates a team-<name> namespace with a
+# path for onboarding a team (creates a team-<name> namespace with a
 # GPU quota, RBAC, namespace isolation, and a scoped LiteLLM key). Mirrors
 # new-model: without --deploy it prints the manifest for review (nothing is
 # written or pushed); with --deploy it writes the file, commits and pushes so ArgoCD applies

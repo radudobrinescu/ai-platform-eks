@@ -158,7 +158,9 @@ class TestNewModel:
         assert extra[extra.index("--moe-backend") + 1] == "marlin", "Ergo's routing needs Marlin experts on H200"
         assert extra[extra.index("--all2all-backend") + 1] == "allgather_reducescatter"
         env = spec["extraEnv"]
-        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "1800" and env["NCCL_CUMEM_ENABLE"] == "1"
+        assert env["NCCL_CUMEM_ENABLE"] == "1"
+        # The recipe gives 1800 s; a 626 GB model gets the platform's hour.
+        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
         assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:"), "the recipe's own env stays"
         assert "deep_gemm_mega_moe" not in extra, "not the B300 layout's"
 
@@ -180,3 +182,37 @@ class TestNewModel:
     def test_a_model_without_a_recipe_is_unchanged(self, new_model):
         _, out, _ = new_model([], llama(), STOCKHOLM)
         assert "gpuNames" not in _manifest(out)["spec"]
+
+
+def test_a_group_of_a_recipes_gpu_type_gets_that_types_flags(new_model):
+    # Ergo in bf16 (2.2 TB) fits no single node: a group of H200 nodes needs
+    # the H200 layout's MoE kernel (Marlin) and environment all the same.
+    big = ergo()
+    big.checkpoint_quant = big.checkpoint_quant_method = ""
+    big.checkpoint_bytes = 0
+    big.model_id = "Amazon-FMR/Ergo-bf16"
+    code, out, err = new_model([], big, STOCKHOLM)
+    assert code == 0, out + err
+    m = _manifest(out)
+    assert m["kind"] == "MultiNodeEndpoint" and m["spec"]["gpuNames"] == ["h200"]
+    extra = m["spec"]["extraArgs"]
+    assert extra[extra.index("--moe-backend") + 1] == "marlin"
+    assert m["spec"]["extraEnv"]["NCCL_CUMEM_ENABLE"] == "1"
+
+
+def test_a_gpu_without_a_layout_gets_the_recipes_fallback_kernel(new_model):
+    # Ergo on 5x g6.48xlarge (L4): no layout in the guide; the MoE kernel must
+    # still be one Ergo's routing accepts.
+    from recommend_instance import catalog as cat
+    offered = frozenset(i.name for i in cat.INSTANCES)
+    code, out, err = new_model(["--nodes", "5", "--instance-type", "g6.48xlarge"], ergo(), offered)
+    assert code == 0, out + err
+    extra = _manifest(out)["spec"]["extraArgs"]
+    assert extra[extra.index("--moe-backend") + 1] == "marlin"
+
+
+def test_a_documented_layout_keeps_its_own_kernel(new_model):
+    from recommend_instance import catalog as cat
+    _, out, _ = new_model(["--instance-type", "p6-b300.48xlarge"], ergo(), frozenset(i.name for i in cat.INSTANCES))
+    extra = _manifest(out)["spec"]["extraArgs"]
+    assert extra.count("--moe-backend") == 1 and extra[extra.index("--moe-backend") + 1] == "deep_gemm_mega_moe"

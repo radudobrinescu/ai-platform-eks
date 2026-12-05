@@ -1,8 +1,8 @@
 """new-model writes a MultiNodeEndpoint when one node is too small.
 
 - Automatically, when no single instance type fits the model: the cheapest
-  group of 2 to 4 identical nodes of an EFA-capable type that fits.
-- On request with --nodes N (2 to 4), e.g. to test the multi-node path with a
+  group of 2 to 8 identical nodes of an EFA-capable type that fits.
+- On request with --nodes N (2 to 8), e.g. to test the multi-node path with a
   small model.
 - The layout is tensor parallel over a node's GPUs and pipeline parallel over
   the nodes; every node of a group is the same type (instanceType is pinned);
@@ -120,7 +120,7 @@ class TestForced:
         assert _manifest(out)["spec"]["instanceType"] == "g6.8xlarge"
 
     @pytest.mark.parametrize("argv, why", [
-        (["--nodes", "1"], "2 to 4"), (["--nodes", "5"], "2 to 4"),
+        (["--nodes", "1"], "2 to 8"), (["--nodes", "9"], "2 to 8"),
         (["--nodes", "2", "--instance-type", "g6.xlarge"], "EFA"),
         (["--nodes", "2", "--tier", "llm-d"], "llm-d"),
     ])
@@ -177,3 +177,20 @@ def test_the_recipes_environment_goes_into_the_manifest(new_model):
     _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
     env = _manifest(out)["spec"]["extraEnv"]
     assert env["LD_LIBRARY_PATH"].split(":")[0] == "/usr/local/cuda/compat"
+
+
+
+def test_recipe_flags_do_not_repeat_the_fields_a_multinode_manifest_sets(new_model, monkeypatch):
+    """A recipe's --kv-cache-dtype must not repeat the kvCacheDtype field the
+    manifest sets (review, 2026-12-05): vLLM would get the flag twice."""
+    from recommend_instance import vllm_recipes
+    doc = {"meta": {"date_updated": "2026-12-01", "hardware": {}},
+           "model": {"base_args": ["--kv-cache-dtype", "nvfp4", "--enable-prefix-caching"]},
+           "features": {}, "opt_in_features": [], "presets": {}, "hardware_overrides": {}}
+    monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: doc)
+    code, out, err = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge", "--kv-quant", "fp8"], qwen_small())
+    assert code == 0, out + err
+    spec = _manifest(out)["spec"]
+    assert spec["kvCacheDtype"] == "fp8"
+    assert "--kv-cache-dtype" not in spec.get("extraArgs", [])
+    assert "--enable-prefix-caching" in spec["extraArgs"]

@@ -16,7 +16,7 @@
 # root `bootstrap` Application (rendered by Terraform) passes those values in as
 # Helm values, and this ApplicationSet reads them below (.Values.repoURL /
 # .Values.revision) — so both the platform and workloads ApplicationSets inherit
-# the one tfvars value. Self-service workloads may live in a separate repo; see
+# the one tfvars value. Workloads may live in a separate repo; see
 # var.gitops_workloads_repo_url and argocd/bootstrap/templates/workloads.yaml.
 ---
 apiVersion: argoproj.io/v1alpha1

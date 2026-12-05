@@ -13,8 +13,10 @@ from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
+from . import context
 from .recipes import recipe_for, restrict_to_documented
-from .recommend import find_options
+from .vllm_support import explain, unsupported_reason
+from .recommend import apply_recipe_layouts, find_options
 from .render import print_human, print_json
 from .scaling import (
     DEFAULT_TARGET_TOK_S,
@@ -53,8 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "checkpoint and are shown as a what-if.")
     p.add_argument("--kv-quant", choices=sorted(KV_BYTES),
                    default="fp16", help="KV cache quantisation (default: fp16)")
-    p.add_argument("--seq", type=int, default=8192,
-                   help="Max sequence length / maxModelLen (default: 8192)")
+    p.add_argument("--seq", type=int, default=None,
+                   help="Pin the context length (maxModelLen) and size the instance for it. Default: the "
+                        "model's full window, as much as the node's KV cache holds (maxModelLen: -1, vLLM "
+                        "fits it at start); the instance is sized for 8192 tokens (or the window, if shorter).")
     p.add_argument("--workload", choices=sorted(WORKLOAD_PRESETS),
                    default=None,
                    help="Workload preset that fills sensible defaults for "
@@ -144,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "A JSON object value (e.g. a --speculative-config payload) is kept "
                         "as one literal token, not expanded.")
     p.add_argument("--nodes", type=int, default=None, metavar="N",
-                   help="Serve the model across N nodes (2 to 4) as a MultiNodeEndpoint: tensor "
+                   help="Serve the model across N nodes (2 to 8) as a MultiNodeEndpoint: tensor "
                         "parallel inside a node, pipeline parallel across them, EFA between them. "
                         "Default: only when no single instance type holds the model.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
@@ -204,7 +208,7 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
         found, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or ""), found, lambda o: o.instance.gpu)
+            recipe_for(model.architecture or "", model.model_id), found, lambda o: o.instance.gpu)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
@@ -335,6 +339,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
                  f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
+    args.seq, args.max_model_len, too_long = context.resolve(args.seq, model.max_position, model.rope_scaled)
+    if too_long:
+        sys.exit(f"error: {too_long}")
+    # A model newer than the platform's vLLM release would crash-loop on its GPU
+    # node: stop before anything is written, unless an image is chosen for it.
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    unsupported = unsupported_reason(model, args.vllm_image or (recipe.image if recipe else ""))
+    if unsupported:
+        sys.exit(explain(model.model_id, unsupported))
     try:
         args.quant = resolve_weight_quant(model, args.quant)
     except ValueError as e:
@@ -367,7 +380,10 @@ def main(argv: list[str] | None = None) -> int:
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
         opts, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or ""), opts, lambda o: o.instance.gpu)
+            recipe_for(model.architecture or "", model.model_id), opts, lambda o: o.instance.gpu)
+    # The throughput of the layout the manifest will carry, not of plain TP.
+    opts = apply_recipe_layouts(opts, recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
+                                args.users, args.tp)
     best  = opts[0] if opts else None
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:
@@ -422,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         # SLO check: does the best instance meet the tok/s target at this load?
         if args.target_tok_s > 0:
             slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.target_tok_s, effective_cap,
+                best.single_stream_tok_s, args.target_tok_s, effective_cap, best.moe,
             )
             effective_cap = min(effective_cap, slo_cap)
 

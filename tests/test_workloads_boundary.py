@@ -1,7 +1,7 @@
 """What a commit to the workloads repository can create, and where.
 
 Models are served from the `inference` namespace only, and teams are onboarded
-in `ai-platform` only. Argo CD used to accept every self-service kind in every
+in `ai-platform` only. Argo CD used to accept every workload kind in every
 one of `ai-platform`, `inference` and `team-*`: an `AITeam` or a `BedrockModel`
 could be committed in a directory meant for one team's models. Each directory
 now has a project that allows exactly its kinds in exactly its namespace:

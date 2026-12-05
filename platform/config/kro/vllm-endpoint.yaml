@@ -31,6 +31,11 @@ spec:
       pipelineParallelSize: "integer | default=1"
       shared:               "boolean | default=false"
       replicas:             "integer | default=1"
+      # On an update, start the new pod before stopping the old one (true, the
+      # Kubernetes default), or stop the old one first (false). false is for a
+      # model that holds a whole GPU node: a surge would launch, and bill, a
+      # second one for the length of a load. new-model sets it for those.
+      surgeOnUpdate:        "boolean | default=true"
       # Pin the exact EC2 instance type (e.g. "g6.2xlarge"). Empty (default) =
       # let Karpenter pick cheapest-fit from the gpu-inference NodePool. Set it
       # to OVERRIDE the recommender and stop Karpenter falling back to a larger,
@@ -151,6 +156,12 @@ spec:
             ai-platform/serving-mode: vllm
         spec:
           replicas: ${schema.spec.replicas}
+          # The default (25% / 25%), or no surge: old pod down, then the new up.
+          strategy:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: '${schema.spec.surgeOnUpdate ? "25%" : "0%"}'
+              maxUnavailable: '${schema.spec.surgeOnUpdate ? "25%" : "100%"}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}

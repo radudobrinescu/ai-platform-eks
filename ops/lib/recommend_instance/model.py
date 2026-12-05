@@ -59,6 +59,12 @@ class ModelSpec:
     checkpoint_quant:        str = ""
     checkpoint_quant_method: str = ""
     checkpoint_bytes:        int = 0
+    # config.json names its own modelling code (auto_map): vLLM's Transformers
+    # backend can run an architecture its registry does not list.
+    has_remote_code:         bool = False
+    # config.json extends the window by RoPE scaling (rope_scaling / rope_parameters
+    # with a factor): vLLM then accepts a max_model_len above max_position.
+    rope_scaled:             bool = False
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -124,6 +130,16 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
         return json.loads(resp.read().decode())
+
+
+def _rope_scaled(cfg: dict) -> bool:
+    rs = cfg.get("rope_scaling") or cfg.get("rope_parameters")
+    if not isinstance(rs, dict):
+        return False
+    try:
+        return float(rs.get("factor") or 1.0) > 1.0
+    except (TypeError, ValueError):
+        return False
 
 
 def fetch_model(model_id: str, token: str | None) -> ModelSpec:
@@ -250,4 +266,6 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_quant=ckpt_quant,
         checkpoint_quant_method=ckpt_method,
         checkpoint_bytes=ckpt_bytes,
+        has_remote_code=bool(cfg.get("auto_map")),
+        rope_scaled=_rope_scaled(cfg),
     )

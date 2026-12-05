@@ -133,6 +133,7 @@ require_tfvars(){ :; }
 pin_region(){ :; }
 _edge_set_tfvar(){ :; }
 _predown_drain(){ :; }
+_down_model_cache(){ :; }
 cluster_of(){ echo ai-platform-e2e; }
 _cluster_vpc(){ echo vpc-1; }
 _postdown_sweep(){ echo "SWEEP" >> "$CALLS"; }

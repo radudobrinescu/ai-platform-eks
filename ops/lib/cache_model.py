@@ -2,11 +2,18 @@
 """Render the Kubernetes objects `platformctl cache-model` applies.
 
   cache_model.py render <hf-model-id> --revision REV --bucket BUCKET
+  cache_model.py check  <hf-model-id> --revision REV
 
-prints a JSON `List` with the ConfigMap that carries the copy script
+`render` prints a JSON `List` with the ConfigMap that carries the copy script
 (cache_model_job.py, next to this file) and the Job that runs it. JSON, so no
 value given on the command line can change the structure of the manifest; the
 values are validated as well.
+
+`check` asks Hugging Face, from the operator's machine, whether the repo can be
+cached at all (it has safetensors), so a repo that cannot is refused before a
+Job starts, with what to cache instead. Exit 3 and the reason on stderr when it
+cannot; 0 otherwise, also when Hugging Face cannot be asked (gated without a
+token, offline): the Job, which has the cluster's token, decides then.
 """
 
 from __future__ import annotations
@@ -14,9 +21,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
+
+import cache_model_job
 
 NAMESPACE = "inference"
 SERVICE_ACCOUNT = "model-cache-writer"
@@ -68,6 +80,13 @@ def render(model_id: str, revision: str, bucket: str) -> dict:
         "spec": {
             # Each attempt keeps what an earlier one copied and verified.
             "backoffLimit": 3,
+            # A refusal (exit 3: no safetensors, an unsafe path) is final:
+            # retrying cannot change the repo.
+            "podFailurePolicy": {"rules": [{
+                "action": "FailJob",
+                "onExitCodes": {"containerName": "copy", "operator": "In",
+                                "values": [cache_model_job.EXIT_REFUSED]},
+            }]},
             "activeDeadlineSeconds": 12 * 3600,
             "ttlSecondsAfterFinished": 24 * 3600,
             "template": {
@@ -109,6 +128,32 @@ def render(model_id: str, revision: str, bucket: str) -> dict:
     return {"apiVersion": "v1", "kind": "List", "items": [configmap, job]}
 
 
+def _hf() -> str:
+    return os.environ.get("HF_ENDPOINT", cache_model_job.HF).rstrip("/")
+
+
+def _open_hf(url: str, token: str | None):
+    from recommend_instance.model import _SSL_CONTEXT   # the CA bundle that works for Hugging Face here
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-platform-cache-model/1"})
+    if token and urllib.parse.urlsplit(url).hostname == "huggingface.co":
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+    return urllib.request.urlopen(req, timeout=20, context=_SSL_CONTEXT)  # noqa: S310 - https URL built here
+
+
+def check(model_id: str, revision: str, token: str | None, *, open_url=_open_hf) -> str:
+    """Why `model_id` cannot be cached ("" when it can, or when Hugging Face
+    cannot be asked from here)."""
+    url = f"{_hf()}/api/models/{model_id}/revision/{urllib.parse.quote(revision, safe='')}?blobs=true"
+    try:
+        info = json.load(open_url(url, token))
+        cache_model_job.select_files(list(info.get("siblings") or []), info.get("cardData"))
+    except cache_model_job.RepoNotServable as e:
+        return f"{model_id}: {e}"
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ""
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="cache_model.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -116,7 +161,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("model")
     r.add_argument("--revision", default="main")
     r.add_argument("--bucket", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("model")
+    c.add_argument("--revision", default="main")
     a = p.parse_args(argv)
+    if a.cmd == "check":
+        if not _MODEL_ID.match(a.model or "") or not _REVISION.match(a.revision or ""):
+            return 0                               # render refuses it with the reason
+        reason = check(a.model, a.revision, os.environ.get("HF_TOKEN") or None)
+        if reason:
+            print(f"error: {reason}", file=sys.stderr)
+            return cache_model_job.EXIT_REFUSED
+        return 0
     try:
         print(json.dumps(render(a.model, a.revision, a.bucket), indent=2))
     except ValueError as e:

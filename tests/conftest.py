@@ -43,6 +43,26 @@ def _no_ec2_offerings(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_recipe_site_or_vllm_registry(monkeypatch):
+    """new-model reads a model's recipe from recipes.vllm.ai and the platform
+    image's model registry from GitHub. No test reaches either by accident:
+    every test starts with "no recipe there" and "registry unknown" (the check
+    is skipped), and an empty per-model cache. A test that wants either stubs it."""
+    try:
+        from recommend_instance import vllm_recipes, vllm_support
+    except ImportError:
+        yield
+        return
+    monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: None)
+    monkeypatch.setattr(vllm_support, "_fetch_registry", lambda tag: None)
+    vllm_recipes.clear_cache()
+    vllm_support.clear_cache()
+    yield
+    vllm_recipes.clear_cache()
+    vllm_support.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def _no_git_push(monkeypatch):
     """--deploy / --undeploy end in `git commit` + `git push` of the working
     tree: run by a test, that commits a fixture model to the real branch and

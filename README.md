@@ -1,8 +1,8 @@
-# Self-Service Inference Platform on Amazon EKS
+# Inference Platform on Amazon EKS
 
 **Run every AI model your teams need - one API, your AWS account!**
   
-This sample solution provides a self-service platform that lets teams use large language models the way they ship code: commit a few lines of YAML, git push, and the platform handles the rest - GPUs, serving, scaling, routing, and monitoring. Enroll frontier **models from Amazon Bedrock** with a single command - no GPUs to manage - or **deploy any open-source model**, provisioned and served automatically.
+This sample solution provides a platform that serves large language models the way you ship code: the platform's operators commit a few lines of YAML, git push, and the platform handles the rest - GPUs, serving, scaling, routing, and monitoring. Your teams then use every model through one API, each with its own key, budget and limits. Enroll frontier **models from Amazon Bedrock** with a single command - no GPUs to manage - or **deploy any open-source model**, provisioned and served automatically.
   
 And it all runs in your AWS account and desired AWS region - including the AWS European Sovereign Cloud - so your data and models stay where you control them.
   
@@ -32,13 +32,14 @@ git push → ArgoCD syncs → KRO expands your YAML into K8s + AWS resources
          → LiteLLM registers it → available via API, Open WebUI, and Langfuse
 ```
 
-The custom resources **are** the self-service interface:
+The custom resources **are** the platform's interface. Operators commit them to the workloads repository (write access to it is operator access); teams use the models they are given through LiteLLM with their API key:
 
 | Resource | What it does |
 |---|---|
 | **`VLLMEndpoint`** | Serve a model on vLLM - the simple default: one model, one pod, one instance (any Hugging Face model ID) |
 | **`LLMDEndpoint`** | Serve a model on the llm-d scale tier - KV-cache/load/prefix-aware routing across replicas (the `inference-gateway` substrate ships on every cluster; no toggle) |
 | **`LLMDDisaggEndpoint`** | Serve on the llm-d scale + performance tier - independently autoscaled prefill/decode pools (same llm-d substrate; no toggle) |
+| **`MultiNodeEndpoint`** | Serve a model too large for one node across 2-8 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` picks it on its own, or `--nodes N`) |
 | **`BedrockModel`** | Enroll a managed Amazon Bedrock model - no GPUs, no serving pod (`platformctl new-model --source bedrock`); litellm-sync registers it on the same `/v1` API |
 | **`AITeam`** | Onboard a team: namespace, RBAC, budget, rate limits, scoped API key |
 
@@ -167,7 +168,11 @@ to record accurate per-token pricing. Remove it later with
 #        tensor-parallelism needs;
 #      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools;
 #      - scaffolds the matching endpoint CRD - VLLMEndpoint, or an LLMDEndpoint /
-#        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected);
+#        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected),
+#        or a MultiNodeEndpoint when no single node holds the model;
+#      - applies the model's recipe from recipes.vllm.ai (image, parsers, layout
+#        and flags per GPU type), stops if the platform's vLLM cannot load the
+#        model, and streams a model in the S3 cache (./platformctl cache-model);
 #      - with --deploy: writes it to workloads/models/inference/<name>.yaml
 #        (llm-d tiers: workloads/scale-models/<name>.yaml), then git commits +
 #        pushes and nudges ArgoCD to sync.
@@ -411,6 +416,13 @@ been actively running models, expect **30–45 min**. The script does **not** to
 the bootstrap state (S3 `tfstate-<account>` + DynamoDB `tfstate-lock`), so a
 subsequent `./platformctl up <env>` still works.
 
+**The S3 model cache is kept by default.** `down` asks whether to delete it too
+(`s3://<cluster>-<account>-model-cache`, the weights `cache-model` copied; a large
+model takes an hour to copy again). Kept, the next `./platformctl up <env>` uses it
+again. Without a terminal it is kept; `PLATFORM_DELETE_MODEL_CACHE=1` (or `=0`)
+decides without asking. Delete a kept cache later with
+`aws s3 rb s3://<bucket> --force`. Undeploying a model never touches the cache.
+
 ### If `down` stops
 
 * **`Error acquiring the state lock`** - a previous `terraform` run was
@@ -443,14 +455,14 @@ starts the same way (`<cluster-name>2`); those are not leftovers.
 ## Repository layout
 
 ```
-argocd/bootstrap/   ApplicationSets (platform services + self-service workloads)
+argocd/bootstrap/   ApplicationSets (platform services + workloads)
 platform/
   config/           BedrockModel CRD (bedrockmodel-crd.yaml) - Bedrock enrollment
-  config/kro/       VLLMEndpoint · LLMDEndpoint · LLMDDisaggEndpoint · AITeam (the API)
+  config/kro/       VLLMEndpoint · LLMDEndpoint · LLMDDisaggEndpoint · MultiNodeEndpoint · AITeam (the API)
   services/         litellm, litellm-sync, open-webui, langfuse, langfuse-clickhouse,
                     gpu-operator, cluster-dashboard (+ Platform Health Agent),
                     inference-gateway
-workloads/          Self-service YAMLs: models/ · scale-models/ · teams/
+workloads/          Workload YAMLs, committed by operators: models/ · scale-models/ · teams/
 platformctl         The unified CLI (use · up · status · tunnel · allow-ip · edge · new-model · onboard-team · upgrade · down · list-envs)
 ops/                platformctl implementation: ops/lib/ (helpers) · ops/image/ (cold-start build helpers) · ops/demos/ (demo scripts)
 terraform/          Infrastructure modules (VPC → IAM → EKS → observability)
@@ -465,7 +477,7 @@ UPGRADING.md        How to upgrade an environment to a newer release
 
 Infrastructure based on [Automated Provisioning of Application-Ready Amazon EKS Clusters](https://aws-solutions-library-samples.github.io/compute/automated-provisioning-of-application-ready-amazon-eks-clusters.html)
 from the AWS Solutions Library, extended with EKS Managed Capabilities,
-GPU-optimized Karpenter NodePools, and the self-service AI platform layer.
+GPU-optimized Karpenter NodePools, and the AI platform layer.
 
 ## License
 

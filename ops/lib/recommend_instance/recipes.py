@@ -1,7 +1,7 @@
 """Model recipes: what a model family needs to be served by vLLM.
 
-A recipe is keyed by the `architectures` entry of a model's config.json and
-records what the model's own serving guide says: the image (when no vLLM
+A built-in recipe is keyed by the `architectures` entry of a model's
+config.json and records what the model's own serving guide says: the image (when no vLLM
 release supports the architecture yet), the parsers, the flags it needs, and
 the serving layout per GPU type. new-model applies it to the manifest.
 
@@ -10,13 +10,31 @@ vLLM version they were written for: when the platform's vLLM image moves,
 re-check them (an image that ships the architecture makes `image` obsolete;
 flags get renamed). Only add what a source states; a GPU type without a
 documented layout is served with the recommender's own layout and a note.
+
+The built-in recipes are the ones proven live on this platform (they carry the
+fixes found there). Any other model gets its recipe from recipes.vllm.ai, read
+when new-model runs (vllm_recipes.py); a model in neither has no recipe.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
+
+
+# A model's own vLLM image is built for a newer CUDA than the GPU nodes' NVIDIA
+# driver (Bottlerocket 1.70 ships 580.178, CUDA 13.0; the model-day images
+# CUDA 13.2). Their kernels' PTX then cannot be compiled: "the provided PTX was
+# compiled with an unsupported toolchain" (Ergo on B200, live 2026-12-03). Such
+# images ship NVIDIA's forward compatibility libraries in /usr/local/cuda/compat
+# (user-mode driver 595, CUDA 13.2); this path puts them first. Remove once the
+# nodes' driver is 595 or newer: forward compatibility needs these libraries at
+# least as new as the driver.
+CUDA_COMPAT_LD_LIBRARY_PATH = "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib"
+
+_HF_MODEL_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
 @dataclass(frozen=True)
@@ -41,7 +59,15 @@ class Recipe:
     reasoning_parser: str = ""
     extra_args:       tuple[str, ...] = ()
     extra_env:        tuple[tuple[str, str], ...] = ()          # the vLLM container's environment (extraEnv)
+    # Flags for a GPU type the recipe documents no layout for (a layout's own
+    # flags replace them).
+    fallback_args:    tuple[str, ...] = ()
     layouts:          Mapping[str, Layout] = field(default_factory=dict)   # by catalog GPU label
+    # Flags and environment for one GPU type (by catalog GPU label), on top of
+    # the above and of its layout: recipes.vllm.ai's hardware_overrides.
+    gpu_args:         Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    gpu_env:          Mapping[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    unsupported_gpus: tuple[str, ...] = ()       # Karpenter GPU names the recipe marks unsupported
     notes:            tuple[str, ...] = ()
 
 
@@ -56,17 +82,15 @@ _ERGO = Recipe(
     tool_call_parser="ergo",
     reasoning_parser="ergo",
     extra_args=("--tool-strict-level", "function"),
-    # The image's vLLM kernels are built with CUDA 13.2. On a node whose NVIDIA
-    # driver is older (Bottlerocket 1.70 ships 580.178, CUDA 13.0, for B200),
-    # their PTX cannot be compiled: "the provided PTX was compiled with an
-    # unsupported toolchain", in the MXFP4 Marlin repack, at the end of the
-    # weight load (live on 2026-12-03). The image ships NVIDIA's forward
-    # compatibility libraries (user-mode driver 595.58.03, CUDA 13.2, with its
-    # PTX JIT compiler) in /usr/local/cuda/compat; cuInit succeeds with them on
-    # that node. Put them first. Remove once the nodes' driver is 595 or newer:
-    # forward compatibility needs these libraries at least as new as the driver.
-    extra_env=(("LD_LIBRARY_PATH", "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:"
-                                   "/usr/local/nvidia/lib"),),
+    # On a GPU the guide does not cover, the MoE kernel must still be one Ergo's
+    # routing accepts (DeepGEMM, Marlin or Triton experts; vLLM's own choice on
+    # H200 was rejected, 2026-12-03). vLLM's MXFP4 Marlin runs from compute
+    # capability 7.5 (is_fp4_marlin_supported), so on L4, L40S, A10G and newer.
+    fallback_args=("--moe-backend", "marlin"),
+    # The image's kernels are built with CUDA 13.2: on B200 (driver 580) the MXFP4
+    # Marlin repack failed at the end of the weight load until the image's
+    # forward compatibility libraries came first (see CUDA_COMPAT_LD_LIBRARY_PATH).
+    extra_env=(("LD_LIBRARY_PATH", CUDA_COMPAT_LD_LIBRARY_PATH),),
     # The presets h200_dep2_tp4 and b300_tp8, as the recipe page lists them
     # (args, env; checked 2026-12-03). Not taken: the H200 preset's
     # --data-parallel-size-local / --data-parallel-multi-port-external-lb, which
@@ -106,8 +130,15 @@ REASONING_PARSER_FLAG = "--reasoning-parser"
 RECIPES: Mapping[str, Recipe] = MappingProxyType({r.architecture: r for r in (_ERGO,)})
 
 
-def recipe_for(architecture: str) -> Recipe | None:
-    return RECIPES.get(architecture)
+def recipe_for(architecture: str, model_id: str = "") -> Recipe | None:
+    """The built-in recipe for the architecture, else the model's recipe on
+    recipes.vllm.ai (read once per model; None when it has none or the site
+    cannot be reached, see vllm_recipes.lookup_note)."""
+    built_in = RECIPES.get(architecture)
+    if built_in is not None or not _HF_MODEL_ID.match(model_id or ""):
+        return built_in
+    from . import vllm_recipes
+    return vllm_recipes.lookup(model_id, architecture)
 
 
 def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = None) -> Layout | None:
@@ -138,6 +169,12 @@ def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tu
     A recipe that documents GPU types keeps the recommendation, and Karpenter,
     on them. When none of them fits or is offered, every fitting type stays,
     the manifest sets no gpuNames, and the note says so."""
+    if recipe is not None and recipe.unsupported_gpus and options:
+        supported = [o for o in options if gpu_name(gpu_of(o)) not in recipe.unsupported_gpus]
+        if not supported:
+            return options, (), (f"the model's recipe marks every GPU type that fits here unsupported "
+                                 f"({', '.join(recipe.unsupported_gpus)}): untested for this model.")
+        options = supported
     names = documented_gpus(recipe)
     if not names or not options:
         return options, (), ""
@@ -164,18 +201,25 @@ def _flag_groups(tokens: tuple[str, ...]) -> list[tuple[str, ...]]:
     return [tuple(g) for g in groups]
 
 
-def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layout | None = None) -> list[str]:
-    """The recipe's raw flags, and its layout's, that the user does not pass."""
+def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layout | None = None,
+                      gpu: str = "") -> list[str]:
+    """The recipe's raw flags, its layout's and its GPU type's, that the user
+    does not pass. A flag given again later (the GPU type's) replaces the earlier
+    value in place."""
     if recipe is None:
         return []
-    tokens = recipe.extra_args + (layout.extra_args if layout else ())
-    return [t for g in _flag_groups(tokens) if g[0] not in user_flags for t in g]
+    tokens = (recipe.extra_args + (layout.extra_args if layout else recipe.fallback_args)
+              + tuple(recipe.gpu_args.get(gpu, ())))
+    merged: dict[str, tuple[str, ...]] = {}
+    for g in _flag_groups(tokens):
+        merged[g[0]] = g
+    return [t for flag, g in merged.items() if flag not in user_flags for t in g]
 
 
-def recipe_env(recipe: Recipe | None, layout: Layout | None = None) -> tuple[tuple[str, str], ...]:
-    """The recipe's environment, then its layout's (a layout's value wins)."""
+def recipe_env(recipe: Recipe | None, layout: Layout | None = None, gpu: str = "") -> tuple[tuple[str, str], ...]:
+    """The recipe's environment, then its layout's, then its GPU type's (the
+    later value wins)."""
     if recipe is None:
         return ()
-    env = dict(recipe.extra_env)
-    env.update(dict(layout.env) if layout else {})
+    env = {**dict(recipe.extra_env), **(dict(layout.env) if layout else {}), **dict(recipe.gpu_env.get(gpu, ()))}
     return tuple(env.items())

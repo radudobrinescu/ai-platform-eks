@@ -8,6 +8,7 @@ their read-only role. No GPU node, no local disk beyond a scratch directory.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -123,10 +124,11 @@ class Shell:
 echo "$*" >> "{self.calls}"
 case "$*" in
   *"get job"*"status.active"*) printf '{active}' ;;
+  *"get job"*"reason"*) [ "{outcome}" = refused ] && printf 'PodFailurePolicy'; exit 0 ;;
   *"get job"*"conditions"*)
     n=$(cat "{tmp_path}/reads" 2>/dev/null || echo 0); echo $((n + 1)) > "{tmp_path}/reads"
     if [ "$n" -lt {late_reads} ]; then printf '' ; else
-      case "{outcome}" in succeeded) printf 'SuccessCriteriaMet Complete' ;; failed) printf 'FailureTarget Failed' ;; *) printf '' ;; esac
+      case "{outcome}" in succeeded) printf 'SuccessCriteriaMet Complete' ;; failed) printf 'FailureTarget Failed' ;; refused) printf 'FailureTarget Failed' ;; *) printf '' ;; esac
     fi ;;
   *"apply -f -"*) cat > "{self.applied}" ;;
 esac
@@ -143,7 +145,8 @@ exit 0
 
     def run(self, *argv: str) -> subprocess.CompletedProcess:
         script = self.prelude + _function("cmd_cache_model") + "cmd_cache_model " + " ".join(argv) + "\n"
-        env = {**os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}"}
+        # The local repo check reaches no network in a test: a closed port.
+        env = {**os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "HF_ENDPOINT": "http://127.0.0.1:9"}
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
 
     def kubectl_calls(self) -> list[str]:
@@ -205,3 +208,43 @@ class TestCommand:
         head = (ROOT / "platformctl").read_text(encoding="utf-8").split("set -euo pipefail", 1)[0]
         assert "./platformctl cache-model" in head
         assert re.search(r"^\s+cache-model\) cmd_cache_model", (ROOT / "platformctl").read_text(encoding="utf-8"), re.M)
+
+
+class TestRefusals:
+    def test_the_job_fails_at_once_on_a_refusal(self):
+        spec = _job(cache_model.render("org/m", "main", "bucket"))["spec"]
+        assert spec["backoffLimit"] == 3                    # a failure still resumes
+        rule = spec["podFailurePolicy"]["rules"][0]
+        assert rule["action"] == "FailJob"
+        assert rule["onExitCodes"] == {"containerName": "copy", "operator": "In", "values": [3]}
+
+    def test_the_local_check_explains_a_repo_without_safetensors(self):
+        def open_url(url, token):
+            assert url == "https://huggingface.co/api/models/org/m-GGUF/revision/main?blobs=true"
+            return io.BytesIO(json.dumps({"sha": "a" * 40, "siblings": [{"rfilename": "m.gguf", "size": 1}],
+                                          "cardData": {"base_model": "org/m"}}).encode())
+        msg = cache_model.check("org/m-GGUF", "main", None, open_url=open_url)
+        assert "GGUF" in msg and "cache-model org/m" in msg
+
+    def test_the_local_check_passes_a_servable_repo(self):
+        def open_url(url, token):
+            return io.BytesIO(json.dumps({"sha": "a" * 40, "siblings": [
+                {"rfilename": "model.safetensors", "size": 1}]}).encode())
+        assert cache_model.check("org/m", "main", None, open_url=open_url) == ""
+
+    def test_the_local_check_leaves_an_unreachable_or_gated_repo_to_the_job(self):
+        def open_url(url, token):
+            raise OSError("401 or offline")
+        assert cache_model.check("org/m", "main", None, open_url=open_url) == ""
+
+    def test_the_command_stops_before_a_job_when_the_check_refuses(self, tmp_path):
+        sh = Shell(tmp_path)
+        sh.prelude += ('python3(){ if [ "${2:-}" = check ]; then echo "org/m-GGUF has no .safetensors files" >&2; '
+                       'return 3; fi; command python3 "$@"; }\n')
+        r = sh.run("org/m-GGUF")
+        assert r.returncode != 0 and "DIE" in r.stdout and "no .safetensors" in r.stdout + r.stderr
+        assert not sh.applied.exists()
+
+    def test_a_job_refused_by_its_policy_says_a_retry_will_not_help(self, tmp_path):
+        r = Shell(tmp_path, outcome="refused").run("org/m")
+        assert r.returncode != 0 and "will not help" in r.stdout
