@@ -177,3 +177,20 @@ def test_the_recipes_environment_goes_into_the_manifest(new_model):
     _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
     env = _manifest(out)["spec"]["extraEnv"]
     assert env["LD_LIBRARY_PATH"].split(":")[0] == "/usr/local/cuda/compat"
+
+
+
+def test_recipe_flags_do_not_repeat_the_fields_a_multinode_manifest_sets(new_model, monkeypatch):
+    """A recipe's --kv-cache-dtype must not repeat the kvCacheDtype field the
+    manifest sets (review, 2026-12-05): vLLM would get the flag twice."""
+    from recommend_instance import vllm_recipes
+    doc = {"meta": {"date_updated": "2026-12-01", "hardware": {}},
+           "model": {"base_args": ["--kv-cache-dtype", "nvfp4", "--enable-prefix-caching"]},
+           "features": {}, "opt_in_features": [], "presets": {}, "hardware_overrides": {}}
+    monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: doc)
+    code, out, err = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge", "--kv-quant", "fp8"], qwen_small())
+    assert code == 0, out + err
+    spec = _manifest(out)["spec"]
+    assert spec["kvCacheDtype"] == "fp8"
+    assert "--kv-cache-dtype" not in spec.get("extraArgs", [])
+    assert "--enable-prefix-caching" in spec["extraArgs"]

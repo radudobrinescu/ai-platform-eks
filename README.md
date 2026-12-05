@@ -170,8 +170,9 @@ to record accurate per-token pricing. Remove it later with
 #      - scaffolds the matching endpoint CRD - VLLMEndpoint, or an LLMDEndpoint /
 #        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected),
 #        or a MultiNodeEndpoint when no single node holds the model;
-#      - applies the model's recipe (image, parsers, layout and flags per GPU
-#        type) and streams a model in the S3 cache (./platformctl cache-model);
+#      - applies the model's recipe from recipes.vllm.ai (image, parsers, layout
+#        and flags per GPU type), stops if the platform's vLLM cannot load the
+#        model, and streams a model in the S3 cache (./platformctl cache-model);
 #      - with --deploy: writes it to workloads/models/inference/<name>.yaml
 #        (llm-d tiers: workloads/scale-models/<name>.yaml), then git commits +
 #        pushes and nudges ArgoCD to sync.

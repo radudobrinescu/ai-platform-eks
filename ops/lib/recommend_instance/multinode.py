@@ -21,6 +21,7 @@ from .cache import extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
+from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
@@ -114,7 +115,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     if not is_valid_hf_model_id(model.model_id) or not is_valid_model_name(name):
         sys.exit(f"error: refusing to emit a manifest for {model.model_id!r} (not a safe model id / name).")
     inst = opt.instance
-    recipe = recipe_for(model.architecture or "")
+    recipe = recipe_for(model.architecture or "", model.model_id)
     per_gpu = opt.per_node_gb / inst.num_gpus
     lines = [
         "apiVersion: kro.run/v1alpha1",
@@ -134,7 +135,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  gpuCount: {inst.num_gpus}           # GPUs per node; tensor parallel inside a node",
         f"  instanceType: {inst.name}   # every node of a group the same type",
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
-        f"  maxModelLen: {args.seq}",
+        f"  maxModelLen: {getattr(args, 'max_model_len', None) or args.seq}"
+        + (_AUTO_COMMENT if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN else ""),
         f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
         *([f"  gpuNames: [{gpu_name(inst.gpu)}]   # a GPU type the model's recipe documents"]
           if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()) else []),
@@ -159,20 +161,25 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         lines.append(f"  toolCallParser: {parser}")
     if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:
         lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
+    emitted: set[str] = set()
     for fname, value in serving_fields(model, args.quant, args.kv_quant).items():
         if FIELD_FLAGS[fname] not in user_flags:
             lines.append(f"  {fname}: {value}")
+            emitted.add(FIELD_FLAGS[fname])
     # A recipe layout's flags and environment are its GPU type's (the MoE kernel
     # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
     # one node does, though the group's parallelism is its own.
     gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
-    extra = [*extra, *recipe_extra_args(recipe, user_flags, gpu_layout)]
+    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, gpu_layout, inst.gpu)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout))
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout, inst.gpu))
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
+
+
+_AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)"
 
 
 def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
@@ -191,10 +198,13 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
               f"(no group of nodes holds the model for less).{C.RESET}")
     print(f"    Needs ~{vram.total_gb:,.0f} GiB ({vram.weights_gb:,.0f} GiB weights); "
           f"~{opt.per_node_gb:,.0f} GiB per node of {inst.total_vram_gb:,} GiB")
+    if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
+        capacity = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
+        print(f"    {C.DIM}{context_summary(model.max_position, capacity, args.seq)}{C.RESET}")
     if inst.needs_capacity_block:
         print(f"    {C.YELLOW}{inst.name} usually comes through a Capacity Block: "
               f"./platformctl capacity {inst.name} --count {opt.nodes}{C.RESET}")
-    recipe = recipe_for(model.architecture or "")
+    recipe = recipe_for(model.architecture or "", model.model_id)
     if recipe is not None:
         print(f"    {C.YELLOW}The model's recipe ({recipe.source}) documents no multi-node layout: tensor "
               f"parallel x pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a "
