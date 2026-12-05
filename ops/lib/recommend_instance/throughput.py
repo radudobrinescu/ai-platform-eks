@@ -161,8 +161,14 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
         comm = model.num_layers * TP_LAYER_LATENCY_S[inst.has_nvlink]
         if moe and expert_parallel:
             comm += model.num_layers * EP_LAYER_LATENCY_S
+    # What every step reads besides the experts: from the active parameters when
+    # known (a checkpoint can hold parts no token reads, e.g. a vision tower or a
+    # draft layer), else everything that is not an expert.
+    non_expert = model.params - experts
+    if moe and model.active_params:
+        non_expert = max(0.0, model.active_params - experts * ratio)
     return StepProfile(
-        weights_s=(model.params - experts) * per_param / (bw * eff),
+        weights_s=non_expert * per_param / (bw * eff),
         experts_s=experts * per_param / (bw * eff * MOE_EXPERT_EFFICIENCY),
         active_ratio=ratio,
         kv_s_per_seq=kv_bytes(model, kv_q, max(1, context)) / (bw * eff) if bw else 0.0,

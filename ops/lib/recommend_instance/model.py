@@ -285,6 +285,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         has_remote_code=bool(cfg.get("auto_map")),
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
-        active_params=moe_facts.active_params if is_moe else 0,
+        active_params=int(arch.reconcile_active(moe_facts.active_params, arch.named_active_params(model_id)))
+        if is_moe else 0,
         expert_params=moe_facts.expert_params if is_moe else 0,
     )

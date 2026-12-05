@@ -17,6 +17,7 @@ attention over every layer, as before.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 _FULL = frozenset({"full_attention", "attention", "global_attention"})
@@ -117,3 +118,21 @@ def moe(cfg: dict, params: int) -> Moe:
     # norms, shared experts) where the config's sizes round above the total.
     expert_params = min(moe_layers * experts * matrices * hidden * inter, int(params * 0.98))
     return Moe(experts, active, expert_params, int(params - expert_params * (1 - active / experts)))
+
+
+_NAMED_ACTIVE = re.compile(r"\d+(?:\.\d+)?B-A(\d+(?:\.\d+)?)B(?:\b|-|$)", re.I)
+
+
+def named_active_params(model_id: str) -> float:
+    """Active parameters an MoE's name states ("...-35B-A3B" -> 3e9), else 0."""
+    m = _NAMED_ACTIVE.search(model_id.split("/")[-1])
+    return float(m.group(1)) * 1e9 if m else 0.0
+
+
+def reconcile_active(computed: float, named: float) -> float:
+    """The active parameters to size with: the config's figure, unless the name
+    states one and the config's is more than 1.5x that (parts of the checkpoint
+    the config does not describe, counted as read by every token)."""
+    if named and computed > 1.5 * named:
+        return named
+    return computed

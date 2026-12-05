@@ -145,7 +145,8 @@ class TestForced:
 class TestWeights:
     def test_a_group_off_gpu_large_that_downloads_is_warned_about_its_disk(self, new_model):
         _, out, _ = new_model(["--nodes", "4", "--instance-type", "g7e.48xlarge"], bf16_ergo())
-        assert "gpu_node_volume_size_gib" in out and "./platformctl cache-model Amazon-FMR/Ergo-bf16" in out
+        text = " ".join(out.split())        # warnings wrap at 100 columns
+        assert "gpu_node_volume_size_gib" in text and "./platformctl cache-model Amazon-FMR/Ergo-bf16" in text
 
     def test_a_group_on_gpu_large_stages_on_local_nvme(self, new_model):
         _, out, _ = new_model(["--nodes", "2", "--instance-type", "p6-b300.48xlarge"], bf16_ergo())
