@@ -10,6 +10,7 @@ spec:
   tensorParallelSize: 4
   dataParallelSize: 2   # from the model's recipe
   expertParallel: true   # from the model's recipe
+  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
   maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
   minVramPerGpuGiB: 112
   gpuNames: [h200]   # the GPU type of the recipe's layout; Karpenter picks the instance
@@ -17,7 +18,6 @@ spec:
   # maxNumSeqs: 64
   replicas: 1
   surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first
-  hfCacheSize: "671Gi"  # model weights are ~583 GiB — staged on the node's local NVMe (gpu-large pool)
   toolCallParser: ergo   # from the model's recipe — enables tool calling; remove for chat-only
   reasoningParser: ergo   # from the model's recipe
   extraArgs:   # raw vLLM flags appended to `vllm serve`
