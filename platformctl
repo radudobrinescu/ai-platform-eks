@@ -154,6 +154,54 @@ check_env_name_length() {
   die "env name '${env}' is too long: cluster '${cluster}' makes the node group prefix '${prefix}' ${#prefix} characters (EKS allows 37). Use at most ${max} characters for the env name."
 }
 
+# `up` builds the AWS side, then reaches the cluster's Kubernetes API from this
+# machine (Helm, kubectl). The public API endpoint answers only the CIDRs in
+# cluster_endpoint_public_access_cidrs, so an IP not in that list fails about 20
+# minutes in, as a timeout that does not name the cause. Check it up front.
+# PLATFORM_SKIP_IP_CHECK=1 skips it (e.g. a proxy whose egress IP differs).
+_public_ip() { curl -fsS --max-time 10 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]'; }
+
+# Prints "in", "out <cidrs>", or "none" (no list set) for IP $2 against the
+# cluster_endpoint_public_access_cidrs in tfvars file $1.
+_allowlist_verdict() {
+  python3 -I - "$1" "$2" <<'PY'
+import ipaddress, re, sys
+text = re.sub(r"(#|//).*", "", open(sys.argv[1], encoding="utf-8").read())
+m = re.search(r"^\s*cluster_endpoint_public_access_cidrs\s*=\s*\[(.*?)\]", text, flags=re.S | re.M)
+cidrs = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+nets = []
+for c in cidrs:
+    try:
+        nets.append(ipaddress.ip_network(c, strict=False))
+    except ValueError:
+        pass
+if not nets:
+    print("none")  # unset or placeholder: Terraform's plan-time check explains it
+else:
+    ip = ipaddress.ip_address(sys.argv[2])
+    print("in" if any(ip in n for n in nets) else "out " + ", ".join(cidrs))
+PY
+}
+
+check_api_allowlist() {
+  local env="$1" f ip verdict
+  f="${TF_DIR}/00.global/vars/${env}.tfvars"
+  [ "${PLATFORM_SKIP_IP_CHECK:-0}" = "1" ] && return 0
+  # A private endpoint is reached from inside the VPC; the allowlist does not apply.
+  sed 's/#.*//' "$f" | grep -qE '^[[:space:]]*private_eks_cluster[[:space:]]*=[[:space:]]*true' && return 0
+  command -v python3 >/dev/null 2>&1 || { warn "python3 not found; skipping the EKS API allowlist check"; return 0; }
+  ip="$(_public_ip || true)"
+  [ -n "$ip" ] || { warn "could not detect your public IP; skipping the EKS API allowlist check"; return 0; }
+  verdict="$(_allowlist_verdict "$f" "$ip")" || { warn "could not read cluster_endpoint_public_access_cidrs; skipping the EKS API allowlist check"; return 0; }
+  case "$verdict" in
+    out*) die "your public IP ${ip} is not in the EKS API allowlist of '${env}' (${verdict#out }).
+  Terraform would create the cluster, then time out reaching its Kubernetes API.
+  Fix, cluster already created:  ./platformctl allow-ip ${env} --keep   (then re-run up)
+  Fix, new environment:          add \"${ip}/32\" to cluster_endpoint_public_access_cidrs in ${f#"$REPO_ROOT"/}
+  (PLATFORM_SKIP_IP_CHECK=1 skips this check, e.g. behind a proxy with another egress IP.)" ;;
+  esac
+}
+
 # A fresh install records the release it was built from (see _release_marker_get),
 # so its first upgrade starts from the right one. Best-effort, and never over an
 # existing record: on an installed env only a completed `upgrade` moves it.
@@ -174,6 +222,7 @@ cmd_up() {
   local env; env=$(need_env "${1:-}" "up")
   # kubectl: the release record below, and every command after `up`, use it.
   need terraform; need aws; need make; need kubectl; require_tfvars "$env"; check_tfvars_filled "$env"; check_env_name_length "$env"; pin_region "$env"
+  check_api_allowlist "$env"
   log "Provisioning '${env}' — EKS + capabilities + Karpenter (takes a while)"
   # Explicit checks: when cmd_up is invoked in a `||` context
   # bash suppresses errexit inside the function, so a failed make would
