@@ -145,3 +145,15 @@ class TestRecommender:
         out = capsys.readouterr().out
         assert "gpu_node_volume_size_gib" not in out
         assert "gpu-large" in out and "local NVMe" in out
+
+
+def test_gpu_large_is_tried_after_gpu_inference():
+    """Karpenter tries NodePools by weight, then by name (later first): at
+    equal weight gpu-large came first and took models gpu-inference serves."""
+    kdir = Path(__file__).resolve().parents[1] / "terraform/30.eks/30.cluster/karpenter"
+
+    def weight(f, pool):
+        doc = (kdir / f).read_text(encoding="utf-8")
+        part = doc[doc.index(f"name: {pool}\nspec:"):]
+        return int(re.search(r"\n  weight: (\d+)", part).group(1))
+    assert weight("large-gpu.yaml", "gpu-large") < weight("gpu-inference.yaml", "gpu-inference")
