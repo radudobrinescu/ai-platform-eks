@@ -32,9 +32,11 @@ spec:
       shared:               "boolean | default=false"
       replicas:             "integer | default=1"
       # On an update, start the new pod before stopping the old one (true, the
-      # Kubernetes default), or stop the old one first (false). false is for a
-      # model that holds a whole GPU node: a surge would launch, and bill, a
-      # second one for the length of a load. new-model sets it for those.
+      # Kubernetes default), or stop the old one first (false: Recreate). false
+      # is for a model that holds a whole GPU node: a surge would launch, and
+      # bill, a second one for the length of a load. A rolling update without
+      # surge is not enough: its new pod is created while the old one still
+      # holds the GPUs, and Karpenter launches a node for it. new-model sets it.
       surgeOnUpdate:        "boolean | default=true"
       # Pin the exact EC2 instance type (e.g. "g6.2xlarge"). Empty (default) =
       # let Karpenter pick cheapest-fit from the gpu-inference NodePool. Set it
@@ -157,11 +159,10 @@ spec:
         spec:
           replicas: ${schema.spec.replicas}
           # The default (25% / 25%), or no surge: old pod down, then the new up.
-          strategy:
-            type: RollingUpdate
-            rollingUpdate:
-              maxSurge: '${schema.spec.surgeOnUpdate ? "25%" : "0%"}'
-              maxUnavailable: '${schema.spec.surgeOnUpdate ? "25%" : "100%"}'
+          # true: the Kubernetes defaults, as before. false: Recreate, new pods
+          # only once the old ones are gone. dyn(): one map per value (kro
+          # type-checks a map literal; proven on a probe RGD, 2026-12-06).
+          strategy: '${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}

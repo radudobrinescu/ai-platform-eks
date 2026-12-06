@@ -69,6 +69,12 @@ spec:
       # the router holds a request while the model starts (the router proxy
       # gives up on a held request after 1000s, hence the maximum).
       scaleToZeroAfterSeconds: "integer | default=600 minimum=60"
+      # On an update, start the new pod before stopping the old one (true, the
+      # Kubernetes default), or stop the old ones first (false: Recreate), for
+      # a model that holds a whole GPU node: otherwise an update launches, and
+      # bills, a second node for the length of a load. With several replicas
+      # running, false stops them all, then starts them. new-model sets it.
+      surgeOnUpdate:        "boolean | default=true"
       coldStartTimeoutSeconds: "integer | default=600 minimum=60 maximum=900"
       maxModelLen:          "integer | default=8192"
       minVramPerGpuGiB:     "integer | default=0"
@@ -156,6 +162,8 @@ spec:
             app.kubernetes.io/name: ${schema.metadata.name}
             ai-platform/serving-mode: llm-d
         spec:
+          # true: the Kubernetes defaults, as before. false: Recreate (see the field).
+          strategy: '${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
           # NOTE: replicas is intentionally NOT set — the KEDA ScaledObject/HPA
           # owns the replica count. Setting it here makes KRO reconcile it back
           # and fight the autoscaler. The Deployment starts with the Kubernetes
