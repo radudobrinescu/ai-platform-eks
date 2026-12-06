@@ -39,11 +39,23 @@ def wanted_cpu(gpus: int, dp: int = 1) -> int:
     return math.ceil(CORES_PER_BUSY_PROCESS * busy_processes(gpus, dp) / CPU_STEP) * CPU_STEP
 
 
-def worker_cpu(kind: str, gpus: int, dp: int = 1, vcpu: int | None = None) -> int | None:
+# Cores for a pod that has its whole node and streams 100 GiB or more of
+# weights from the S3 cache: the streamer's reads (16 clients per GPU process,
+# cache.STREAMER_CLIENTS) went ~27% faster with these (Ergo, 2026-12-06). The
+# node is the pod's alone, so the cores cost nothing extra.
+STREAMER_CPU = 64
+
+
+def worker_cpu(kind: str, gpus: int, dp: int = 1, vcpu: int | None = None, *,
+               streams_large: bool = False, whole_node: bool = True) -> int | None:
     """workerCpu to write for a pod of `gpus` GPUs on a node of `vcpu` vCPUs,
     or None when the kind's default is enough (nothing is written, so a model
-    that needs no more keeps the manifest it had)."""
+    that needs no more keeps the manifest it had). `streams_large`: the pod
+    streams a large model from the cache, which on a whole node gets
+    STREAMER_CPU."""
     want = wanted_cpu(gpus, dp)
+    if streams_large and whole_node:
+        want = max(want, STREAMER_CPU)
     if vcpu:
         want = min(want, pod_cpu_cap(vcpu))
     return want if want > KIND_DEFAULT_CPU.get(kind, 0) else None

@@ -17,7 +17,7 @@ import math
 import sys
 from dataclasses import dataclass
 
-from .cache import extra_env_lines
+from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
@@ -143,7 +143,9 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f'  workerMemory: "{worker_memory(vram, opt, args)}"',
     ]
     from .render import worker_cpu_line
-    cpu_line = worker_cpu_line("MultiNodeEndpoint", inst.num_gpus, 1, inst.vcpu, args)
+    streamed = bool(getattr(args, "stream_from_cache", False))
+    cpu_line = worker_cpu_line("MultiNodeEndpoint", inst.num_gpus, 1, inst.vcpu, args,
+                               streams_large=streamed and vram.weights_gb >= STREAM_ADVICE_MIN_GIB)
     if cpu_line:
         lines.append(cpu_line)
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
@@ -178,7 +180,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout, inst.gpu))
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout, inst.gpu),
+                             streamed=streamed, pod_weights_gb=vram.weights_gb / opt.nodes)
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
 
