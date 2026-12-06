@@ -63,7 +63,7 @@ class TestCatalog:
         # EC2 DescribeInstanceTypes, 2026-12-03.
         ("g6.8xlarge", 1), ("g6.12xlarge", 1), ("g6e.48xlarge", 4), ("p4de.24xlarge", 4), ("p5.48xlarge", 32),
         ("p5en.48xlarge", 16), ("p5e.48xlarge", 32), ("p6-b200.48xlarge", 8), ("p6-b300.48xlarge", 16),
-        ("g6.xlarge", 0), ("g6e.4xlarge", 0),
+        ("g6e.8xlarge", 1), ("g6.xlarge", 0), ("g6e.4xlarge", 0),
     ])
     def test_efa_interfaces_per_type(self, name, efa):
         inst = next(i for i in catalog.INSTANCES if i.name == name)

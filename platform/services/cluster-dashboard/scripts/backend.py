@@ -98,8 +98,10 @@ def main() -> int:
         import yaml
         yaml_load = yaml.safe_load
     boto3_client = pricing.client_factory(settings.pricing_endpoint_region) if found.has("boto3") else None
+    ec2_client = pricing.ec2_client_factory() if found.has("boto3") else None
 
     app = App(settings, found, kube=kube, kube_error=kube_error, yaml_load=yaml_load, boto3_client=boto3_client,
+              ec2_client=ec2_client,
               remediator_job=lambda inv_id: build_remediator_job(inv_id, settings))
     app.start()
     log.info("startup", extra={"port": settings.port, "degraded": found.degraded(),

@@ -15,6 +15,7 @@ from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .decision import print_decision
+from . import cpu
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
                       recipe_extra_args,
@@ -888,6 +889,26 @@ def _valid_parser_name(value: str, flag: str) -> str:
     return value
 
 
+def worker_cpu_line(kind: str, gpus: int, dp: int, vcpu: int | None, args) -> str | None:
+    """The manifest's workerCpu line: --worker-cpu, else cpu.worker_cpu (None:
+    the kind's default is enough, nothing is written)."""
+    override = getattr(args, "worker_cpu", None)
+    if override:
+        return f'  workerCpu: "{_valid_cpu(override)}"   # set via --worker-cpu'
+    cores = cpu.worker_cpu(kind, gpus, dp, vcpu)
+    return f'  workerCpu: "{cores}"   # {cpu.explain(gpus, dp)}' if cores else None
+
+
+_CPU_RE = re.compile(r"^(\d+(\.\d+)?|\d+m)$")
+
+
+def _valid_cpu(value: str) -> str:
+    v = str(value).strip()
+    if not _CPU_RE.match(v) or v in ("0", "0m"):
+        sys.exit(f"error: invalid --worker-cpu value {value!r} (expected cores like 48, 7.5 or 500m).")
+    return v
+
+
 # workerMemory / other Kubernetes quantities (e.g. 120Gi, 56Gi, 8G). Validated
 # before interpolation into the manifest.
 _QUANTITY_RE = re.compile(r"^\d+(\.\d+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$")
@@ -1061,6 +1082,10 @@ def build_endpoint_yaml(
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
     else:
         lines.append(f'  workerMemory: "{worker_mem_gib}Gi"')
+    cpu_line = worker_cpu_line(kind, best.total_gpus, layout.dp if layout else 1,
+                               inst.vcpu if inst is not None else None, args)
+    if cpu_line:
+        lines.append(cpu_line)
 
     if is_disagg:
         # Disaggregated scale tier: prefill (compute-bound) and decode (KV-cache/

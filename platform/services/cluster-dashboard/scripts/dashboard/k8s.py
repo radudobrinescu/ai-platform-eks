@@ -21,6 +21,10 @@ log = logging.getLogger("dashboard.k8s")
 WATCH_TIMEOUT = 300          # server-side watch timeout (s)
 REQUEST_TIMEOUT = 5          # connect and read timeout for plain requests (s)
 NOT_INSTALLED_RETRY = 300    # relist interval when a CRD is absent (s)
+# A LeaderWorkerSet pod's group, and its place in it (0 = the leader).
+LWS_GROUP_LABEL = "leaderworkerset.sigs.k8s.io/group-index"
+LWS_WORKER_LABEL = "leaderworkerset.sigs.k8s.io/worker-index"
+LWS_LABELS = (LWS_GROUP_LABEL, LWS_WORKER_LABEL)
 
 
 class ApiError(Exception):
@@ -120,10 +124,13 @@ def project_node(o: dict) -> dict:
 
 
 def project_pod(o: dict, label_keys: tuple[str, ...] = ("app",)) -> dict:
-    """Pods keep only the labels in `label_keys` (used to find DCGM exporters)."""
+    """Pods keep only the labels in `label_keys` (used to find DCGM exporters)
+    and a LeaderWorkerSet's group and worker index (a multi-node model's place
+    of each pod in its group)."""
     spec, st = o.get("spec", {}) or {}, o.get("status", {}) or {}
     labels = ((o.get("metadata") or {}).get("labels") or {})
-    return {"metadata": dict(_meta(o), labels={k: v for k, v in labels.items() if k in label_keys}),
+    keep = set(label_keys) | set(LWS_LABELS)
+    return {"metadata": dict(_meta(o), labels={k: v for k, v in labels.items() if k in keep}),
             "spec": {"nodeName": spec.get("nodeName", ""),
                      "containers": [{"name": c.get("name"),
                                      "resources": {"requests": {k: v for k, v in

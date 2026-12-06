@@ -71,7 +71,7 @@ def cache_specs(s: Settings) -> list[tuple]:
 
 class App:
     def __init__(self, settings: Settings, deps: Deps, *, kube: KubeClient | None = None, kube_error: str | None = None,
-                 remediator_job=None, yaml_load=None, boto3_client=None, clock=time.time):
+                 remediator_job=None, yaml_load=None, boto3_client=None, ec2_client=None, clock=time.time):
         self.s, self.deps, self.kube, self._clock = settings, deps, kube, clock
         # Why there is no Kubernetes client (package missing, or no in-cluster config).
         self.kube_error = kube_error or ("dependency missing: kubernetes" if kube is None else None)
@@ -102,6 +102,10 @@ class App:
         if boto3_client is not None:
             from dashboard.pricing import LivePrices
             self._live_prices = LivePrices(boto3_client)
+        self._spot_prices = None
+        if ec2_client is not None:
+            from dashboard.pricing import SpotPrices
+            self._spot_prices = SpotPrices(ec2_client)
         self.sources = self._polled_sources()
         self.scheduler = Scheduler(self.sources, clock)
 
@@ -218,11 +222,27 @@ class App:
         failed = self._live_prices.refresh(region, instances)
         prices = self._live_prices.get(region)
         self.set_input("live_prices", {region: prices})
+        spot, spot_error = self._refresh_spot(region, nodes)
+        # A type with no On-Demand price whose nodes all have a Spot price
+        # (p5e in eu-north-1) is priced, not a problem.
+        no_spot = {n["instance"] for n in nodes if f'{n["instance"]}/{n.get("zone", "")}' not in spot}
+        failed = [i for i in failed if i in no_spot]
         # Not reached before the run's time budget was used up (see LivePrices).
-        waiting = [i for i in instances if i not in prices and i not in failed] if region else []
+        waiting = [i for i in instances if i not in prices and i not in failed and i in no_spot] if region else []
         problems = [f"{what}: {', '.join(names)}"
                     for what, names in (("no live price for", failed), ("not looked up yet", waiting)) if names]
-        return "; ".join(problems) or None
+        return "; ".join(problems + ([spot_error] if spot_error else [])) or None
+
+    def _refresh_spot(self, region: str, nodes: list[dict]) -> tuple[dict, str | None]:
+        """Spot prices for the region's Spot nodes ({} without an EC2 client),
+        and the error of the refresh, if any."""
+        if self._spot_prices is None:
+            return {}, None
+        spot_types = tuple(sorted({n["instance"] for n in nodes if n.get("capacity") == "spot"}))
+        error = self._spot_prices.refresh(region, spot_types)
+        spot = self._spot_prices.get(region)
+        self.set_input("spot_prices", {region: spot})
+        return spot, error
 
     def _run_approvals(self):
         self.set_input("approvals", (True, self.approvals.pending_count()))

@@ -69,7 +69,12 @@ kind: NodePool
 metadata:
   name: gpu-large
 spec:
-  weight: 50
+  # Below gpu-inference (50): a model that fits a gpu-inference type gets one,
+  # and only a model that needs p5/p6 lands here. At equal weight Karpenter
+  # tries pools by name, later first, so gpu-large came before gpu-inference
+  # and took the first type that fit (Qwen4-35B on a p5e instead of the
+  # B200 its manifest allowed; Stockholm, 2026-12-05).
+  weight: 10
   template:
     metadata:
       labels:

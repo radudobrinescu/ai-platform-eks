@@ -133,6 +133,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "request/limit), e.g. 120Gi. The auto value (~weights+4Gi) can "
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
+    p.add_argument("--worker-cpu", default=None, metavar="CORES",
+                   help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
+                        "Default: 2 cores per busy vLLM process (one per GPU, one per "
+                        "data-parallel rank, the front end), when that is more than the "
+                        "serving kind's default, at most what the node gives one pod.")
     p.add_argument("--vllm-image", default=None, metavar="IMAGE",
                    help="This model's vLLM serving image (written as `image` in the manifest), "
                         "e.g. a vendor build for an architecture no vLLM release supports yet. "
@@ -402,7 +407,10 @@ def main(argv: list[str] | None = None) -> int:
     # Only what the region offers is recommended (None: unknown, nothing left out).
     offered = resolve_offerings(args.region, args.refresh_prices, args.verbose)
     set_region_offerings(offered)
-    if args.instance_type and offered is not None and args.instance_type not in offered:
+    # The region list covers catalog types only: a type outside the catalog is
+    # reported as such below, not as missing from the region.
+    in_catalog = any(i.name == args.instance_type for i in INSTANCES)
+    if args.instance_type and in_catalog and offered is not None and args.instance_type not in offered:
         sys.exit(f"error: --instance-type {args.instance_type} is not offered in {args.region} "
                  f"(EC2 DescribeInstanceTypeOfferings). Pick a type the region offers, or another region "
                  f"(--region, or the environment's region in its tfvars).")

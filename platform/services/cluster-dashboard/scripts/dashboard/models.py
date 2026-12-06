@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from dashboard.cost import model_cost, tok_per_dollar
+from dashboard.k8s import LWS_GROUP_LABEL, LWS_WORKER_LABEL
 
 # Serving kinds: kro.run/v1alpha1 in the `inference` namespace.
 SERVING_KINDS = (
@@ -137,6 +138,19 @@ def apply_usage(nodes: list[dict], usage_items: list[dict] | None) -> None:
         n["memUsedMi"] = usage.get(n["name"], {}).get("memUsedMi")
 
 
+def _group_fields(p: dict) -> dict:
+    """For a multi-node model's pod (a LeaderWorkerSet's), its place in the
+    group, `group` {index, worker} (worker 0 = the leader), and `ready` (every
+    container ready). Nothing for other pods, so their records are unchanged."""
+    labels = (p.get("metadata", {}) or {}).get("labels", {}) or {}
+    if LWS_GROUP_LABEL not in labels:
+        return {}
+    cstats = (p.get("status", {}) or {}).get("containerStatuses", []) or []
+    return {"group": {"index": _int_or(labels.get(LWS_GROUP_LABEL), 0),
+                      "worker": _int_or(labels.get(LWS_WORKER_LABEL), 0)},
+            "ready": bool(cstats) and all(c.get("ready") for c in cstats)}
+
+
 def pod_records(items: list[dict]) -> list[dict]:
     """Running and Pending pods with their summed requests."""
     out = []
@@ -147,6 +161,7 @@ def pod_records(items: list[dict]) -> list[dict]:
         reqs = [(c.get("resources", {}) or {}).get("requests", {}) or {}
                 for c in (p.get("spec", {}) or {}).get("containers", []) or []]
         out.append({
+            **_group_fields(p),
             "name": p["metadata"]["name"],
             "namespace": p["metadata"]["namespace"],
             "node": (p.get("spec", {}) or {}).get("nodeName", ""),
@@ -188,7 +203,7 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
     pp = int(spec.get("pipelineParallelSize", 1) or 1)
     if tp == 0:
         tp = gpu_count if pp == 1 else 1
-    nodes = None
+    nodes = efa = None
     if mode == "multi-node":
         # gpuCount is per node; a group spans `nodes` of them. Tensor parallel
         # defaults to a node's GPUs, pipeline parallel to the node count.
@@ -196,6 +211,7 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
         tp = _int_or(spec.get("tensorParallelSize"), 0) or gpu_count
         pp = _int_or(spec.get("pipelineParallelSize"), 0) or nodes
         gpu_count *= nodes
+        efa = _int_or(spec.get("efaPerNode"), 0)
     prefill_n = decode_n = min_replicas = cold_start = None
     scaled_to_zero = False
     if mode == "llm-d-disagg":
@@ -226,6 +242,7 @@ def normalize_endpoint(ep: dict, mode: str) -> dict:
     return {
         "name": ep["metadata"]["name"], "model": spec.get("model", ""), "mode": mode,
         "shared": bool(spec.get("shared", False)), "gpuCount": gpu_count, "tp": tp, "pp": pp, "nodes": nodes,
+        "efaPerNode": efa,
         "replicas": replicas, "availableReplicas": avail, "minReplicas": min_replicas, "ready": ready,
         "scaledToZero": scaled_to_zero, "coldStartSec": cold_start,
         # `modelStatus` is kept for the current UI; `status` is the same value.
@@ -338,6 +355,21 @@ def gpu_label(ep: dict) -> str:
     return f'{ep["gpuCount"]}×GPU'
 
 
+def group_record(ep: dict, pods: list[dict]) -> dict:
+    """A multi-node model's group as the UI shows it: nodes per group, EFA
+    devices per node (0 = NCCL over TCP), how many of its pods are ready, and
+    its pods (`members`) in group order, leader first; `node` is "" for a pod
+    still waiting for its node."""
+    members = sorted(
+        ({"pod": p["name"], "node": p.get("node", ""), "index": p["group"]["index"],
+          "worker": p["group"]["worker"], "ready": p.get("ready", False)}
+         for p in pods if p.get("group") and p.get("namespace") == "inference"
+         and p["name"].startswith(ep["name"] + "-mn-")),
+        key=lambda m: (m["index"], m["worker"]))
+    return {"nodes": ep["nodes"], "efaPerNode": ep.get("efaPerNode") or 0,
+            "ready": sum(1 for m in members if m["ready"]), "members": members}
+
+
 def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
                  pods: list[dict], nodes: list[dict], now: float | None = None) -> list[dict]:
     """One record per served model (self-hosted and Bedrock) with traffic,
@@ -354,7 +386,8 @@ def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
             "router": ep.get("routerHealth", ""), "costHr": model_cost(ep["name"], pods, by_node),
             "reconcileError": ep.get("reconcileError", ""),
             "prefillReplicas": ep.get("prefillReplicas"), "decodeReplicas": ep.get("decodeReplicas"),
-            "created": ep.get("created")})
+            "created": ep.get("created"),
+            **({"group": group_record(ep, pods)} if ep.get("nodes") else {})})
     for b in bedrock:
         models.append({"name": b["name"], "model": b["model"], "tier": "bedrock",
                        "status": "running", "gpu": "—", "replicas": None, "availableReplicas": None,
@@ -366,7 +399,10 @@ def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
         m["rpm"] = pm["rpm"] if pm else 0
         m["p50"] = pm["p50"] if pm else None
         m["p95"] = pm["p95"] if pm else None
-        m["tps"] = pm["tps"] if pm else 0
+        m["tps"] = pm["tps"] if pm else 0            # generated tokens/s
+        m["inTps"] = pm.get("inTps", 0) if pm else 0  # input tokens/s
+        m["ttftP50"] = pm.get("ttftP50") if pm else None
+        m["ttftP95"] = pm.get("ttftP95") if pm else None
         m["errPct"] = pm["errPct"] if pm else 0
         if pm and m["tier"] == "bedrock":
             m["costHr"] = round(pm["spendHr"], 2)
@@ -622,10 +658,17 @@ def provisioning_warnings(nodeclaim_events: list[dict]) -> list[dict]:
 
 def deploy_pod(name: str, pods: list[dict]) -> dict | None:
     """The pod the diagnostics show for self-hosted model `name`: its newest
-    GPU pod, else its newest pod. The transient LiteLLM register Job pod is
-    never it."""
+    GPU pod, else its newest pod; for a multi-node model, a pod of its group
+    still waiting for a node, else the group's leader. The transient LiteLLM
+    register Job pod is never it."""
     cand = [p for p in pods if p.get("namespace") == "inference"
             and p["name"].startswith(name + "-") and "-register" not in p["name"]]
+    group = [p for p in cand if p.get("group")]
+    if group:
+        # A multi-node model: a pod still waiting for its node (the capacity
+        # warning is its own), else the leader, whose log shows the load.
+        return max(group, key=lambda p: (p.get("phase") == "Pending", p["group"]["worker"] == 0,
+                                         p.get("created", "")))
     return max(cand, key=lambda p: ((p.get("gpu", 0) or 0) > 0, p.get("created", "")), default=None)
 
 
