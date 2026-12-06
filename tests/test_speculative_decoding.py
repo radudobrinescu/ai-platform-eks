@@ -1,0 +1,142 @@
+"""new-model applies a recipe's speculative decoding where it pays.
+
+Ergo's recipe documents DSpark speculative decoding for every GPU type it
+covers: a 3.24B draft model (6.5 GB) proposes 8 tokens, Ergo checks them in
+one step and keeps the ones it would have produced (the output does not
+change). new-model left it out, its draft not being in the sizing. Measured on
+Ergo, 8 x H200, 32 cores (Stockholm, 2026-12-06), per user, direct:
+
+    users        1      8     32     64
+    without   56.1   49.7   35.9   28.9
+    with      85.7   59.8   36.4   23.8
+
+about 2 of every 8 drafted tokens accepted. A gain for one or a few users, a
+loss from about 32 up (verifying 8 drafted tokens per request is compute the
+batch already uses). So new-model turns it on up to SPECULATIVE_MAX_USERS
+(--speculative on|off overrides), counts the draft's weights in the GPU
+memory, and shows the measured gain in the speed it estimates.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from recommend_instance import catalog, cli, recipes, speculative, vllm_recipes
+from test_recommender_flags_honoured import _manifest, ergo, llama
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "vllm_recipes"
+STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
+DSPARK = ('{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,'
+          '"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}')
+
+
+@pytest.fixture
+def new_model(monkeypatch, capsys):
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("PLATFORM_MODEL_CACHE_BUCKET", raising=False)
+
+    def run(argv, spec):
+        monkeypatch.setattr(cli, "fetch_model", lambda _id, _t: spec)
+        monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
+        monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
+        try:
+            code = cli.main([spec.model_id, *argv])
+        except SystemExit as e:
+            out, err = capsys.readouterr()
+            return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    return run
+
+
+def speed(out: str) -> float:
+    line = next(ln for ln in out.splitlines() if "Speed" in ln and "tok/s" in ln)
+    return float(line.split("~", 1)[1].split()[0])
+
+
+class TestRule:
+    @pytest.mark.parametrize("users, gain", [(1, 1.53), (8, 1.20), (32, 1.01), (64, 0.82)])
+    def test_the_measured_gain(self, users, gain):
+        assert speculative.speedup(users) == pytest.approx(gain, abs=0.01)
+
+    def test_between_and_beyond_the_measurements(self):
+        assert speculative.speedup(1) > speculative.speedup(4) > speculative.speedup(8)
+        assert speculative.speedup(512) == pytest.approx(0.82, abs=0.01)
+
+    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 16, True), ("auto", 17, False),
+                                                 ("on", 64, True), ("off", 1, False)])
+    def test_when_it_is_used(self, mode, users, on):
+        assert speculative.enabled(recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo"), mode, users) is on
+
+    def test_a_recipe_without_it(self):
+        assert speculative.enabled(None, "on", 1) is False
+
+
+class TestRecipes:
+    def test_ergos_built_in_recipe(self):
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        assert r.speculative == ("--speculative-config", DSPARK, "--draft-kv-pool")
+        assert r.draft_gib == pytest.approx(6.5e9 / 2**30, rel=0.01)
+
+    def test_from_the_site(self):
+        doc = json.loads((FIXTURES / "Amazon-FMR__Ergo.json").read_text(encoding="utf-8"))
+        r = vllm_recipes.from_json(doc, "Amazon-FMR/Ergo")
+        assert r.speculative[0] == "--speculative-config" and "--draft-kv-pool" in r.speculative
+        assert speculative.draft_model(r.speculative) == "Amazon-FMR/Ergo-dspark"
+        everything = r.extra_args + tuple(a for v in r.gpu_args.values() for a in v)
+        assert "--speculative-config" not in everything, "only through the rule, never always"
+
+    @pytest.mark.parametrize("bad", ["not json", '{"model": "a/b"}', '{"method": "x", "model": "../../etc"}',
+                                     '["a"]', '{"method": "x", "k": "$(rm -rf /)"}'])
+    def test_a_malformed_speculative_config_is_refused(self, bad):
+        with pytest.raises(ValueError):
+            speculative.checked(("--speculative-config", bad))
+
+
+    def test_mtp_needs_no_draft_model(self):
+        doc = json.loads((FIXTURES / "Qwen__Qwen4-35B-A3B.json").read_text(encoding="utf-8"))
+        r = vllm_recipes.from_json(doc, "Qwen/Qwen4-35B-A3B")
+        assert '"method":"mtp"' in r.speculative[1] and speculative.draft_model(r.speculative) == ""
+
+
+class TestManifest:
+    def test_one_user_gets_it(self, new_model):
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge"], ergo())
+        assert code == 0, out + err
+        args = _manifest(out)["spec"]["extraArgs"]
+        assert args[args.index("--speculative-config") + 1] == DSPARK and "--draft-kv-pool" in args
+
+    def test_many_users_do_not(self, new_model):
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "64"], ergo())
+        assert code == 0, out + err
+        assert "--speculative-config" not in _manifest(out)["spec"].get("extraArgs", [])
+        assert "speculative decoding" in " ".join(out.split()).lower()
+
+    @pytest.mark.parametrize("mode, present", [("off", False), ("on", True)])
+    def test_the_flag_overrides(self, new_model, mode, present):
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "64", "--speculative", mode]
+                                   if mode == "on" else ["--instance-type", "p5en.48xlarge", "--speculative", mode],
+                                   ergo())
+        assert code == 0, out + err
+        assert ("--speculative-config" in _manifest(out)["spec"].get("extraArgs", [])) is present
+
+    def test_the_speed_shows_the_gain(self, new_model):
+        _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
+        _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
+        assert speed(on) / speed(off) == pytest.approx(1.53, rel=0.05)
+
+    def test_a_model_without_a_draft_is_unchanged(self, new_model):
+        code, out, err = new_model([], llama(8e9))
+        assert code == 0, out + err
+        assert "--speculative-config" not in _manifest(out)["spec"].get("extraArgs", [])
+
+
+def test_the_draft_counts_in_the_gpu_memory():
+    from recommend_instance.vram import estimate_vram
+    m = ergo()
+    base = estimate_vram(m, "mxfp4", "fp16", 8192, 1, 1)
+    with_draft = speculative.with_draft(base, 6.05)
+    assert with_draft.total_gb == pytest.approx(base.total_gb + 6.05)   # GiB, as the estimate
