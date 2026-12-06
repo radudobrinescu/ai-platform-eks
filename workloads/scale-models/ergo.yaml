@@ -15,6 +15,7 @@ spec:
   minVramPerGpuGiB: 112
   gpuNames: [h200]   # the GPU type of the recipe's layout; Karpenter picks the instance
   workerMemory: "588Gi"
+  workerCpu: "32"   # test: 8 GPU workers + 2 engine cores + front end; the 8-core default throttled 38% of periods
   minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start
   scaleToZeroAfterSeconds: 600   # idle time before the last replica stops
   coldStartTimeoutSeconds: 900   # how long a request waits for the model to start (expected cold start ~19 min)
