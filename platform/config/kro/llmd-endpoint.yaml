@@ -33,7 +33,10 @@
 # (`platformctl new-model --min-replicas 0` sets scaleToZeroAfterSeconds to at
 # least the model's expected cold start for this reason). So
 # `ready: True` with `scaledToZero: true` says the model is idle at zero; it
-# does not prove the model has ever loaded.
+# does not prove the model has ever loaded. Likewise an update of a model that
+# has had no request for `scaleToZeroAfterSeconds`: KEDA may stop the
+# restarted replica while it loads (loading is not a request), and the update
+# then takes effect on the model's next request.
 #
 # Prereqs (shipped by default via the `inference-gateway` platform app — no
 # toggle): GIE CRDs installed + the ghcr.io/llm-d/charts OCI Helm repo registered
