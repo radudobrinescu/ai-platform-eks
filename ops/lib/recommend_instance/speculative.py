@@ -2,18 +2,18 @@
 
 A recipe can document a draft model (`--speculative-config`): the draft
 proposes several tokens, the model checks them in one step and keeps the ones
-it would have produced, so the output does not change. It pays while the GPUs
-have compute to spare, with few requests running, and costs throughput once
-the batch keeps them busy. Measured on Ergo with its DSpark draft, 8 x H200,
-per user (Stockholm, 2026-12-06):
+it would have produced, so the output does not change. It pays most while the
+GPUs have compute to spare, with few requests running. Measured on Ergo with
+its DSpark draft, 8 x H200, 12 cores, no other traffic, per user (Stockholm,
+2026-12-06):
 
     users        1      8     32     64
-    without   56.1   49.7   35.9   28.9
-    with      85.7   59.8   36.4   23.8
+    without   56.6   49.4   35.9   28.6
+    with     122.7   75.9   45.4   31.7
 
-So it is used up to SPECULATIVE_MAX_USERS, unless --speculative says
-otherwise; the draft's weights count in the GPU memory; and the estimated
-speed carries the measured gain.
+A gain at every load measured. So it is used up to SPECULATIVE_MAX_USERS, the
+measured range, unless --speculative says otherwise; the draft's weights count
+in the GPU memory; and the estimated speed carries the measured gain.
 """
 from __future__ import annotations
 
@@ -23,10 +23,10 @@ import math
 import re
 
 SPECULATIVE_FLAG = "--speculative-config"
-# Up to this many concurrent users the measured gain is clear (+20% at 8).
-SPECULATIVE_MAX_USERS = 16
+# The measured range (still +11% at 64 users); beyond it, not measured.
+SPECULATIVE_MAX_USERS = 64
 # (users, speed with / without), measured on Ergo + DSpark, 8 x H200.
-MEASURED_SPEEDUP = ((1, 1.53), (8, 1.20), (32, 1.01), (64, 0.82))
+MEASURED_SPEEDUP = ((1, 2.17), (8, 1.54), (32, 1.26), (64, 1.11))
 MODES = ("auto", "on", "off")
 _HF_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _WORD = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
@@ -94,5 +94,6 @@ def note(mode: str, users: int, on: bool) -> str:
                 f"change). A separate draft model is downloaded from Hugging Face when the model starts.")
     if mode == "off":
         return "speculative decoding from the recipe: off (--speculative off)."
-    return (f"speculative decoding from the recipe: off at {users:,} users, where it costs throughput "
-            f"(measured on Ergo: {speedup(users):.2f}x); --speculative on to use it anyway.")
+    return (f"speculative decoding from the recipe: off at {users:,} users, beyond the "
+            f"{SPECULATIVE_MAX_USERS} measured (on Ergo, still {speedup(SPECULATIVE_MAX_USERS):.2f}x there); "
+            f"--speculative on to use it.")
