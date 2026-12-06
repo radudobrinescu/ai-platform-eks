@@ -1136,6 +1136,11 @@ def build_endpoint_yaml(
         else:
             lines.append(f"  minReplicas: {floor}")
         lines.append(f"  maxReplicas: {peak}")
+        # As VLLMEndpoint (below): a whole node or large weights, one replica
+        # or none normally running, an update stops the old pod first.
+        whole_node = inst is not None and inst.num_gpus >= 8 and best.total_gpus == inst.num_gpus
+        if is_llmd and floor <= 1 and (whole_node or vram.weights_gb >= STREAM_ADVICE_MIN_GIB):
+            lines.append("  surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first")
         lines.append("  targetInflight: 16   # requests in flight per replica before KEDA adds one")
         lines.append(f"  routingProfile: {profile}   # EPP KV/prefix/load-aware weights for this workload")
     elif kind == "VLLMEndpoint":
