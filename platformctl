@@ -565,7 +565,9 @@ _terminate_karpenter_orphans() {
 # clear anyway. Returns 0 when done, 1 on stall or cap; sets _WAIT_STATE to the
 # last signature and _WAIT_SECONDS to the time waited.
 _wait_progress() {
-  local probe="$1" cap="$2" stall="$3" interval="$4" waited=0 last="" since=0 cur
+  # Seconds are wall-clock (bash's SECONDS), not the sleeps: a round's probe
+  # can take longer than its sleep (an EKS token and a kubectl per node).
+  local probe="$1" cap="$2" stall="$3" interval="$4" waited=0 last="" since=0 cur t0=$SECONDS
   _WAIT_STATE="" _WAIT_SECONDS=0
   while :; do
     cur="$("$probe" 2>/dev/null)" || cur="?"
@@ -575,7 +577,7 @@ _wait_progress() {
     elif [ $((waited - since)) -ge "$stall" ]; then _WAIT_SECONDS=$waited; return 1; fi
     if [ "$waited" -ge "$cap" ]; then _WAIT_SECONDS=$waited; return 1; fi
     sleep "$interval"
-    waited=$((waited + interval))
+    waited=$((SECONDS - t0))
   done
 }
 
@@ -655,14 +657,14 @@ _drain_karpenter_nodes() {
 # True once no Karpenter NodeClaims remain; false after <timeout> seconds. An
 # unreadable list counts as "not yet".
 _karpenter_nodeclaims_gone() {
-  local env="$1" timeout="$2" interval="$3" waited=0 out
+  local env="$1" timeout="$2" interval="$3" waited=0 out t0=$SECONDS
   while :; do
     if out="$(kubectl --context "$env" --request-timeout=20s get nodeclaims.karpenter.sh -o name 2>/dev/null)" && [ -z "$out" ]; then
       return 0
     fi
     [ "$waited" -ge "$timeout" ] && return 1
     sleep "$interval"
-    waited=$((waited + interval))
+    waited=$((SECONDS - t0))      # wall-clock, see _wait_progress
   done
 }
 

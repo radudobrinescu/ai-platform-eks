@@ -44,7 +44,8 @@ def bullets(lines: list[str], C: type, tone: str = "") -> list[str]:
 def gpus_text(opt, need_gb: float) -> str:
     inst, n = opt.instance, opt.total_gpus
     if opt.dp_degree > 1:
-        split = (f"{opt.dp_degree} copies of the model, each on {opt.tp_degree} GPUs "
+        # Engines, not copies: with expert parallelism they share the experts.
+        split = (f"{opt.dp_degree} engines of {n // opt.dp_degree} GPUs each "
                  f"(data x tensor parallel)")
     elif opt.pp_degree > 1:
         split = (f"the model split across {n} GPUs: {opt.tp_degree} per stage x {opt.pp_degree} stages "
