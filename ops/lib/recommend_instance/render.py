@@ -1019,6 +1019,12 @@ def build_endpoint_yaml(
         min_vram_gib = max(1, math.ceil(best.per_gpu_need_gb * TIME_SLICE_REPLICAS * 1.10))
     else:
         min_vram_gib = max(1, math.ceil(best.per_gpu_need_gb * 1.15))
+    # The floor must let the GPU chosen: its margin (15%) is wider than the fit
+    # check's (10%), so a model near the limit got a floor above its own GPU
+    # (gpt-oss-120b: 83 GiB on an 80 GB H100, never scheduled; 2026-12-06).
+    chosen = getattr(best, "instance", None)
+    if chosen is not None:
+        min_vram_gib = min(min_vram_gib, int(chosen.vram_gb))
     worker_mem_gib = max(8, math.ceil(vram.weights_gb + 4))
 
     # Replica sizing — same math for every kind.

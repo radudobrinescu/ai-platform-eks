@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
                         f"{speculative.SPECULATIVE_MAX_USERS} users, the range it was measured in; on / off always / never.")
     p.add_argument("--worker-cpu", default=None, metavar="CORES",
                    help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
-                        "Default: 2 cores per busy vLLM process (one per GPU, one per "
+                        "Default: a core per busy vLLM process (one per GPU, one per "
                         "data-parallel rank, the front end), when that is more than the "
                         "serving kind's default, at most what the node gives one pod.")
     p.add_argument("--vllm-image", default=None, metavar="IMAGE",

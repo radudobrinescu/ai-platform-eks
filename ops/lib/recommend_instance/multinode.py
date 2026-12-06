@@ -137,7 +137,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
         f"  maxModelLen: {getattr(args, 'max_model_len', None) or args.seq}"
         + (_AUTO_COMMENT if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN else ""),
-        f"  minVramPerGpuGiB: {max(1, math.ceil(per_gpu * 1.15))}",
+        f"  minVramPerGpuGiB: {min(int(inst.vram_gb), max(1, math.ceil(per_gpu * 1.15)))}",   # never above the chosen GPU
         *([f"  gpuNames: [{gpu_name(inst.gpu)}]   # a GPU type the model's recipe documents"]
           if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()) else []),
         f'  workerMemory: "{worker_memory(vram, opt, args)}"',
