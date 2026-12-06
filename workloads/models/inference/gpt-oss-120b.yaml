@@ -1,0 +1,15 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: gpt-oss-120b
+  namespace: inference
+spec:
+  model: "openai/gpt-oss-120b"
+  gpuCount: 1
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 80
+  workerMemory: "65Gi"
+  instanceType: p5.4xlarge   # pinned via --instance-type
+  # maxNumSeqs: 64
+  replicas: 1
+  toolCallParser: openai   # from the model's recipe — enables tool calling; remove for chat-only
