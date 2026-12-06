@@ -80,6 +80,11 @@ def _users_capacity(opt, vram, args, floor: float) -> int:
     return cap
 
 
+def _band() -> str:
+    from .throughput import SPEED_UNCERTAINTY
+    return f"estimated, ±{SPEED_UNCERTAINTY:.0%}"
+
+
 def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) -> None:
     """The headline and the five rows."""
     fleet = scaling[0] if scaling and args.target_users is not None else None
@@ -106,7 +111,7 @@ def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) 
         target = (f"target {args.target_tok_s:.0f}" if args.target_tok_s > 0
                   else f"at least {MIN_USABLE_TOK_S:.0f}, a usable speed")
         rows += _row("Speed", f"~{fleet.estimated_tok_s_per_user:.0f} tok/s per user with {fleet.target_users:,} "
-                              f"users ({target})", C)
+                              f"users ({target}; {_band()})", C)
         rows += _row("Users", f"{fleet.target_users:,} asked · {fleet.replicas} × {fleet.effective_capacity} = "
                               f"{fleet.replicas * fleet.effective_capacity:,} at that speed", C)
     else:
@@ -114,7 +119,7 @@ def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) 
         users = max(1, args.users)
         speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step or opt.moe)
         who = "for one user" if users == 1 else f"per user with {users:,} users"
-        rows += _row("Speed", f"~{speed:.0f} tok/s {who}", C)
+        rows += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
         cap = _users_capacity(opt, vram, args, floor or MIN_USABLE_TOK_S)
         rows += _row("Users", f"{users:,} asked · up to ~{cap:,} at {max(floor, MIN_USABLE_TOK_S):.0f} tok/s "
                               f"or more each", C)

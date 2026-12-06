@@ -23,7 +23,7 @@ from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, g
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
-from .throughput import per_user_tok_s
+from .throughput import SPEED_UNCERTAINTY, per_user_tok_s
 from .ux import _bar, _fmt_monthly, _palette, _should_use_colour
 from .vram import VramEstimate, estimate_vram
 
@@ -1479,6 +1479,7 @@ def print_json(
             "single_stream_tok_s":  round(best.single_stream_tok_s, 1),
             "per_user_tok_s_at_users": round(best.per_user_tok_s_at_users, 1),
             "decode_tok_s_per_user": _decode_only(best, args.users),
+            "speed_uncertainty": SPEED_UNCERTAINTY,   # the estimate can be off by this share (leave-one-out)
             "price_usd_h":          round(best.price_usd_h, 4),
             "monthly_usd":          round(best.price_usd_h * 730, 2),
             "over_price_ceiling":   best.over_price_ceiling,

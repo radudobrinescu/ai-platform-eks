@@ -208,7 +208,9 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     users = max(1, getattr(args, "users", 1))
     rows = _row("Cost", f"${opt.price_usd_h:,.2f}/hr for the {opt.nodes} nodes · "
                         f"~{_fmt_monthly(opt.price_usd_h)}/month", C)
+    from .decision import _band
     rows += _row("Speed", f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"per user with {users:,} users")
+                 + f" ({_band()})"
                           + " (an estimate: pipeline parallel across nodes is the least measured layout)", C)
     rows += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
     if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
