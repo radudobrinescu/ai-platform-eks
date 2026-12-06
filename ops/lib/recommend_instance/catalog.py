@@ -251,6 +251,10 @@ INSTANCES: list[Instance] = [
              hbm_bandwidth_tb_s=2.039, compute_capability="8.0", arch_family="Ampere"),
 
     # p5 / p5e / p5en — H100 / H200 (NVLink, Hopper — supports fp8)
+    # 2026-12-06: 1x H100 80GB, 16 vCPU, 256 GiB, $6.88/h On-Demand (us-west-2).
+    # Offered in every us-west-2 zone; the cheapest way to one H100.
+    Instance("p5.4xlarge",    "H100 80GB",  1, 80, 16, 256, 6.880,
+             hbm_bandwidth_tb_s=3.35, compute_capability="9.0", arch_family="Hopper"),
     Instance("p5.48xlarge",   "H100 80GB",  8, 80, 192, 2048, 98.320, has_nvlink=True,
              hbm_bandwidth_tb_s=3.35, compute_capability="9.0", arch_family="Hopper"),
     Instance("p5e.48xlarge",  "H200 141GB", 8, 141, 192, 2048, 118.020, has_nvlink=True,

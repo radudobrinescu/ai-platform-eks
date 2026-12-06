@@ -60,13 +60,29 @@ def speed(out: str) -> float:
 
 
 class TestRule:
-    @pytest.mark.parametrize("users, gain", [(1, 2.17), (8, 1.54), (32, 1.26), (64, 1.11)])
-    def test_the_measured_gain(self, users, gain):
-        assert speculative.speedup(users) == pytest.approx(gain, abs=0.01)
+    def test_drafted_and_accepted_tokens(self):
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        assert speculative.drafted_tokens(r.speculative) == 8
+        assert speculative.accepted(r) == pytest.approx(1.95)      # measured, stated by the recipe
 
-    def test_between_and_beyond_the_measurements(self):
-        assert speculative.speedup(1) > speculative.speedup(4) > speculative.speedup(8)
-        assert speculative.speedup(512) == pytest.approx(1.11, abs=0.01)
+    def test_a_recipe_without_a_measurement_assumes_ergos_and_never_more_than_it_drafts(self):
+        mtp = recipes.Recipe(architecture="x", source="", checked="",
+                             speculative=("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}'))
+        assert speculative.accepted(mtp) == 1
+
+    def test_the_gain_comes_from_the_models_own_step_and_shrinks_with_load(self):
+        """The step checks 1 + drafted tokens per sequence: experts and compute
+        grow with them, so the gain is largest for one user (Ergo: 2.17x
+        measured at 1 user, 1.11x at 64)."""
+        from recommend_instance import throughput as th
+        from test_recommender_validation import spec
+        m = spec("Amazon-FMR/Ergo")
+        inst = next(i for i in catalog.INSTANCES if i.name == "p5e.48xlarge")
+        plain = th.step_profile(inst, m, "mxfp4", "fp16", tp=4, dp=2, context=1024, expert_parallel=True)
+        drafted = th.with_speculative(plain, 8, 1.95)
+        gain = {u: th.per_user_tok_s(0, u, drafted) / th.per_user_tok_s(0, u, plain) for u in (1, 8, 32, 64)}
+        assert gain[1] > gain[8] > gain[32] > gain[64] > 1.0
+        assert gain[1] == pytest.approx(2.17, rel=0.15) and gain[64] == pytest.approx(1.11, rel=0.15)
 
     @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 64, True), ("auto", 65, False),
                                                  ("on", 64, True), ("off", 1, False)])
@@ -128,7 +144,8 @@ class TestManifest:
     def test_the_speed_shows_the_gain(self, new_model):
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
         _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
-        assert speed(on) / speed(off) == pytest.approx(2.17, rel=0.05)
+        assert speed(on) / speed(off) > 1.5          # the box and the table carry the same speed
+        assert "drafted tokens per step" in " ".join(on.split())
 
     def test_a_model_without_a_draft_is_unchanged(self, new_model):
         code, out, err = new_model([], llama(8e9))

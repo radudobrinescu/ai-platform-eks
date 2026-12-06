@@ -19,7 +19,6 @@ import textwrap
 
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
 from .scaling import MIN_USABLE_TOK_S, _max_concurrency_for_option, _slo_capacity
-from . import speculative
 from .throughput import per_user_tok_s
 
 WIDTH = 100
@@ -113,8 +112,6 @@ def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) 
         rows += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
         users = max(1, args.users)
         speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step or opt.moe)
-        if getattr(args, "speculative_on", False):
-            speed *= speculative.speedup(users)       # measured gain of the recipe's draft model
         who = "for one user" if users == 1 else f"per user with {users:,} users"
         rows += _row("Speed", f"~{speed:.0f} tok/s {who}", C)
         cap = _users_capacity(opt, vram, args, floor or MIN_USABLE_TOK_S)

@@ -312,12 +312,31 @@ def _cache_decision(model, vram, args) -> tuple[bool, str]:
     return False, ""
 
 
+def _with_speculative(opts, recipe, args):
+    """Every option's speed with the recipe's speculative decoding, when it is
+    used: from the option's own step (throughput.with_speculative)."""
+    if not getattr(args, "speculative_on", False):
+        return opts
+    from dataclasses import replace
+    from .throughput import per_user_tok_s, with_speculative
+    drafted, acc = speculative.drafted_tokens(recipe.speculative), speculative.accepted(recipe)
+    out = []
+    for o in opts:
+        if o.step is None:
+            out.append(o)
+            continue
+        step = with_speculative(o.step, drafted, acc)
+        out.append(replace(o, step=step, per_user_tok_s_at_users=per_user_tok_s(o.single_stream_tok_s,
+                                                                                 max(1, args.users), step)))
+    return out
+
+
 def _speculative_decision(recipe, vram, args):
     """Sets args.speculative_on and args.speculative_note; returns the GPU
     memory estimate with the draft's weights when it is used."""
     mode = getattr(args, "speculative", "auto")
     args.speculative_on = speculative.enabled(recipe, mode, args.users)
-    args.speculative_note = speculative.note(mode, args.users, args.speculative_on) \
+    args.speculative_note = speculative.note(mode, args.users, args.speculative_on, recipe) \
         if recipe is not None and recipe.speculative else ""
     if not args.speculative_on:
         return vram
@@ -505,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     # The throughput of the layout the manifest will carry, not of plain TP.
     opts = apply_recipe_layouts(opts, recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
                                 args.users, args.tp)
+    opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
     best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:

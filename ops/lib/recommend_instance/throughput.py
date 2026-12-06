@@ -99,6 +99,12 @@ GPU_DENSE_BF16_TFLOPS = {
     "B200 180GB": 2250, "B300 288GB": 2250,
 }
 DECODE_MFU = 0.35            # share of peak a decode step reaches at large batch (attention, sampling)
+# An MoE's grouped expert GEMMs reach far less: fitted on Ergo (MXFP4, Marlin
+# experts, 8 x H200) verifying 9 tokens per sequence with speculative decoding
+# at 64 users, where compute binds (2026-12-06); held out, 8 and 32 users came
+# within 16% and 20%. Without a draft, an MoE's decode stays memory-bound and
+# this does not change its estimate (Ergo within 5% either way).
+DECODE_MFU_MOE = 0.10
 PREFILL_MFU = 0.5            # prefill is one large GEMM per layer: closer to peak
 
 
@@ -132,6 +138,10 @@ class StepProfile:
     prefill_s:         float = 0.0   # one request's prompt (input_tokens), 0: not counted
     input_tokens:      int = 0
     output_tokens:     int = 0
+    # Speculative decoding: tokens a draft proposes per step (0: none), and the
+    # tokens a step then yields on average (1 + those accepted).
+    spec_tokens:       int = 0
+    spec_yield:        float = 1.0
 
 
 def _bytes_per_param(model: ModelSpec, weight_q: str) -> float:
@@ -164,7 +174,9 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
         ratio = model.active_experts / model.num_experts
     else:
         experts, ratio = 0.0, 0.0
-    flops = GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp) * DECODE_MFU
+    moe_model = model.is_moe and model.num_experts > 0 and model.active_experts > 0
+    flops = (GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp)
+             * (DECODE_MFU_MOE if moe_model else DECODE_MFU))
     comm = 0.0
     if tp > 1:
         comm = model.num_layers * TP_LAYER_LATENCY_S[inst.has_nvlink]
@@ -196,12 +208,23 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
     )
 
 
-def step_time(p: StepProfile, seqs: int) -> float:
-    """One engine step with `seqs` sequences running."""
+def step_time(p: StepProfile, seqs: int, tokens: int = 1) -> float:
+    """One engine step with `seqs` sequences running, each carrying `tokens`
+    (1 + the drafted tokens a step checks with speculative decoding): the
+    experts and the compute grow with the tokens, the KV read with the
+    sequences."""
     n = max(1, min(seqs, p.max_seqs))
-    touched = _touched_experts(p.active_ratio, n) if p.experts_s else 0.0
+    t = n * max(1, tokens)
+    touched = _touched_experts(p.active_ratio, t) if p.experts_s else 0.0
     memory = p.weights_s + p.experts_s * touched + n * p.kv_s_per_seq
-    return max(memory, n * p.compute_s_per_seq) + p.comm_s
+    return max(memory, t * p.compute_s_per_seq) + p.comm_s
+
+
+def with_speculative(p: StepProfile, drafted: int, accepted: float) -> StepProfile:
+    """The step profile of a model served with speculative decoding: each step
+    checks `drafted` tokens per sequence and yields 1 + `accepted`."""
+    from dataclasses import replace
+    return replace(p, spec_tokens=max(0, drafted), spec_yield=1.0 + max(0.0, min(accepted, drafted)))
 
 
 # Concurrency curve: per-user tok/s = single_stream × decay(N).
@@ -319,7 +342,7 @@ def per_user_tok_s(single_stream: float, concurrency: int, moe: "MoeProfile | St
     if isinstance(moe, StepProfile):
         per_engine = math.ceil(max(1, concurrency) / moe.dp)
         running = min(per_engine, moe.max_seqs)
-        speed = moe.pp_factor / step_time(moe, running)
+        speed = moe.pp_factor * moe.spec_yield / step_time(moe, running, 1 + moe.spec_tokens)
         if moe.prefill_s and moe.output_tokens:
             # Prompts take their share of the engine: each request's prefill
             # pauses every running sequence for its duration.
