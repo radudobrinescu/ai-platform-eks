@@ -1,0 +1,43 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: ergo
+  namespace: inference
+spec:
+  model: "Amazon-FMR/Ergo"
+  image: "vllm/vllm-openai:amazon-fmr-ergo"   # from the model's recipe
+  gpuCount: 8
+  tensorParallelSize: 4
+  dataParallelSize: 2   # from the model's recipe
+  expertParallel: true   # from the model's recipe
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 113
+  workerMemory: "588Gi"
+  workerCpu: "12"   # 8 GPU workers, 2 engine cores, the front end: a core each
+  instanceType: p5e.48xlarge   # pinned via --instance-type
+  # maxNumSeqs: 64
+  replicas: 1
+  surgeOnUpdate: false   # holds a whole GPU node: an update stops the old pod first
+  hfCacheSize: "671Gi"  # model weights are ~583 GiB — staged on the node's local NVMe (gpu-large pool)
+  toolCallParser: ergo   # from the model's recipe — enables tool calling; remove for chat-only
+  reasoningParser: ergo   # from the model's recipe
+  extraArgs:   # raw vLLM flags appended to `vllm serve`
+    - "--tool-strict-level"
+    - "function"
+    - "--moe-backend"
+    - "marlin"
+    - "--all2all-backend"
+    - "allgather_reducescatter"
+    - "--attention-backend"
+    - "FLASHINFER"
+    - "--max-num-seqs"
+    - "32"
+    - "--speculative-config"
+    - "{\"method\":\"dspark\",\"model\":\"Amazon-FMR/Ergo-dspark\",\"num_speculative_tokens\":8,\"attention_backend\":\"FLASH_ATTN\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\"}"
+    - "--draft-kv-pool"
+  extraEnv:   # environment of the vLLM container
+    LD_LIBRARY_PATH: "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib"   # from the model's recipe
+    VLLM_USE_RUST_FRONTEND: "1"   # from the model's recipe
+    NCCL_CUMEM_ENABLE: "1"   # from the model's recipe
+    VLLM_ALLREDUCE_USE_SYMM_MEM: "0"   # from the model's recipe
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"   # large weights: allow an hour to load (vLLM's default is 600 s)
