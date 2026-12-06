@@ -6,9 +6,10 @@ Measured on Amazon-FMR/Ergo, 8x H200 (p5e), TP4 x DP2, through LiteLLM,
 assumed TP8 (a single stream runs on one TP4 engine) and that batching is free
 up to 24 users (an MoE batch reads every expert its tokens touch).
 
-That run was CPU-throttled (a 4-core limit for 11 busy vLLM processes): with
-8 cores, direct, 2026-12-06, Ergo served 56.6 / 44.5 / 35.6 / 28.4. The CLI's
-estimate is held to that run; the MoE curve below keeps its own calibration.
+That run was CPU-throttled (a 4-core limit for 11 busy vLLM processes) and
+overlapped by an agent's requests: with 12 cores, direct, no other traffic,
+2026-12-06, Ergo served 56.6 / 49.4 / 35.9 / 28.6. The CLI's estimate is held
+to that run; the MoE curve below keeps its own calibration.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from recommend_instance import throughput
 from recommend_instance.throughput import MoeProfile, per_user_tok_s
 
 ERGO = MoeProfile(active_ratio=8 / 256, dp=2)
-MEASURED = {1: 56.6, 8: 44.5, 32: 35.6, 64: 28.4}      # 8 cores, direct, 2026-12-06
+MEASURED = {1: 56.6, 8: 49.4, 32: 35.9, 64: 28.6}      # 12 cores, direct, clean, 2026-12-06
 
 
 def test_a_dense_model_is_unchanged():

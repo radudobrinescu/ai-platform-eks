@@ -73,17 +73,18 @@ DECODE_KERNEL_EFFICIENCY = 0.70
 # sequences per engine (8 / 30 / 70 / 92 experts): ~0.48 ms per touched expert
 # (0.47 of the dense kernels' efficiency) on a fixed 21.4 ms, of which the
 # all-to-all is 0.19 ms per MoE layer. That run was CPU-starved (a 4-core limit
-# for 11 busy vLLM processes): refitted on Ergo with 8 cores (2026-12-06),
-# 17.7 / 22.5 / 28.1 / 35.2 ms at 1 / 4 / 16 / 32 sequences per engine, the
-# all-to-all is 0.11 ms per MoE layer and expert parallel streams the experts
-# at 1.27 of the dense kernels' efficiency (rms error 3%). The refit applies to
+# for 11 busy vLLM processes, and other requests running): refitted on Ergo
+# with 12 cores and no other traffic (2026-12-06), 17.7 / 20.2 / 27.9 / 35.0 ms
+# at 1 / 4 / 16 / 32 sequences per engine, the all-to-all is 0.09 ms per MoE
+# layer and expert parallel streams the experts at 1.21 of the dense kernels'
+# efficiency (rms error 4%). The refit applies to
 # expert-parallel layouts, the kind it was measured on; other MoE layouts keep
 # 0.47 (Qwen4-35B-A3B on one B200 is estimated as before). One model, one GPU
 # type each: refine with more.
 TP_LAYER_LATENCY_S = {True: 0.13e-3, False: 0.20e-3}       # by has_nvlink
-EP_LAYER_LATENCY_S = 0.11e-3
+EP_LAYER_LATENCY_S = 0.09e-3
 MOE_EXPERT_EFFICIENCY = 0.47        # MoE layouts without expert parallelism
-MOE_EXPERT_EFFICIENCY_EP = 1.27     # expert parallel over several GPUs
+MOE_EXPERT_EFFICIENCY_EP = 1.21     # expert parallel over several GPUs
 # Pipeline parallelism: stages run one after the other for one sequence (no
 # bandwidth gain), plus the bubble. Calibrated: PP4 on A100 (gemma-3-12b)
 # measured 0.75 of the one-stage time.

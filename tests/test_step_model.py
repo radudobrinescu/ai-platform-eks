@@ -93,10 +93,10 @@ class TestErgo:
         return step_profile(inst("p5e.48xlarge"), self.ERGO, "mxfp4", "fp16", tp=4, pp=1, dp=2,
                             context=1024, expert_parallel=True)
 
-    # Direct, 256-token answers, 8 CPU cores (Stockholm, 2026-12-06). The first
-    # fit (39.7 / 28.7 / 19.6 / 15.3, 2026-12-03) measured Ergo under a 4-core
-    # CPU limit, which throttled it to half its speed.
-    @pytest.mark.parametrize("users,measured", [(1, 56.6), (8, 44.5), (32, 35.6), (64, 28.4)])
+    # Direct, 256-token answers, 12 CPU cores, no other traffic (Stockholm,
+    # 2026-12-06). The first fit (39.7 / 28.7 / 19.6 / 15.3, 2026-12-03)
+    # measured Ergo under a 4-core CPU limit and with an agent's requests running.
+    @pytest.mark.parametrize("users,measured", [(1, 56.6), (8, 49.4), (32, 35.9), (64, 28.6)])
     def test_per_user_speed_under_load(self, users, measured):
         p = self.profile()
         assert per_user_tok_s(0, users, p) == pytest.approx(measured, rel=0.15)
