@@ -771,6 +771,41 @@ def pick_routing_profile(args) -> str:
 ROUTING_EFFICIENCY = {"prefix": 0.75, "throughput": 0.90, "latency": 0.85, "balanced": 0.85}
 
 
+# A cold start from zero: a GPU node (Karpenter), the image, the weights, the
+# engine (CUDA graphs, KV cache). Measured on 2026-12-05: Ergo's 583 GiB streamed
+# from the S3 cache in 693 s (~0.85 GiB/s) and served ~3.5 min later; a copy from
+# Hugging Face ran at ~0.15 GiB/s. The llm-d router holds a request at most
+# COLD_START_MAX_S (its proxy gives up after 1,000 s).
+COLD_START_NODE_S, COLD_START_IMAGE_S, COLD_START_ENGINE_S = 120, 180, 210
+STREAM_GIB_S, DOWNLOAD_GIB_S = 0.85, 0.15
+COLD_START_MIN_S, COLD_START_MAX_S = 600, 900
+SCALE_TO_ZERO_MIN_S = 600   # the LLMDEndpoint default idle time before the last replica stops
+
+
+def cold_start_seconds(weights_gib: float, streamed: bool) -> int:
+    """Seconds from a request at zero replicas to the model serving it."""
+    load = weights_gib / (STREAM_GIB_S if streamed else DOWNLOAD_GIB_S)
+    return int(COLD_START_NODE_S + COLD_START_IMAGE_S + load + COLD_START_ENGINE_S)
+
+
+def scale_to_zero_after(weights_gib: float, streamed: bool) -> int:
+    """scaleToZeroAfterSeconds: at least the expected cold start with a
+    quarter's margin, in whole minutes, and never under the 600 s default.
+    KEDA may stop a new model that long after it is created
+    (initialCooldownPeriod), whether or not it has loaded: with less, a model
+    that loads slowly and gets no request meanwhile is stopped before it ever
+    served (Ergo, ~20 min to load, was stopped at 10 min on 2026-12-05)."""
+    want = math.ceil(cold_start_seconds(weights_gib, streamed) * 1.25 / 60) * 60
+    return max(SCALE_TO_ZERO_MIN_S, want)
+
+
+def cold_start_timeout(weights_gib: float, streamed: bool) -> int:
+    """coldStartTimeoutSeconds: the expected cold start with a quarter's margin,
+    in 30 s steps, within the router's limits."""
+    want = math.ceil(cold_start_seconds(weights_gib, streamed) * 1.25 / 30) * 30
+    return max(COLD_START_MIN_S, min(COLD_START_MAX_S, want))
+
+
 def llmd_replicas(min_replicas: int, profile: str) -> int:
     """Replica count for an llm-d fleet after applying routing efficiency."""
     return max(2, math.ceil(min_replicas * ROUTING_EFFICIENCY.get(profile, 0.85)))
@@ -1091,8 +1126,13 @@ def build_endpoint_yaml(
         peak = max(peak, floor, 1)
         if floor == 0:
             lines.append("  minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start")
-            lines.append("  scaleToZeroAfterSeconds: 600   # idle time before the last replica stops")
-            lines.append("  coldStartTimeoutSeconds: 600   # how long a request waits for the model to start")
+            streamed = bool(getattr(args, "stream_from_cache", False))
+            idle = scale_to_zero_after(vram.weights_gb, streamed)
+            lines.append(f"  scaleToZeroAfterSeconds: {idle}   # idle time before the last replica stops"
+                         + ("" if idle == SCALE_TO_ZERO_MIN_S else "; at least a cold start, so the first load finishes"))
+            lines.append(f"  coldStartTimeoutSeconds: {cold_start_timeout(vram.weights_gb, streamed)}   "
+                         f"# how long a request waits for the model to start (expected cold start "
+                         f"~{cold_start_seconds(vram.weights_gb, streamed) // 60} min)")
         else:
             lines.append(f"  minReplicas: {floor}")
         lines.append(f"  maxReplicas: {peak}")
@@ -1167,9 +1207,7 @@ def build_endpoint_yaml(
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    # The llm-d kinds have no extraEnv field (their CRDs would refuse it).
-    if kind == "VLLMEndpoint":
-        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu))
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1252,6 +1290,20 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     if problem:
         print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
     print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
+    if kind in ("LLMDEndpoint", "LLMDDisaggEndpoint") and getattr(args, "min_replicas", None) == 0:
+        streamed = bool(getattr(args, "stream_from_cache", False))
+        secs = cold_start_seconds(vram.weights_gb, streamed)
+        if secs > COLD_START_MAX_S:
+            note = (f"scale to zero: from zero this model takes about {math.ceil(secs / 60)} minutes to start "
+                    f"(a GPU node, the image, {vram.weights_gb:,.0f} GiB of weights, the engine), and the router "
+                    f"holds a request at most {COLD_START_MAX_S} s ({COLD_START_MAX_S // 60} minutes). The request "
+                    f"that wakes it fails; later ones are answered once it is up. To answer every request, keep it "
+                    f"warm with --min-replicas 1.")
+            for i, line in enumerate(textwrap.wrap(note, width=94)):
+                print(f"  {C.YELLOW}{'⚠ ' if i == 0 else '  '}{line}{C.RESET}")
+        else:
+            print(f"  {C.DIM}scale to zero: expected cold start ~{math.ceil(secs / 60)} min; the first request after "
+                  f"an idle period waits that long.{C.RESET}")
     _print_recipe(model, best, scaling, C, args)
     chosen = scaling[0].option if scaling else best
     if dedicated_nodepool(chosen.instance) == "gpu-large":

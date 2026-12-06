@@ -29,7 +29,9 @@
 # passed since the model was created. That time runs from creation; it does
 # not wait for the model. A model that needs longer than that to load (GPU
 # node + image + weights) and gets no request meanwhile is stopped before it
-# ever served, and loads for the first time on its first request. So
+# ever served, and loads for the first time on its first request
+# (`platformctl new-model --min-replicas 0` sets scaleToZeroAfterSeconds to at
+# least the model's expected cold start for this reason). So
 # `ready: True` with `scaledToZero: true` says the model is idle at zero; it
 # does not prove the model has ever loaded.
 #
@@ -89,6 +91,10 @@ spec:
       # = chat-only. extraArgs appends any other raw vLLM flags.
       toolCallParser:       "string"
       extraArgs:            "[]string"
+      # Environment of the vLLM container (a model's recipe: CUDA forward
+      # compatibility, start-up timeouts), through a ConfigMap and envFrom.
+      # Changing a value does not restart the pods: they read it at start.
+      extraEnv:             "map[string]string"
       # Serving layout and precision, as fields rather than raw extraArgs. Each
       # adds its vLLM flag only when set, so a model that sets none of them is
       # served exactly as before. GPUs used = tensor x pipeline x data parallel.
@@ -124,6 +130,19 @@ spec:
         kind: ConfigMap
         metadata:
           name: platform-config
+
+    # Per-model env ConfigMap: spec.extraEnv for the modelserver container(s),
+    # read through envFrom (only when extraEnv is set). Always created, so no
+    # resource is conditional; empty when extraEnv is unset.
+    - id: llmdenv
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${schema.metadata.name}-llmd-env
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+        data: ${schema.spec.?extraEnv.orValue({})}
 
     - id: vllmdeployment
       readyWhen:
@@ -237,6 +256,11 @@ spec:
                       value: /hf-cache
                     - name: HF_HUB_ENABLE_HF_TRANSFER
                       value: "1"
+                  # spec.extraEnv, only when set: a model without it keeps the
+                  # pod template it had (no restart on upgrade; an empty list is
+                  # not rendered). dyn(): kro type-checks a map literal against
+                  # the struct (EnvFromSource has a bool field), proven on kro.
+                  envFrom: '${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}'
                   ports:
                     - name: modelserver
                       containerPort: 8000

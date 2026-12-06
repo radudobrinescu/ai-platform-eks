@@ -359,7 +359,10 @@ class TestNewModelMinReplicas:
     def test_zero_writes_the_scale_to_zero_settings(self):
         _kind, spec = _llmd_spec(_args(min_replicas=0))
         assert spec["minReplicas"] == 0
-        assert spec["scaleToZeroAfterSeconds"] == 600 and spec["coldStartTimeoutSeconds"] == 600
+        # never under the 600 s default, and at least the model's cold start (whole minutes)
+        assert spec["scaleToZeroAfterSeconds"] >= 600 and spec["scaleToZeroAfterSeconds"] % 60 == 0
+        # sized from the model's expected cold start, within the router's limits
+        assert 600 <= spec["coldStartTimeoutSeconds"] <= 900 and spec["coldStartTimeoutSeconds"] % 30 == 0
         assert spec["maxReplicas"] >= 1
 
     def test_min_replicas_picks_the_llm_d_tier(self):

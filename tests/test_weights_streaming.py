@@ -249,8 +249,9 @@ class TestEngineStartTimeout:
     def test_a_small_model_keeps_vllms_default(self, new_model):
         assert "extraEnv" not in _manifest(new_model([], small(), cached=False)[1])["spec"]
 
-    def test_the_llm_d_kinds_get_no_field_they_lack(self, new_model):
+    def test_the_llm_d_kinds_get_it_too(self, new_model):
+        # The llm-d kinds have extraEnv since 2026-12-05 (scale to zero for models
+        # with a recipe environment): a large model gets its engine timeout there too.
         m = _manifest(new_model(["--tier", "llm-d"], big(), cached=True)[1])
-        assert m["kind"] == "LLMDEndpoint" and "extraEnv" not in m["spec"]
-        text = (ROOT / "platform/config/kro/llmd-endpoint.yaml").read_text(encoding="utf-8")
-        assert "extraEnv" not in text
+        assert m["kind"] == "LLMDEndpoint"
+        assert m["spec"]["extraEnv"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
