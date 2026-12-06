@@ -133,6 +133,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "request/limit), e.g. 120Gi. The auto value (~weights+4Gi) can "
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
+    p.add_argument("--worker-cpu", default=None, metavar="CORES",
+                   help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
+                        "Default: 2 cores per busy vLLM process (one per GPU, one per "
+                        "data-parallel rank, the front end), when that is more than the "
+                        "serving kind's default, at most what the node gives one pod.")
     p.add_argument("--vllm-image", default=None, metavar="IMAGE",
                    help="This model's vLLM serving image (written as `image` in the manifest), "
                         "e.g. a vendor build for an architecture no vLLM release supports yet. "

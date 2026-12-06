@@ -142,6 +142,10 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
           if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()) else []),
         f'  workerMemory: "{worker_memory(vram, opt, args)}"',
     ]
+    from .render import worker_cpu_line
+    cpu_line = worker_cpu_line("MultiNodeEndpoint", inst.num_gpus, 1, inst.vcpu, args)
+    if cpu_line:
+        lines.append(cpu_line)
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     user_flags = flag_names(extra)
     if recipe and recipe.expert_parallel and EXPERT_PARALLEL_FLAG not in user_flags:
