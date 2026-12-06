@@ -4,17 +4,19 @@ Ergo's recipe documents DSpark speculative decoding for every GPU type it
 covers: a 3.24B draft model (6.5 GB) proposes 8 tokens, Ergo checks them in
 one step and keeps the ones it would have produced (the output does not
 change). new-model left it out, its draft not being in the sizing. Measured on
-Ergo, 8 x H200, 32 cores (Stockholm, 2026-12-06), per user, direct:
+Ergo, 8 x H200, 12 cores, with no other traffic (Stockholm, 2026-12-06), per
+user, direct:
 
     users        1      8     32     64
-    without   56.1   49.7   35.9   28.9
-    with      85.7   59.8   36.4   23.8
+    without   56.6   49.4   35.9   28.6
+    with     122.7   75.9   45.4   31.7
 
-about 2 of every 8 drafted tokens accepted. A gain for one or a few users, a
-loss from about 32 up (verifying 8 drafted tokens per request is compute the
-batch already uses). So new-model turns it on up to SPECULATIVE_MAX_USERS
-(--speculative on|off overrides), counts the draft's weights in the GPU
-memory, and shows the measured gain in the speed it estimates.
+about 2 of every 8 drafted tokens accepted: a gain at every load measured,
+largest for one user. (A first run, overlapped by an agent's 830k-token
+requests, had shown a loss from 32 users up.) So new-model turns it on up to
+SPECULATIVE_MAX_USERS, the measured range (--speculative on|off overrides),
+counts the draft's weights in the GPU memory, and shows the measured gain in
+the speed it estimates.
 """
 from __future__ import annotations
 
@@ -58,15 +60,15 @@ def speed(out: str) -> float:
 
 
 class TestRule:
-    @pytest.mark.parametrize("users, gain", [(1, 1.53), (8, 1.20), (32, 1.01), (64, 0.82)])
+    @pytest.mark.parametrize("users, gain", [(1, 2.17), (8, 1.54), (32, 1.26), (64, 1.11)])
     def test_the_measured_gain(self, users, gain):
         assert speculative.speedup(users) == pytest.approx(gain, abs=0.01)
 
     def test_between_and_beyond_the_measurements(self):
         assert speculative.speedup(1) > speculative.speedup(4) > speculative.speedup(8)
-        assert speculative.speedup(512) == pytest.approx(0.82, abs=0.01)
+        assert speculative.speedup(512) == pytest.approx(1.11, abs=0.01)
 
-    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 16, True), ("auto", 17, False),
+    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 64, True), ("auto", 65, False),
                                                  ("on", 64, True), ("off", 1, False)])
     def test_when_it_is_used(self, mode, users, on):
         assert speculative.enabled(recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo"), mode, users) is on
@@ -110,14 +112,14 @@ class TestManifest:
         assert args[args.index("--speculative-config") + 1] == DSPARK and "--draft-kv-pool" in args
 
     def test_many_users_do_not(self, new_model):
-        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "64"], ergo())
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "128"], ergo())
         assert code == 0, out + err
         assert "--speculative-config" not in _manifest(out)["spec"].get("extraArgs", [])
         assert "speculative decoding" in " ".join(out.split()).lower()
 
     @pytest.mark.parametrize("mode, present", [("off", False), ("on", True)])
     def test_the_flag_overrides(self, new_model, mode, present):
-        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "64", "--speculative", mode]
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "128", "--speculative", mode]
                                    if mode == "on" else ["--instance-type", "p5en.48xlarge", "--speculative", mode],
                                    ergo())
         assert code == 0, out + err
@@ -126,7 +128,7 @@ class TestManifest:
     def test_the_speed_shows_the_gain(self, new_model):
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
         _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
-        assert speed(on) / speed(off) == pytest.approx(1.53, rel=0.05)
+        assert speed(on) / speed(off) == pytest.approx(2.17, rel=0.05)
 
     def test_a_model_without_a_draft_is_unchanged(self, new_model):
         code, out, err = new_model([], llama(8e9))

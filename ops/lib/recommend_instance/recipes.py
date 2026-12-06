@@ -128,7 +128,7 @@ _ERGO = Recipe(
     # "DSpark speculative decoding with the released draft Amazon-FMR/Ergo-dspark:
     # 8 draft tokens per step ... The draft's sliding-window KV gets its own
     # block pool (--draft-kv-pool)." In every preset, H200 included. Measured on
-    # 8 x H200: 85.7 tok/s for one user against 56.1 (2026-12-06). The draft:
+    # 8 x H200, no other traffic: 122.7 tok/s for one user against 56.6 (2026-12-06). The draft:
     # 3.24B parameters, one 6.5 GB safetensors file.
     speculative=("--speculative-config",
                  '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,'

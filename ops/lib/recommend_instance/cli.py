@@ -135,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
     p.add_argument("--speculative", choices=speculative.MODES, default="auto",
                    help="The recipe's speculative decoding (a draft model): auto (default) uses it up to "
-                        f"{speculative.SPECULATIVE_MAX_USERS} users, where it pays; on / off always / never.")
+                        f"{speculative.SPECULATIVE_MAX_USERS} users, the range it was measured in; on / off always / never.")
     p.add_argument("--worker-cpu", default=None, metavar="CORES",
                    help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
                         "Default: 2 cores per busy vLLM process (one per GPU, one per "
