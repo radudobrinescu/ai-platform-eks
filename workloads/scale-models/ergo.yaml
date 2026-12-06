@@ -15,7 +15,7 @@ spec:
   minVramPerGpuGiB: 112
   gpuNames: [h200]   # the GPU type of the recipe's layout; Karpenter picks the instance
   workerMemory: "588Gi"
-  workerCpu: "4"   # benchmark setting
+  workerCpu: "12"   # benchmark setting
   minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start
   scaleToZeroAfterSeconds: 600   # idle time before the last replica stops
   coldStartTimeoutSeconds: 900   # how long a request waits for the model to start (expected cold start ~19 min)
@@ -36,6 +36,9 @@ spec:
     - "FLASHINFER"
     - "--max-num-seqs"
     - "32"
+    - "--speculative-config"
+    - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+    - "--draft-kv-pool"
   extraEnv:   # environment of the vLLM container
     LD_LIBRARY_PATH: "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib"   # from the model's recipe
     VLLM_USE_RUST_FRONTEND: "1"   # from the model's recipe
