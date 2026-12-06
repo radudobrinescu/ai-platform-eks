@@ -65,26 +65,39 @@ DECODE_KERNEL_EFFICIENCY = 0.70
 #           4.6-6.0 ms weight read: 0.13 ms per layer.
 #   PCIe:   no measurement here; NCCL's small all-reduce over PCIe is ~1.5x
 #           NVLink's latency: 0.20 ms per layer (an estimate).
-# Expert parallelism adds an all-to-all (all-gather + reduce-scatter) per MoE
-# layer, and MoE kernels stream expert weights less efficiently than dense
-# GEMMs (each expert sees few tokens). Fitted to Amazon-FMR/Ergo, TP4 with
-# expert parallelism on H200 (2026-12-03): the step time is linear in the
-# experts a batch touches, 25.2 / 34.8 / 51.0 / 65.4 ms at 1 / 4 / 16 / 32
-# sequences per engine (8 / 30 / 70 / 92 experts): ~0.48 ms per touched expert
-# (0.47 of the dense kernels' efficiency) on a fixed 21.4 ms, of which the
-# all-to-all is 0.19 ms per MoE layer. That run was CPU-starved (a 4-core limit
-# for 11 busy vLLM processes, and other requests running): refitted on Ergo
-# with 12 cores and no other traffic (2026-12-06), 17.7 / 20.2 / 27.9 / 35.0 ms
-# at 1 / 4 / 16 / 32 sequences per engine, the all-to-all is 0.09 ms per MoE
-# layer and expert parallel streams the experts at 1.21 of the dense kernels'
-# efficiency (rms error 4%). The refit applies to
-# expert-parallel layouts, the kind it was measured on; other MoE layouts keep
-# 0.47 (Qwen4-35B-A3B on one B200 is estimated as before). One model, one GPU
-# type each: refine with more.
-TP_LAYER_LATENCY_S = {True: 0.13e-3, False: 0.20e-3}       # by has_nvlink
-EP_LAYER_LATENCY_S = 0.09e-3
-MOE_EXPERT_EFFICIENCY = 0.47        # MoE layouts without expert parallelism
-MOE_EXPERT_EFFICIENCY_EP = 1.21     # expert parallel over several GPUs
+# Fitted jointly on six clean benchmark runs, three GPU generations, nothing
+# else on the model (us-west-2 / Stockholm, 2026-12-05/06), per-user decode at
+# 1 / 8 / 32 / 64 users: gpt-oss-120b, Qwen3-30B-A3B (1 x H100), Qwen4-35B-A3B
+# (1 x B200), Llama-3.3-70B FP8 (8 x H100, TP8), Amazon-FMR/Ergo on 8 x H200
+# (TP4 x DP2, expert parallel) and 8 x B300 (TP8, expert parallel). In stages,
+# each constant where it is identifiable: the single-GPU MoE runs give the MoE
+# terms (no communication), the dense TP8 run Hopper's all-reduce, Ergo the
+# expert-parallel exchange. All 24 points within 27%. Leave-one-out (fit on
+# two single-GPU MoE models, predict the third): within 35% for a model not
+# measured, which is the band new-model states (SPEED_UNCERTAINTY).
+# (Earlier fits used Ergo alone, CPU-starved and sharing its GPUs.)
+#   TP all-reduce per layer, NVLink, by GPU generation: Ampere 0.13 ms
+#   (gemma-3-12b TP4 on A100, as before), Hopper 0.06 ms (the Llama), Blackwell
+#   0.08 ms (Ergo on B300, which also carries its expert-parallel exchange:
+#   DeepGEMM MegaMoE fuses dispatch and combine into the MoE kernel).
+#   PCIe: 0.20 ms (an estimate).
+TP_LAYER_LATENCY_S = {True: 0.13e-3, False: 0.20e-3}       # by has_nvlink (other GPU generations)
+TP_LAYER_LATENCY_BY_ARCH = {"Ampere": 0.13e-3, "Hopper": 0.06e-3, "Blackwell": 0.08e-3}   # NVLink
+# Expert parallelism's all-gather + reduce-scatter per MoE layer: Hopper 0.21
+# ms (Ergo on H200, allgather_reducescatter); on Blackwell it is in the TP
+# figure above.
+EP_LAYER_LATENCY_S = 0.21e-3
+EP_LAYER_LATENCY_BY_ARCH = {"Hopper": 0.21e-3, "Blackwell": 0.0}
+# An MoE step's fixed work (router, top-k, token permute and unpermute,
+# grouped-GEMM launches): 3.75 ms. A small-active MoE's step is mostly this.
+# Per step, not per layer: per layer generalised worse to the model left out
+# (Qwen3-30B-A3B's 48 layers would have cost more than its whole step).
+MOE_STEP_OVERHEAD_S = 3.75e-3
+# Expert weights stream at 1.40 of the dense kernels' efficiency, with or
+# without expert parallelism (the fit's upper bound: the dense figure is a
+# conservative floor for MXFP4 and BF16 expert GEMMs).
+MOE_EXPERT_EFFICIENCY = 1.40
+MOE_EXPERT_EFFICIENCY_EP = MOE_EXPERT_EFFICIENCY
 # Pipeline parallelism: stages run one after the other for one sequence (no
 # bandwidth gain), plus the bubble. Calibrated: PP4 on A100 (gemma-3-12b)
 # measured 0.75 of the one-stage time.
@@ -98,13 +111,16 @@ GPU_DENSE_BF16_TFLOPS = {
     "A100 40GB": 312, "A100 80GB": 312, "H100 80GB": 989, "H200 141GB": 989,
     "B200 180GB": 2250, "B300 288GB": 2250,
 }
-DECODE_MFU = 0.35            # share of peak a decode step reaches at large batch (attention, sampling)
-# An MoE's grouped expert GEMMs reach far less: fitted on Ergo (MXFP4, Marlin
-# experts, 8 x H200) verifying 9 tokens per sequence with speculative decoding
-# at 64 users, where compute binds (2026-12-06); held out, 8 and 32 users came
-# within 16% and 20%. Without a draft, an MoE's decode stays memory-bound and
-# this does not change its estimate (Ergo within 5% either way).
-DECODE_MFU_MOE = 0.10
+# Share of peak a decode step's compute reaches; it binds when a step carries
+# many tokens (a large batch, or the drafted tokens of speculative decoding).
+# Fitted on the four speculative runs (Ergo + DSpark on H200 and B300,
+# gpt-oss-120b + Eagle3 on H100, Llama-3.3-70B + Eagle3 on 8 x H100), with
+# each draft's measured acceptance: 15.9% rms, worst 30%.
+DECODE_MFU = 0.30
+DECODE_MFU_MOE = 0.10        # an MoE's grouped expert GEMMs
+# How far a speed estimate can be off for a model that was not measured
+# (leave-one-out over the benchmarked models); new-model says so.
+SPEED_UNCERTAINTY = 0.35
 PREFILL_MFU = 0.5            # prefill is one large GEMM per layer: closer to peak
 
 
@@ -179,9 +195,13 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
              * (DECODE_MFU_MOE if moe_model else DECODE_MFU))
     comm = 0.0
     if tp > 1:
-        comm = model.num_layers * TP_LAYER_LATENCY_S[inst.has_nvlink]
+        tp_lat = (TP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, TP_LAYER_LATENCY_S[True]) if inst.has_nvlink
+                  else TP_LAYER_LATENCY_S[False])
+        comm = model.num_layers * tp_lat
         if moe and expert_parallel:
-            comm += model.num_layers * EP_LAYER_LATENCY_S
+            comm += model.num_layers * EP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, EP_LAYER_LATENCY_S)
+    if moe:
+        comm += MOE_STEP_OVERHEAD_S
     # What every step reads besides the experts: from the active parameters when
     # known (a checkpoint can hold parts no token reads, e.g. a vision tower or a
     # draft layer), else everything that is not an expert.
@@ -215,7 +235,13 @@ def step_time(p: StepProfile, seqs: int, tokens: int = 1) -> float:
     sequences."""
     n = max(1, min(seqs, p.max_seqs))
     t = n * max(1, tokens)
-    touched = _touched_experts(p.active_ratio, t) if p.experts_s else 0.0
+    # Routing concentrates across sequences (a batch of them touches far fewer
+    # experts than independent routing would); the drafted tokens of one
+    # sequence spread like independent tokens (gpt-oss + Eagle3: checking 8
+    # tokens cost ~2.5 normal steps for one user).
+    # never less than one token's experts (one sequence reads its full top-k)
+    b_eff = max(1.0, min(n, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(n))) * max(1, tokens)
+    touched = (1.0 - (1.0 - p.active_ratio) ** b_eff) if p.experts_s else 0.0
     memory = p.weights_s + p.experts_s * touched + n * p.kv_s_per_seq
     return max(memory, t * p.compute_s_per_seq) + p.comm_s
 
@@ -300,8 +326,15 @@ def single_stream_decode_tok_s(
 # TP4 x DP2, 2026-12-03: per-user tok/s at 8 / 32 / 64 users measured 0.72 /
 # 0.49 / 0.39 of a single stream; this gives 0.70 / 0.46 / 0.39 (the
 # independent-routing formula alone 0.70 / 0.36 / 0.26). One measurement:
-# refine with more MoE models.
-MOE_EFFECTIVE_BATCH_SCALE = 2.5
+# refine with more MoE models. This curve (MoeProfile, for callers that know
+# only a single-stream figure) keeps it; the step model's own is below.
+MOE_LEGACY_BATCH_SCALE = 2.5
+# The step model's: a batch of B sequences touches experts like
+# min(B, 0.5 * sqrt(B)) independent tokens, jointly fitted with the MoE terms
+# above (gpt-oss-120b: 64 users read ~a fifth of what independent routing
+# would; reading more would exceed the H100's memory bandwidth at the measured
+# speed).
+MOE_EFFECTIVE_BATCH_SCALE = 0.5
 
 
 @dataclass(frozen=True)
@@ -319,7 +352,7 @@ def moe_profile(model: ModelSpec | None, dp: int = 1) -> MoeProfile | None:
 
 def _touched_experts(active_ratio: float, batch: int) -> float:
     """Share of the experts a batch of `batch` tokens reads (see above)."""
-    b_eff = min(batch, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(batch))
+    b_eff = min(batch, MOE_LEGACY_BATCH_SCALE * math.sqrt(batch))
     return 1.0 - (1.0 - active_ratio) ** b_eff
 
 

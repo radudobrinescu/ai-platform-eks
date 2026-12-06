@@ -57,4 +57,4 @@ def test_ergo_on_h200_is_estimated_within_the_stated_band(monkeypatch, capsys):
                   "--speculative", "off", "--json"])       # measured without the draft
         opts = json.loads(capsys.readouterr().out)["options"]
         est = next(o for o in opts if o["instance"] == "p5e.48xlarge")["per_user_tok_s_at_users"]
-        assert measured * 0.75 <= est <= measured * 1.25, (users, est, measured)
+        assert measured * 0.70 <= est <= measured * 1.30, (users, est, measured)   # in-sample, as the validation

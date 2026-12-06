@@ -23,7 +23,7 @@ from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, g
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
-from .throughput import per_user_tok_s
+from .throughput import SPEED_UNCERTAINTY, per_user_tok_s
 from .ux import _bar, _fmt_monthly, _palette, _should_use_colour
 from .vram import VramEstimate, estimate_vram
 
@@ -889,6 +889,16 @@ def _valid_parser_name(value: str, flag: str) -> str:
     return value
 
 
+def _decode_only(o, users: int) -> float | None:
+    """Per-user decode speed with no prompts being processed: what a benchmark
+    measures after the first token (per_user_tok_s_at_users also counts the
+    pauses other users' prompts cause)."""
+    if getattr(o, "step", None) is None:
+        return None
+    from dataclasses import replace
+    return round(per_user_tok_s(o.single_stream_tok_s, max(1, users), replace(o.step, prefill_s=0.0)), 1)
+
+
 def worker_cpu_line(kind: str, gpus: int, dp: int, vcpu: int | None, args) -> str | None:
     """The manifest's workerCpu line: --worker-cpu, else cpu.worker_cpu (None:
     the kind's default is enough, nothing is written)."""
@@ -1447,6 +1457,8 @@ def print_json(
                 "headroom_gb":          round(o.headroom_gb, 3),
                 "single_stream_tok_s":  round(o.single_stream_tok_s, 1),
                 "per_user_tok_s_at_users": round(o.per_user_tok_s_at_users, 1),
+                "decode_tok_s_per_user": _decode_only(o, args.users),
+                "speculative":          o.speculative,
                 "price_usd_h":          round(o.price_usd_h, 4),
                 "monthly_usd":          round(o.price_usd_h * 730, 2),
                 "nodepool":             o.nodepool,
@@ -1466,6 +1478,8 @@ def print_json(
             "shared_eligible":      best.shared_eligible,
             "single_stream_tok_s":  round(best.single_stream_tok_s, 1),
             "per_user_tok_s_at_users": round(best.per_user_tok_s_at_users, 1),
+            "decode_tok_s_per_user": _decode_only(best, args.users),
+            "speed_uncertainty": SPEED_UNCERTAINTY,   # the estimate can be off by this share (leave-one-out)
             "price_usd_h":          round(best.price_usd_h, 4),
             "monthly_usd":          round(best.price_usd_h * 730, 2),
             "over_price_ceiling":   best.over_price_ceiling,
