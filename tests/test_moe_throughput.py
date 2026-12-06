@@ -53,7 +53,8 @@ def test_ergo_on_h200_is_estimated_within_the_stated_band(monkeypatch, capsys):
     monkeypatch.setattr(cli, "resolve_prices", lambda *_: ({i.name: i.price_usd_h for i in catalog.INSTANCES}, "s"))
     monkeypatch.setattr(cli, "resolve_offerings", lambda *_: STOCKHOLM)
     for users, measured in MEASURED.items():
-        cli.main(["Amazon-FMR/Ergo", "--instance-type", "p5e.48xlarge", "--users", str(users), "--json"])
+        cli.main(["Amazon-FMR/Ergo", "--instance-type", "p5e.48xlarge", "--users", str(users),
+                  "--speculative", "off", "--json"])       # measured without the draft
         opts = json.loads(capsys.readouterr().out)["options"]
         est = next(o for o in opts if o["instance"] == "p5e.48xlarge")["per_user_tok_s_at_users"]
         assert measured * 0.75 <= est <= measured * 1.25, (users, est, measured)

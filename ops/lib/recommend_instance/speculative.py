@@ -11,39 +11,44 @@ its DSpark draft, 8 x H200, 12 cores, no other traffic, per user (Stockholm,
     without   56.6   49.4   35.9   28.6
     with     122.7   75.9   45.4   31.7
 
-A gain at every load measured. So it is used up to SPECULATIVE_MAX_USERS, the
-measured range, unless --speculative says otherwise; the draft's weights count
-in the GPU memory; and the estimated speed carries the measured gain.
+A gain at every load measured, shrinking as the batch fills the GPUs. So it
+is used up to SPECULATIVE_MAX_USERS, the measured range, unless --speculative
+says otherwise; the draft's weights count in the GPU memory. The speed it
+gives comes from the model's own step (throughput.with_speculative): each step
+checks the drafted tokens, which costs experts and compute that grow with the
+batch, and yields 1 + the tokens accepted. Only the acceptance is the draft's
+own, and it is a recipe's measured value or ACCEPTED_DEFAULT.
 """
 from __future__ import annotations
 
 import dataclasses
 import json
-import math
 import re
 
 SPECULATIVE_FLAG = "--speculative-config"
 # The measured range (still +11% at 64 users); beyond it, not measured.
 SPECULATIVE_MAX_USERS = 64
-# (users, speed with / without), measured on Ergo + DSpark, 8 x H200.
-MEASURED_SPEEDUP = ((1, 2.17), (8, 1.54), (32, 1.26), (64, 1.11))
+# Tokens accepted per step when a recipe states none: Ergo's DSpark accepted
+# 1.95 of its 8 drafted tokens on generic prompts (2026-12-06). Capped at the
+# drafted tokens. An assumption for other drafts until measured.
+ACCEPTED_DEFAULT = 1.95
 MODES = ("auto", "on", "off")
 _HF_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _WORD = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 
 
-def speedup(users: int) -> float:
-    """Speed with speculative decoding over speed without, at `users`
-    (interpolated in log2 of the users between the measurements)."""
-    u = max(1, users)
-    points = MEASURED_SPEEDUP
-    if u <= points[0][0]:
-        return points[0][1]
-    for (u0, s0), (u1, s1) in zip(points, points[1:]):
-        if u <= u1:
-            t = (math.log2(u) - math.log2(u0)) / (math.log2(u1) - math.log2(u0))
-            return s0 + (s1 - s0) * t
-    return points[-1][1]
+def drafted_tokens(args: tuple[str, ...]) -> int:
+    """Tokens the draft proposes per step (num_speculative_tokens; 1 if unset)."""
+    conf = json.loads(args[args.index(SPECULATIVE_FLAG) + 1])
+    n = conf.get("num_speculative_tokens", 1)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 1
+
+
+def accepted(recipe) -> float:
+    """Tokens accepted per step: the recipe's measured value, else the default,
+    never more than are drafted."""
+    drafted = drafted_tokens(recipe.speculative)
+    return min(drafted, getattr(recipe, "spec_accepted", 0.0) or ACCEPTED_DEFAULT)
 
 
 def enabled(recipe, mode: str, users: int) -> bool:
@@ -86,14 +91,15 @@ def with_draft(vram, draft_gib: float):
     return dataclasses.replace(vram, overhead_gb=vram.overhead_gb + max(0.0, draft_gib))
 
 
-def note(mode: str, users: int, on: bool) -> str:
+def note(mode: str, users: int, on: bool, recipe=None) -> str:
     """What new-model says about the recipe's speculative decoding."""
     if on:
-        return (f"speculative decoding from the recipe: about {speedup(users):.1f}x the speed at "
-                f"{max(1, users):,} user{'s' if users > 1 else ''} (measured on Ergo; the output does not "
-                f"change). A separate draft model is downloaded from Hugging Face when the model starts.")
+        drafted, acc = drafted_tokens(recipe.speculative), accepted(recipe)
+        source = "measured" if getattr(recipe, "spec_accepted", 0.0) else "assumed, as measured on Ergo's draft"
+        return (f"speculative decoding from the recipe: {drafted} drafted tokens per step, ~{acc:.2f} accepted "
+                f"({source}); the speed above includes it, and the output does not change. A separate draft "
+                f"model is downloaded from Hugging Face when the model starts.")
     if mode == "off":
         return "speculative decoding from the recipe: off (--speculative off)."
     return (f"speculative decoding from the recipe: off at {users:,} users, beyond the "
-            f"{SPECULATIVE_MAX_USERS} measured (on Ergo, still {speedup(SPECULATIVE_MAX_USERS):.2f}x there); "
-            f"--speculative on to use it.")
+            f"{SPECULATIVE_MAX_USERS} it was measured up to; --speculative on to use it.")
