@@ -15,7 +15,7 @@ from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .decision import print_decision
-from . import cpu
+from . import cpu, speculative
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
                       recipe_extra_args,
@@ -1208,6 +1208,8 @@ def build_endpoint_yaml(
             emitted.add(FIELD_FLAGS[fname])
     gpu = inst.gpu if inst is not None else ""
     extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout, gpu)]
+    if getattr(args, "speculative_on", False) and speculative.SPECULATIVE_FLAG not in user_flags:
+        extra += list(recipe.speculative)
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
@@ -1247,6 +1249,9 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
                if recipe.tool_call_parser or recipe.reasoning_parser else "",
                " ".join(recipe.extra_args)]
     print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
+    if getattr(args, "speculative_note", ""):
+        for line in textwrap.wrap(args.speculative_note, width=94):
+            print(f"{C.DIM}    {line}{C.RESET}")
     layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus, getattr(args, "tp", None))
               if chosen.pp_degree == 1 else None)
     if layout is not None:
