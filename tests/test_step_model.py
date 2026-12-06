@@ -93,10 +93,21 @@ class TestErgo:
         return step_profile(inst("p5e.48xlarge"), self.ERGO, "mxfp4", "fp16", tp=4, pp=1, dp=2,
                             context=1024, expert_parallel=True)
 
-    @pytest.mark.parametrize("users,measured", [(1, 39.7), (8, 28.7), (32, 19.6), (64, 15.3)])
+    # Direct, 256-token answers, 8 CPU cores (Stockholm, 2026-12-06). The first
+    # fit (39.7 / 28.7 / 19.6 / 15.3, 2026-12-03) measured Ergo under a 4-core
+    # CPU limit, which throttled it to half its speed.
+    @pytest.mark.parametrize("users,measured", [(1, 56.6), (8, 44.5), (32, 35.6), (64, 28.4)])
     def test_per_user_speed_under_load(self, users, measured):
         p = self.profile()
         assert per_user_tok_s(0, users, p) == pytest.approx(measured, rel=0.15)
+
+    def test_the_expert_parallel_efficiency_is_for_expert_parallel_layouts(self):
+        from recommend_instance import throughput as th
+        ep = self.profile()
+        no_ep = step_profile(inst("p5e.48xlarge"), self.ERGO, "mxfp4", "fp16", tp=4, pp=1, dp=2,
+                             context=1024, expert_parallel=False)
+        assert ep.experts_s * th.MOE_EXPERT_EFFICIENCY_EP == pytest.approx(
+            no_ep.experts_s * th.MOE_EXPERT_EFFICIENCY)
 
 
 class TestLoad:
