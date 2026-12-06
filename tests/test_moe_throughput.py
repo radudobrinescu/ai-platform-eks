@@ -5,6 +5,11 @@ Measured on Amazon-FMR/Ergo, 8x H200 (p5e), TP4 x DP2, through LiteLLM,
 1 / 8 / 32 / 64 users. The recommender said 66.9 / 66.9 / 57.9 / 41.0: it
 assumed TP8 (a single stream runs on one TP4 engine) and that batching is free
 up to 24 users (an MoE batch reads every expert its tokens touch).
+
+That run was CPU-throttled (a 4-core limit for 11 busy vLLM processes) and
+overlapped by an agent's requests: with 12 cores, direct, no other traffic,
+2026-12-06, Ergo served 56.6 / 49.4 / 35.9 / 28.6. The CLI's estimate is held
+to that run; the MoE curve below keeps its own calibration.
 """
 from __future__ import annotations
 
@@ -14,7 +19,7 @@ from recommend_instance import throughput
 from recommend_instance.throughput import MoeProfile, per_user_tok_s
 
 ERGO = MoeProfile(active_ratio=8 / 256, dp=2)
-MEASURED = {1: 39.7, 8: 28.7, 32: 19.6, 64: 15.3}
+MEASURED = {1: 56.6, 8: 49.4, 32: 35.9, 64: 28.6}      # 12 cores, direct, clean, 2026-12-06
 
 
 def test_a_dense_model_is_unchanged():
@@ -24,6 +29,7 @@ def test_a_dense_model_is_unchanged():
         assert per_user_tok_s(50.0, n) == pytest.approx(old)
 
 
+# The curve's calibration: the 2026-12-03 run's shares of its one-user speed.
 @pytest.mark.parametrize("users, measured_share", [(8, 28.7 / 39.7), (32, 19.6 / 39.7), (64, 15.3 / 39.7)])
 def test_the_moe_curve_reproduces_its_calibration(users, measured_share):
     assert per_user_tok_s(1.0, users, ERGO) == pytest.approx(measured_share, abs=0.04)
