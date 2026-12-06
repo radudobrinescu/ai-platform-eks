@@ -52,11 +52,12 @@ class TestQwen4:
         for owned in ("--max-model-len", "--tool-call-parser", "--reasoning-parser", "--enable-auto-tool-choice"):
             assert owned not in recipe.extra_args
 
-    def test_opt_in_and_draft_model_features_are_not_enabled(self, recipe):
+    def test_opt_in_features_are_not_enabled_and_drafts_are_kept_apart(self, recipe):
         everything = recipe.extra_args + tuple(a for v in recipe.gpu_args.values() for a in v)
-        assert "--speculative-config" not in everything      # MTP: extra memory the sizing does not count
+        # a draft model is used only where it pays, sized (tests/test_speculative_decoding.py)
+        assert "--speculative-config" not in everything
+        assert recipe.speculative[0] == "--speculative-config"
         assert "--language-model-only" not in everything     # text_only is opt-in
-        assert any("spec_decoding" in n for n in recipe.notes)
 
     def test_environment(self, recipe):
         env = dict(recipe.extra_env)

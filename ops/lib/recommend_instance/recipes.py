@@ -69,6 +69,11 @@ class Recipe:
     gpu_env:          Mapping[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
     unsupported_gpus: tuple[str, ...] = ()       # Karpenter GPU names the recipe marks unsupported
     notes:            tuple[str, ...] = ()
+    # The recipe's speculative decoding (a draft model): the flags, used only
+    # where it pays (speculative.enabled), and the draft's weights (GiB) for
+    # the GPU memory; 0: looked up on Hugging Face.
+    speculative:      tuple[str, ...] = ()
+    draft_gib:        float = 0.0
 
 
 _ERGO = Recipe(
@@ -119,8 +124,18 @@ _ERGO = Recipe(
     notes=(
         "On H200 the guide runs one API server per data-parallel rank behind vllm-router; "
         "here vLLM balances its data-parallel ranks itself behind one endpoint.",
-        "The guide's DSpark speculative decoding (a separate draft model) is not enabled.",
     ),
+    # "DSpark speculative decoding with the released draft Amazon-FMR/Ergo-dspark:
+    # 8 draft tokens per step ... The draft's sliding-window KV gets its own
+    # block pool (--draft-kv-pool)." In every preset, H200 included. Measured on
+    # 8 x H200: 85.7 tok/s for one user against 56.1 (2026-12-06). The draft:
+    # 3.24B parameters, one 6.5 GB safetensors file.
+    speculative=("--speculative-config",
+                 '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,'
+                 '"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic",'
+                 '"rejection_sample_method":"block"}',
+                 "--draft-kv-pool"),
+    draft_gib=6.5e9 / 2**30,
 )
 
 # The vLLM flags the recipe's endpoint fields turn into.

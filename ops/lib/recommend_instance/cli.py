@@ -8,7 +8,7 @@ import re
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, multinode
+from . import cache, multinode, speculative
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -133,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "request/limit), e.g. 120Gi. The auto value (~weights+4Gi) can "
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
+    p.add_argument("--speculative", choices=speculative.MODES, default="auto",
+                   help="The recipe's speculative decoding (a draft model): auto (default) uses it up to "
+                        f"{speculative.SPECULATIVE_MAX_USERS} users, where it pays; on / off always / never.")
     p.add_argument("--worker-cpu", default=None, metavar="CORES",
                    help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
                         "Default: 2 cores per busy vLLM process (one per GPU, one per "
@@ -309,6 +312,26 @@ def _cache_decision(model, vram, args) -> tuple[bool, str]:
     return False, ""
 
 
+def _speculative_decision(recipe, vram, args):
+    """Sets args.speculative_on and args.speculative_note; returns the GPU
+    memory estimate with the draft's weights when it is used."""
+    mode = getattr(args, "speculative", "auto")
+    args.speculative_on = speculative.enabled(recipe, mode, args.users)
+    args.speculative_note = speculative.note(mode, args.users, args.speculative_on) \
+        if recipe is not None and recipe.speculative else ""
+    if not args.speculative_on:
+        return vram
+    draft_gib = recipe.draft_gib
+    if not draft_gib and speculative.draft_model(recipe.speculative):
+        from .model import _checkpoint_bytes
+        try:
+            draft_gib = _checkpoint_bytes(speculative.draft_model(recipe.speculative), args.hf_token) / 2**30
+        except Exception:   # unreachable or unknown: said, not guessed
+            args.speculative_note += " The draft's size could not be read: it is not in the GPU memory."
+            draft_gib = 0.0
+    return speculative.with_draft(vram, draft_gib)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
@@ -453,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     vram  = estimate_vram(model, args.quant, args.kv_quant, args.seq,
                           args.batch, 1,
                           avg_context_len=args.avg_context)
+    vram = _speculative_decision(recipe, vram, args)
     args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
     if args.nodes is not None:
         return _serve_multinode(model, vram, args, prices, forced=True)
