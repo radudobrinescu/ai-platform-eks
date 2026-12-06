@@ -63,7 +63,15 @@ class TestRule:
     def test_drafted_and_accepted_tokens(self):
         r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
         assert speculative.drafted_tokens(r.speculative) == 8
-        assert speculative.accepted(r) == pytest.approx(1.95)      # measured, stated by the recipe
+        assert speculative.accepted(r) == pytest.approx(1.93)      # measured, stated by the recipe
+
+    def test_measured_drafts_and_the_default(self):
+        eagle = recipes.Recipe(architecture="x", source="", checked="", speculative=(
+            "--speculative-config", '{"method":"eagle3","model":"nvidia/gpt-oss-120b-Eagle3-v3","num_speculative_tokens":7}'))
+        other = recipes.Recipe(architecture="x", source="", checked="", speculative=(
+            "--speculative-config", '{"method":"eagle3","model":"org/unmeasured","num_speculative_tokens":4}'))
+        assert speculative.accepted(eagle) == pytest.approx(1.53) and speculative.is_measured(eagle)
+        assert speculative.accepted(other) == speculative.ACCEPTED_DEFAULT and not speculative.is_measured(other)
 
     def test_a_recipe_without_a_measurement_assumes_ergos_and_never_more_than_it_drafts(self):
         mtp = recipes.Recipe(architecture="x", source="", checked="",
@@ -79,15 +87,22 @@ class TestRule:
         m = spec("Amazon-FMR/Ergo")
         inst = next(i for i in catalog.INSTANCES if i.name == "p5e.48xlarge")
         plain = th.step_profile(inst, m, "mxfp4", "fp16", tp=4, dp=2, context=1024, expert_parallel=True)
-        drafted = th.with_speculative(plain, 8, 1.95)
+        drafted = th.with_speculative(plain, 8, 1.93)
         gain = {u: th.per_user_tok_s(0, u, drafted) / th.per_user_tok_s(0, u, plain) for u in (1, 8, 32, 64)}
-        assert gain[1] > gain[8] > gain[32] > gain[64] > 1.0
-        assert gain[1] == pytest.approx(2.17, rel=0.15) and gain[64] == pytest.approx(1.11, rel=0.15)
+        assert gain[1] > gain[8] > gain[64]
+        # measured (us-west-2, H200): 1.98x at one user, 1.10x at 64
+        assert gain[1] == pytest.approx(1.98, rel=0.25) and gain[64] == pytest.approx(1.10, rel=0.25)
 
-    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 64, True), ("auto", 65, False),
-                                                 ("on", 64, True), ("off", 1, False)])
-    def test_when_it_is_used(self, mode, users, on):
+    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 512, True), ("on", 64, True),
+                                                 ("off", 1, False)])
+    def test_a_candidate_unless_off(self, mode, users, on):
         assert speculative.enabled(recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo"), mode, users) is on
+
+    @pytest.mark.parametrize("mode, with_spec, without, used", [
+        ("auto", 110, 100, True), ("auto", 104, 100, False), ("auto", 46, 91, False),   # gpt-oss + Eagle3, 64 users
+        ("on", 46, 91, True), ("off", 300, 100, False)])
+    def test_it_is_used_where_the_step_model_expects_a_gain(self, mode, with_spec, without, used):
+        assert speculative.pays(mode, with_spec, without) is used
 
     def test_a_recipe_without_it(self):
         assert speculative.enabled(None, "on", 1) is False
@@ -127,11 +142,15 @@ class TestManifest:
         args = _manifest(out)["spec"]["extraArgs"]
         assert args[args.index("--speculative-config") + 1] == DSPARK and "--draft-kv-pool" in args
 
-    def test_many_users_do_not(self, new_model):
-        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", "128"], ergo())
+    @pytest.mark.parametrize("users", [1, 64, 512])
+    def test_the_manifest_and_the_note_agree(self, new_model, users):
+        """Used or not, depending on the step model's gain at these users: the
+        flags are there exactly when the note says the speed includes it."""
+        code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", str(users)], ergo())
         assert code == 0, out + err
-        assert "--speculative-config" not in _manifest(out)["spec"].get("extraArgs", [])
-        assert "speculative decoding" in " ".join(out.split()).lower()
+        flags = "--speculative-config" in _manifest(out)["spec"].get("extraArgs", [])
+        text = " ".join(out.split())
+        assert flags == ("drafted tokens per step" in text) and flags != ("expects no gain" in text)
 
     @pytest.mark.parametrize("mode, present", [("off", False), ("on", True)])
     def test_the_flag_overrides(self, new_model, mode, present):

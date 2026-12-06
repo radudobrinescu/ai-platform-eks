@@ -11,13 +11,15 @@ its DSpark draft, 8 x H200, 12 cores, no other traffic, per user (Stockholm,
     without   56.6   49.4   35.9   28.6
     with     122.7   75.9   45.4   31.7
 
-A gain at every load measured, shrinking as the batch fills the GPUs. So it
-is used up to SPECULATIVE_MAX_USERS, the measured range, unless --speculative
-says otherwise; the draft's weights count in the GPU memory. The speed it
-gives comes from the model's own step (throughput.with_speculative): each step
-checks the drafted tokens, which costs experts and compute that grow with the
-batch, and yields 1 + the tokens accepted. Only the acceptance is the draft's
-own, and it is a recipe's measured value or ACCEPTED_DEFAULT.
+The gain shrinks as the batch fills the GPUs, and can turn into a loss
+(gpt-oss-120b + Eagle3 on one H100: no gain for one user, half the speed at
+64). So it is used where the step model expects a gain at the users asked for
+(pays), unless --speculative says otherwise; the draft's weights count in the
+GPU memory. The speed comes from the model's own step
+(throughput.with_speculative): each step checks the drafted tokens, which
+costs experts and compute, and yields 1 + the tokens accepted. Only the
+acceptance is the draft's own: measured (ACCEPTED_MEASURED, or a recipe's
+value), else ACCEPTED_DEFAULT.
 """
 from __future__ import annotations
 
@@ -26,12 +28,20 @@ import json
 import re
 
 SPECULATIVE_FLAG = "--speculative-config"
-# The measured range (still +11% at 64 users); beyond it, not measured.
-SPECULATIVE_MAX_USERS = 64
-# Tokens accepted per step when a recipe states none: Ergo's DSpark accepted
-# 1.95 of its 8 drafted tokens on generic prompts (2026-12-06). Capped at the
-# drafted tokens. An assumption for other drafts until measured.
-ACCEPTED_DEFAULT = 1.95
+# Tokens accepted per step, measured with vLLM's spec_decode counters on
+# generic benchmark prompts (2026-12-06), by draft model.
+ACCEPTED_MEASURED = {
+    "Amazon-FMR/Ergo-dspark": 1.93,                              # 8 drafted (H200 1.92, B300 1.94)
+    "nvidia/gpt-oss-120b-Eagle3-v3": 1.53,                       # 7 drafted
+    "RedHatAI/Llama-3.3-70B-Instruct-speculator.eagle3": 1.41,   # 3 drafted
+}
+# For a draft not measured: the middle of the measured ones, never more than
+# it drafts.
+ACCEPTED_DEFAULT = 1.5
+# Used where the step model expects at least this gain at the users asked for
+# (gpt-oss-120b + Eagle3 measured no gain for one user and half the speed at
+# 64: a fixed user limit cannot say that).
+MIN_GAIN = 1.05
 MODES = ("auto", "on", "off")
 _HF_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _WORD = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
@@ -45,17 +55,28 @@ def drafted_tokens(args: tuple[str, ...]) -> int:
 
 
 def accepted(recipe) -> float:
-    """Tokens accepted per step: the recipe's measured value, else the default,
-    never more than are drafted."""
+    """Tokens accepted per step: the recipe's measured value, else this draft's
+    measured value, else the default; never more than are drafted."""
     drafted = drafted_tokens(recipe.speculative)
-    return min(drafted, getattr(recipe, "spec_accepted", 0.0) or ACCEPTED_DEFAULT)
+    measured = getattr(recipe, "spec_accepted", 0.0) or ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
+    return min(drafted, measured or ACCEPTED_DEFAULT)
+
+
+def is_measured(recipe) -> bool:
+    return bool(getattr(recipe, "spec_accepted", 0.0) or draft_model(recipe.speculative) in ACCEPTED_MEASURED)
 
 
 def enabled(recipe, mode: str, users: int) -> bool:
-    """Whether the manifest gets the recipe's speculative decoding."""
+    """Whether the recipe's speculative decoding is a candidate (sized for; the
+    options then keep it only where it pays, see pays)."""
     if recipe is None or not getattr(recipe, "speculative", ()) or mode == "off":
         return False
-    return mode == "on" or max(1, users) <= SPECULATIVE_MAX_USERS
+    return True
+
+
+def pays(mode: str, with_spec: float, without: float) -> bool:
+    """--speculative on always; auto where the step model expects MIN_GAIN."""
+    return mode == "on" or (mode == "auto" and with_spec >= MIN_GAIN * without)
 
 
 def draft_model(args: tuple[str, ...]) -> str:
@@ -95,11 +116,12 @@ def note(mode: str, users: int, on: bool, recipe=None) -> str:
     """What new-model says about the recipe's speculative decoding."""
     if on:
         drafted, acc = drafted_tokens(recipe.speculative), accepted(recipe)
-        source = "measured" if getattr(recipe, "spec_accepted", 0.0) else "assumed, as measured on Ergo's draft"
+        source = "measured" if is_measured(recipe) else "assumed: this draft is not measured"
         return (f"speculative decoding from the recipe: {drafted} drafted tokens per step, ~{acc:.2f} accepted "
                 f"({source}); the speed above includes it, and the output does not change. A separate draft "
                 f"model is downloaded from Hugging Face when the model starts.")
     if mode == "off":
         return "speculative decoding from the recipe: off (--speculative off)."
-    return (f"speculative decoding from the recipe: off at {users:,} users, beyond the "
-            f"{SPECULATIVE_MAX_USERS} it was measured up to; --speculative on to use it.")
+    return (f"speculative decoding from the recipe: off, at {users:,} user{'s' if users > 1 else ''} the "
+            f"step model expects no gain from it (checking the drafted tokens costs as much as they save); "
+            f"--speculative on to use it anyway.")

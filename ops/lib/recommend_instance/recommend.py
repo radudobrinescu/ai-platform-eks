@@ -40,6 +40,7 @@ class Option:
     # the user's --users concurrency setting.
     single_stream_tok_s: float = 0.0
     per_user_tok_s_at_users: float = 0.0
+    speculative:        bool = False   # served with the recipe's speculative decoding (its speed includes it)
     # Quant compatibility (PR 4): None when fully supported, str warning otherwise.
     quant_warning:      str | None = None
     # True when the Pricing API has no price for the type in the requested
@@ -179,6 +180,13 @@ def _valid_parallelism_configs(
             continue
         configs.append((tp, pp))
 
+    # Inside a node, pipeline stages only when tensor parallelism cannot use
+    # the GPUs (attention heads that do not divide): stages run one after the
+    # other, and spread the weights over the same GPUs as tensor parallelism.
+    # (Qwen4-35B-A3B got PP8 on a B200 node, 2026-12-06.) An explicit --tp
+    # keeps the layout it asks for.
+    if tp_pin is None and any(pp == 1 for _, pp in configs):
+        configs = [c for c in configs if c[1] == 1]
     return configs
 
 
