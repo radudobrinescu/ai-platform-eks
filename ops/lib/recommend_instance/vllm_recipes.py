@@ -15,8 +15,10 @@ model's guide states and the platform can apply:
   generation);
 - the GPU types the recipe marks unsupported.
 
-Left out, with a note: speculative decoding (a draft model and memory the
-sizing does not count), opt-in features, multi-node presets, and the flags the
+- speculative decoding (a draft model), kept apart: new-model uses it only
+  where it pays, and counts the draft in the GPU memory (speculative.py).
+
+Left out, with a note: opt-in features, multi-node presets, and the flags the
 platform sets itself (model length, parallelism, parsers, ports).
 
 The site is read once per model and new-model run, with a short timeout. A
@@ -41,6 +43,7 @@ from types import MappingProxyType
 
 from .catalog import INSTANCES
 from .model import _SSL_CONTEXT   # the CA bundle that works for Hugging Face here
+from . import speculative
 from .paths import is_valid_image_ref
 from .recipes import CUDA_COMPAT_LD_LIBRARY_PATH, Layout, Recipe, _flag_groups, gpu_name
 
@@ -240,12 +243,14 @@ def _image(model: dict) -> str:
     return ref
 
 
-def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str]]:
-    """(tool-call parser, reasoning parser, other default-on flags, notes)."""
+def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str], tuple[str, ...]]:
+    """(tool-call parser, reasoning parser, other default-on flags, notes,
+    speculative decoding flags)."""
     features = doc.get("features") or {}
     opt_in = set(doc.get("opt_in_features") or ())
     tool = reasoning = ""
     extra: tuple[str, ...] = ()
+    spec: tuple[str, ...] = ()
     notes: list[str] = []
     for name, feat in features.items():
         args = _strs((feat or {}).get("args"), f"features.{name}.args")
@@ -256,11 +261,10 @@ def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str]]:
             reasoning = _parser(_flag_value(args, "--reasoning-parser"), "reasoning parser")
             extra += _keep(args)
         elif _SPECULATIVE in args:
-            notes.append(f"The recipe's {name} (speculative decoding) is not enabled: its draft model "
-                         "and memory are not in the sizing.")
+            spec = speculative.checked(args)
         elif name not in opt_in:
             extra += _keep(args)
-    return tool, reasoning, extra, notes
+    return tool, reasoning, extra, notes, spec
 
 
 def _variant(doc: dict, model_id: str, page_id: str) -> dict:
@@ -322,7 +326,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         raise ValueError("model/meta is not a mapping")
     page_id = str(doc.get("hf_id") or model.get("model_id") or model_id)
     image = _image(model)
-    tool, reasoning, feature_args, notes = _features(doc)
+    tool, reasoning, feature_args, notes, spec = _features(doc)
     variant = _variant(doc, model_id, page_id)
 
     env = _env(model.get("base_env"), "model.base_env")
@@ -348,6 +352,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         expert_parallel=any(s.endswith(_EXPERT_PARALLEL_STRATEGIES) for s in strategies),
         tool_call_parser=tool,
         reasoning_parser=reasoning,
+        speculative=spec,
         extra_args=_keep(_strs(model.get("base_args"), "model.base_args")) + feature_args
                    + _keep(_strs(variant.get("extra_args"), "variant extra_args")),
         extra_env=tuple(env.items()),
