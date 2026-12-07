@@ -16,8 +16,8 @@ from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quan
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .decision import print_decision
 from . import cpu, speculative
-from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
+from .context import AUTO_MAX_MODEL_LEN
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args,
                       recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
@@ -991,6 +991,16 @@ def _expand_extra_args(raw: list) -> list[str]:
     return out
 
 
+def _deployed_for(best, recipe, model, args, user_args: list[str]):
+    """layout.deployed_layout for the manifest's option (a bare option without
+    an instance: its own fields)."""
+    from .layout import Deployed, deployed_layout, kv_field_is_set
+    if getattr(best, "instance", None) is None:
+        return Deployed(tp=best.tp_degree, dp=max(1, getattr(best, "dp_degree", 1)), pp=best.pp_degree)
+    kv_set = kv_field_is_set(model, args.quant, args.kv_quant, user_args)
+    return deployed_layout(best, recipe, getattr(args, "tp", None), user_args, args.kv_quant, kv_set)
+
+
 def build_endpoint_yaml(
     kind: str,
     model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1068,19 +1078,19 @@ def build_endpoint_yaml(
         origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
         lines.append(f'  image: "{image}"   # {origin}')
     lines.append(f"  gpuCount: {best.total_gpus}")
-    # A recipe's documented layout for this GPU type, when it fills the node
-    # the recommender picked (and needs no pipeline parallelism).
-    inst = getattr(best, "instance", None)
-    layout = (layout_for(recipe, inst.gpu, best.total_gpus, getattr(args, "tp", None))
-              if recipe and inst is not None and best.pp_degree == 1 else None)
-    tp = layout.tp if layout else best.tp_degree
-    if tp > 1:
-        lines.append(f"  tensorParallelSize: {tp}")
-    if layout and layout.dp > 1:
-        lines.append(f"  dataParallelSize: {layout.dp}   # from the model's recipe")
     # Flags the user passes raw win over the fields that would emit them.
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     user_flags = flag_names(extra)
+    # The layout the table and the speed were computed on (layout.py): a
+    # recipe's documented layout for this GPU type when it fills the node the
+    # recommender picked (and needs no pipeline parallelism).
+    inst = getattr(best, "instance", None)
+    deployed = _deployed_for(best, recipe, model, args, extra)
+    layout = deployed.recipe_layout
+    if deployed.tp > 1:
+        lines.append(f"  tensorParallelSize: {deployed.tp}")
+    if deployed.dp > 1:
+        lines.append(f"  dataParallelSize: {deployed.dp}" + ("   # from the model's recipe" if layout else ""))
     # Expert parallelism spreads experts over GPUs: meaningless on one GPU.
     if (recipe and recipe.expert_parallel and best.total_gpus > 1
             and EXPERT_PARALLEL_FLAG not in user_flags):
@@ -1088,8 +1098,8 @@ def build_endpoint_yaml(
     if getattr(args, "stream_from_cache", False):
         lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
     # Pipeline parallelism: IE/vLLM only (the llm-d RGD is single-node TP).
-    if best.pp_degree > 1 and not is_llmd_family:
-        lines.append(f"  pipelineParallelSize: {best.pp_degree}")
+    if deployed.pp > 1 and not is_llmd_family:
+        lines.append(f"  pipelineParallelSize: {deployed.pp}")
     if shared:
         lines.append("  shared: true          # fits with headroom — up to 4 models share the GPU")
 
@@ -1106,7 +1116,7 @@ def build_endpoint_yaml(
     else:
         lines.append(f'  workerMemory: "{worker_mem_gib}Gi"')
     streams_large = bool(getattr(args, "stream_from_cache", False)) and vram.weights_gb >= STREAM_ADVICE_MIN_GIB
-    cpu_line = worker_cpu_line(kind, best.total_gpus, layout.dp if layout else 1,
+    cpu_line = worker_cpu_line(kind, best.total_gpus, deployed.dp,
                                inst.vcpu if inst is not None else None, args, streams_large=streams_large,
                                whole_node=inst is not None and best.total_gpus == inst.num_gpus)
     if cpu_line:
@@ -1278,11 +1288,10 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
     if getattr(args, "speculative_note", ""):
         for line in textwrap.wrap(args.speculative_note, width=94):
             print(f"{C.DIM}    {line}{C.RESET}")
-    layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus, getattr(args, "tp", None))
-              if chosen.pp_degree == 1 else None)
+    deployed = _deployed_for(chosen, recipe, model, args, _expand_extra_args(list(getattr(args, "extra_arg", None) or [])))
+    layout = deployed.recipe_layout
     if layout is not None:
-        dp = f" x DP{layout.dp}" if layout.dp > 1 else ""
-        print(f"{C.DIM}    layout for {chosen.instance.gpu}: TP{layout.tp}{dp}.{C.RESET}")
+        print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}.{C.RESET}")
     elif not recipe.layouts:
         print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
     else:
@@ -1302,15 +1311,6 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
 
 
 _AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)"
-
-
-def _print_context(model: ModelSpec, vram: VramEstimate, chosen: Option, args: argparse.Namespace, C: type) -> None:
-    """What context the deployment gets, when vLLM fits it (maxModelLen: -1)."""
-    if getattr(args, "max_model_len", None) != AUTO_MAX_MODEL_LEN:
-        return
-    capacity = kv_capacity_tokens(model, args.kv_quant, chosen.total_gpus * chosen.instance.vram_gb,
-                                  weights_gb=vram.weights_gb, engines=chosen.dp_degree)
-    print(f"{C.DIM}  {context_summary(model.max_position, capacity, args.seq)}{C.RESET}")
 
 
 def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1407,6 +1407,13 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         print(f"kubectl get {plural} -n inference -w   {C.DIM}# watch it come up{C.RESET}")
 
 
+def _layout_fields(o: Option) -> dict:
+    """The deployed layout (layout.py) of an option, for --json."""
+    lay = o.layout
+    return {"dp_degree": lay.dp, "layout": lay.label, "max_num_seqs": lay.max_seqs,
+            "max_concurrent_seqs": lay.max_concurrent}
+
+
 def print_json(
     model:     ModelSpec,
     vram:      VramEstimate,
@@ -1463,6 +1470,7 @@ def print_json(
                 "arch_family":          o.instance.arch_family,
                 "tp_degree":            o.tp_degree,
                 "pp_degree":            o.pp_degree,
+                **_layout_fields(o),
                 "per_gpu_need_gb":      round(o.per_gpu_need_gb, 3),
                 "headroom_gb":          round(o.headroom_gb, 3),
                 "single_stream_tok_s":  round(o.single_stream_tok_s, 1),
@@ -1483,6 +1491,7 @@ def print_json(
             "instance":             best.instance.name,
             "tp_degree":            best.tp_degree,
             "pp_degree":            best.pp_degree,
+            **_layout_fields(best),
             "total_gpus":           best.total_gpus,
             "nodepool":             best.nodepool,
             "shared_eligible":      best.shared_eligible,
@@ -1515,6 +1524,7 @@ def print_json(
             "recommended": {
                 "instance":                    best_s.option.instance.name,
                 "tp_degree":                   best_s.option.tp_degree,
+                **_layout_fields(best_s.option),
                 "replicas":                    best_s.replicas,
                 "max_concurrency_per_instance": best_s.max_concurrency_per_inst,
                 "effective_capacity_per_inst":  best_s.effective_capacity,
@@ -1531,6 +1541,7 @@ def print_json(
                 {
                     "instance":                    s.option.instance.name,
                     "tp_degree":                   s.option.tp_degree,
+                    **_layout_fields(s.option),
                     "replicas":                    s.replicas,
                     "max_concurrency_per_instance": s.max_concurrency_per_inst,
                     "effective_capacity_per_inst":  s.effective_capacity,

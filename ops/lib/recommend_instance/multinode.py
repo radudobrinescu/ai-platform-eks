@@ -70,6 +70,29 @@ def options(model: ModelSpec, vram: VramEstimate, *, prices: dict, safety_margin
     return out
 
 
+def deployed(opt: MultiNodeOption, model: ModelSpec, args: argparse.Namespace):
+    """The group's layout (layout.Deployed): tensor parallel over a node's GPUs,
+    pipeline parallel over the nodes, and the sequences it runs at once
+    (--max-num-seqs from the flags the manifest passes, else vLLM's default)."""
+    from .layout import MAX_NUM_SEQS_FLAG, Deployed, _int, flag_value
+    from .render import _expand_extra_args
+    from .throughput import max_num_seqs
+    inst = opt.instance
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    user = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
+    passed = user + recipe_extra_args(recipe, flag_names(user), recipe.layouts.get(inst.gpu) if recipe else None,
+                                      inst.gpu)
+    seqs = _int(flag_value(passed, MAX_NUM_SEQS_FLAG))
+    return Deployed(tp=inst.num_gpus, pp=opt.nodes, max_seqs=seqs or max_num_seqs(inst),
+                    max_seqs_source="vLLM's default" if seqs is None else "the manifest's flags",
+                    kv_quant=args.kv_quant)
+
+
+def label(lay) -> str:
+    """Across nodes the pipeline comes first: "PP2 × TP8", "PP2"."""
+    return " × ".join([f"PP{lay.pp}"] + ([f"TP{lay.tp}"] if lay.tp > 1 else []))
+
+
 def check_request(args: argparse.Namespace) -> str | None:
     """Why a group of nodes cannot be served as asked; None when it can.
 

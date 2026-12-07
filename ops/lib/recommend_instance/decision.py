@@ -18,7 +18,7 @@ from __future__ import annotations
 import textwrap
 
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
-from .scaling import MIN_USABLE_TOK_S, _max_concurrency_for_option, _slo_capacity
+from .scaling import MIN_USABLE_TOK_S, users_at_once
 from .throughput import per_user_tok_s
 
 WIDTH = 100
@@ -58,12 +58,22 @@ def gpus_text(opt, need_gb: float) -> str:
     return f"{n}x {inst.gpu} · {split} · {used}" if n > 1 else f"1x {inst.gpu} · {used}"
 
 
+def context_tokens(model, vram, opt, args) -> int:
+    """Tokens of KV cache one request gets on the option's deployed layout:
+    each data-parallel engine holds its own share (and its own copy of the
+    weights that are not split over the engines), in the KV dtype vLLM runs."""
+    from .layout import weights_per_gpu_gb
+    lay = opt.layout
+    weights = weights_per_gpu_gb(vram.weights_gb, model, lay, opt.expert_parallel) * opt.total_gpus
+    return kv_capacity_tokens(model, lay.kv_quant, opt.total_gpus * opt.instance.vram_gb,
+                              weights_gb=weights, engines=max(1, lay.dp))
+
+
 def context_text(model, vram, opt, args) -> str:
     if getattr(args, "max_model_len", None) != AUTO_MAX_MODEL_LEN:
         return f"{args.seq:,} tokens per request (--seq)"
     window = model.max_position
-    held = kv_capacity_tokens(model, args.kv_quant, opt.total_gpus * opt.instance.vram_gb,
-                              weights_gb=vram.weights_gb, engines=max(1, opt.dp_degree))
+    held = context_tokens(model, vram, opt, args)
     sized = f"the instance is sized for an {args.seq:,}-token sequence" if str(args.seq).startswith("8") \
         else f"the instance is sized for a {args.seq:,}-token sequence"
     if held >= window:
@@ -72,12 +82,14 @@ def context_text(model, vram, opt, args) -> str:
             f"sets the exact value at start ({sized}). More: a larger node, or --kv-quant fp8")
 
 
-def _users_capacity(opt, vram, args, floor: float) -> int:
-    max_conc = _max_concurrency_for_option(opt, vram, args.safety_margin)
-    cap = max(1, int(max_conc * args.utilization))
-    if floor > 0:
-        cap, _, _ = _slo_capacity(opt.single_stream_tok_s, floor, cap, opt.step or opt.moe)
-    return cap
+def users_text(opt, vram, args, floor: float) -> str:
+    """How many users one replica runs at once, and at what speed each."""
+    u = users_at_once(opt, vram, args.safety_margin, floor)
+    if u.at_cap:
+        return f"~{u.speed:.0f} tok/s each at {u.users:,} users, the most it runs at once"
+    if u.users == 1 and u.one_user < floor:
+        return f"~{u.one_user:.0f} tok/s for one user, under {floor:.0f} tok/s"
+    return f"~{u.speed:.0f} tok/s each at {u.users:,} users (the most at {floor:.0f} tok/s or more each)"
 
 
 def _band() -> str:
@@ -120,9 +132,7 @@ def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) 
         speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step or opt.moe)
         who = "for one user" if users == 1 else f"per user with {users:,} users"
         rows += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
-        cap = _users_capacity(opt, vram, args, floor or MIN_USABLE_TOK_S)
-        rows += _row("Users", f"{users:,} asked · up to ~{cap:,} at {max(floor, MIN_USABLE_TOK_S):.0f} tok/s "
-                              f"or more each", C)
+        rows += _row("Users", f"{users:,} asked · {users_text(opt, vram, args, floor or MIN_USABLE_TOK_S)}", C)
     rows += _row("Context", context_text(model, vram, opt, args), C)
     rows += _row("GPUs", gpus_text(opt, vram.total_gb), C)
     for line in rows:

@@ -18,7 +18,7 @@ from .pricing import detect_region, resolve_offerings, resolve_prices
 from . import context
 from .recipes import recipe_for, restrict_to_documented
 from .vllm_support import explain, unsupported_reason
-from .recommend import apply_recipe_layouts, find_options, host_memory_required_gib
+from .recommend import apply_deployed_layouts, find_options, host_memory_required_gib
 from .render import print_human, print_json
 from .scaling import (
     DEFAULT_INPUT_TOKENS,
@@ -284,6 +284,9 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
                           "serving": {"tier": "vllm", "kind": "MultiNodeEndpoint", "min_replicas": None},
                           "multinode": {
             "instance_type": opt.instance.name, "nodes": opt.nodes, "gpus": opt.total_gpus,
+            "tp_degree": opt.instance.num_gpus, "pp_degree": opt.nodes,
+            "layout": multinode.label(multinode.deployed(opt, model, args)),
+            "max_num_seqs": multinode.deployed(opt, model, args).max_seqs,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
             "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
     else:
@@ -537,9 +540,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.instance_type:
         opts, args.gpu_names, args.gpu_note = restrict_to_documented(
             recipe_for(model.architecture or "", model.model_id), opts, lambda o: o.instance.gpu)
-    # The throughput of the layout the manifest will carry, not of plain TP.
-    opts = apply_recipe_layouts(opts, recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
-                                args.users, args.tp)
+    # The throughput of the layout the manifest will carry, not of plain TP,
+    # and the sequences each engine runs at once (--max-num-seqs).
+    from .render import _expand_extra_args
+    opts = apply_deployed_layouts(opts, recipe, model, args.quant, args.kv_quant, args.users, args.tp,
+                                  user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram)
     opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
     best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
     _settle_speculative(best, recipe_for(model.architecture or "", model.model_id), args)

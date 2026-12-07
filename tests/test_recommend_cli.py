@@ -397,7 +397,7 @@ class TestPipelineParallelismNeverReachesTheLlmdTier:
     def test_an_automatic_fleet_stays_on_vllm(self, new_model):
         code, out, _err = new_model(["org/m", "--users", "100"], model=_model(**self.MODEL))
         assert code == 0
-        assert "PP=" in out, "the fixture model was expected to need pipeline parallelism"
+        assert re.search(r"\bPP\d", out), "the fixture model was expected to need pipeline parallelism"
         assert _manifest(out)["kind"] == "VLLMEndpoint"
 
     @pytest.mark.parametrize("tier", ["llm-d", "llm-d-disagg"])
