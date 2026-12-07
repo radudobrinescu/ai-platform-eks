@@ -36,25 +36,25 @@ def test_the_strategy(rgd):
     assert deploy["strategy"] == STRATEGY
 
 
-def test_a_whole_node_model_is_updated_without_surge(new_model):
+def test_a_whole_node_model_is_updated_without_surge(new_model):  # noqa: F811
     _, out, _ = new_model([], ergo(), STOCKHOLM)
     assert _manifest(out)["spec"]["surgeOnUpdate"] is False
 
 
-def test_a_small_model_keeps_the_default(new_model):
+def test_a_small_model_keeps_the_default(new_model):  # noqa: F811
     small = llama()
     small.params = int(8e9)
     _, out, _ = new_model([], small, STOCKHOLM)
     assert "surgeOnUpdate" not in _manifest(out)["spec"]
 
 
-def test_a_whole_node_model_on_llm_d_too(new_model):
+def test_a_whole_node_model_on_llm_d_too(new_model):  # noqa: F811
     _, out, _ = new_model(["--min-replicas", "0"], ergo(), STOCKHOLM)
     m = _manifest(out)
     assert m["kind"] == "LLMDEndpoint" and m["spec"]["surgeOnUpdate"] is False
 
 
-def test_a_small_model_on_llm_d_keeps_the_default(new_model):
+def test_a_small_model_on_llm_d_keeps_the_default(new_model):  # noqa: F811
     small = llama()
     small.params = int(8e9)
     _, out, _ = new_model(["--tier", "llm-d"], small, STOCKHOLM)

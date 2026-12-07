@@ -52,11 +52,11 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files '*.py' | grep -v '/.terraform/' | xargs -r python3 -m py_compile
-      - name: ruff (non-blocking style report)
+      - name: ruff
         run: |
           pip install ruff==0.17.5
-          # Report only — style drift shouldn't block a platform PR, but surface it.
-          ruff check --output-format=github ops/ platform/ || true
+          # Blocking: the repo is clean, keep it so.
+          ruff check --output-format=github .
 
   tests:
     name: pytest (unit tests + guards)
