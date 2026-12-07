@@ -618,25 +618,23 @@ def test_top_bar_cost_includes_bedrock_and_never_says_zero_approvals():
     assert "approval" not in last["top-health"] and "approval" not in last["top-agent"]
 
 
-@pytest.mark.parametrize("agent,text", [
+@pytest.mark.parametrize("agent,text,cls", [
     ({"state": "off", "reason": "no Kiro key: create the platform-health-agent-secrets Secret", "pending": 0},
-     "health agent: off"),
-    ({"state": "stale", "reason": "", "pending": 0}, "health agent: stale"),
-    ({"state": "unknown", "reason": "", "pending": 0}, "health agent: unknown"),
-    ({"state": "on", "reason": "", "pending": 2}, "2 fixes to approve"),
-    ({"state": "on", "reason": "", "pending": 1}, "1 fix to approve"),
-    ({"state": "on", "reason": "", "pending": 0}, ""),
+     "Health Agent: off", "off"),
+    ({"state": "on", "reason": "", "pending": 0}, "Health Agent: on", "on"),
+    ({"state": "stale", "reason": "", "pending": 0}, "Health Agent: stale", "stale"),
+    ({"state": "unknown", "reason": "", "pending": 0}, "Health Agent: unknown", "off"),
+    ({"state": "on", "reason": "", "pending": 2}, "Health Agent: 2 fixes to approve", "todo"),
+    ({"state": "on", "reason": "", "pending": 1}, "Health Agent: 1 fix to approve", "todo"),
 ])
-def test_health_agent_chip_states(agent, text):
+def test_health_agent_chip_states(agent, text, cls):
     s = dict(new_sections(), healthAgent=dict(agent, updatedAt=0))
     _, out = scenario(s, "__out.html = $('top-agent').innerHTML; __out.display = $('top-agent').style.display;"
-                         "__out.title = $('top-agent').title || '';")
-    if text:
-        assert text in out["html"] and out["display"] != "none"
-    else:
-        assert out["display"] == "none"
+                         "__out.title = $('top-agent').title || ''; __out.cls = $('top-agent').className;")
+    assert out["html"] == text and out["display"] != "none"
+    assert out["cls"] == "pill agent " + cls
     if agent["state"] == "off":
-        assert "platform-health-agent-secrets" in out["title"]
+        assert "platform-health-agent-secrets" in out["title"] and "PLATFORM-HEALTH-AGENT.md" in out["title"]
 
 
 def test_alerts_come_only_from_attention():
@@ -729,7 +727,9 @@ def test_teams_empty_state_points_at_platformctl():
 
 def test_health_view_agent_card_and_compact_argo_grid():
     last, _ = panels(new_sections())
-    assert "off" in last["health-agent"] and "platform-health-agent-secrets" in last["health-agent"]
+    assert '<div class="ag-state off">off</div>' in last["health-agent"]
+    assert "platform-health-agent-secrets" in last["health-agent"]
+    assert "<h3>Health Agent</h3>" in page()
     argo = last["argo-sync"]
     assert "14 healthy" in argo and "models-inference" in argo and argo.count("argo-chip") >= 1
 

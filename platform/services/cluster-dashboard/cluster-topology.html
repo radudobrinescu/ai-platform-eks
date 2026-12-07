@@ -287,7 +287,7 @@ tbody tr:hover{background:var(--surface-2)}
 .pill.bad .cw,.pill.crit .cw{color:var(--red);font-weight:700}
 .pill.crit{border-color:rgba(248,113,113,.45)}
 .pill.info{border-color:rgba(99,102,241,.4)} .pill.info .ci{color:var(--accent);font-weight:700}
-.pill.agent{color:var(--text-2)} .pill.agent.off{color:var(--text-muted);border-style:dashed}
+.pill.agent{color:var(--text-2)} .pill.agent.off{color:var(--text-muted);border-style:dashed} .pill.agent.on{color:var(--text-muted)}
 .pill.agent.todo{border-color:rgba(52,211,153,.45);color:var(--green);font-weight:700}
 .pill.agent.stale{border-color:rgba(251,191,36,.35);color:var(--amber)}
 a.pill{text-decoration:none;color:inherit}
@@ -504,7 +504,7 @@ details.ev-old summary{cursor:pointer;font-size:11.5px;color:var(--text-muted);m
           <div class="card"><div class="card-h"><h3>States in progress</h3><span class="muted" style="font-size:11px">elapsed / budget before it becomes an alert</span></div><div id="health-states"></div></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:16px">
-          <div class="card agent-card"><div class="card-h"><h3>Platform Health Agent</h3></div><div id="health-agent"></div></div>
+          <div class="card agent-card"><div class="card-h"><h3>Health Agent</h3></div><div id="health-agent"></div></div>
           <div class="card"><div class="card-h"><h3>Argo CD</h3></div><div id="argo-sync"></div></div>
         </div>
       </div>
@@ -1069,8 +1069,10 @@ function topbar() {
     hb.style.display = n ? '' : 'none';
   }
 }
-// Health agent chip: "health agent: off" (grey, how to enable in the tooltip),
-// "N fixes to approve" when it waits on you, nothing when on and idle.
+// Health Agent chip: "Health Agent: off" (grey, how to enable in the tooltip),
+// "Health Agent: on" (muted), "Health Agent: stale" (amber), "Health Agent:
+// N fixes to approve" (highlighted) when it waits on you.
+const AGENT = 'Health Agent';
 function topAgent() {
   const a = agentInfo(),
     el = $('top-agent');
@@ -1078,19 +1080,23 @@ function topAgent() {
     cls = 'pill agent',
     title = '';
   if (a.pending > 0 && a.state !== 'off') {
-    html = `${a.pending} fix${a.pending === 1 ? '' : 'es'} to approve`;
+    html = `${AGENT}: ${a.pending} fix${a.pending === 1 ? '' : 'es'} to approve`;
     cls += ' todo';
-    title = 'The Platform Health Agent proposes fixes — open Health to review them';
+    title = 'The Health Agent proposes fixes — open Health to review them';
   } else if (a.state === 'off') {
-    html = 'health agent: off';
+    html = `${AGENT}: off`;
     cls += ' off';
-    title = `${a.reason || 'The Platform Health Agent is off'}. ${AGENT_HOWTO}`;
+    title = `${a.reason || 'The Health Agent is off'}. ${AGENT_HOWTO}`;
+  } else if (a.state === 'on') {
+    html = `${AGENT}: on`;
+    cls += ' on';
+    title = 'Watching events; it investigates failures and proposes fixes for you to approve.';
   } else if (a.state === 'stale') {
-    html = 'health agent: stale';
+    html = `${AGENT}: stale`;
     cls += ' stale';
     title = `No heartbeat from the event watcher for over 5 minutes (last ${ago(a.updatedAt)}). Check the event-watcher pod in ai-platform.`;
   } else if (a.state === 'unknown') {
-    html = 'health agent: unknown';
+    html = `${AGENT}: unknown`;
     cls += ' off';
     title = 'The dashboard cannot read the agent’s heartbeat (agent database unreachable?).';
   }

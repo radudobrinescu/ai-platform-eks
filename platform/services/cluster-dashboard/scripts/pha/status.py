@@ -1,6 +1,6 @@
 """The agent's heartbeat: the event watcher writes whether it is on to the
 agent database (table agent_status) at start and every minute, also while it
-idles without a Kiro key, so the dashboard can show "health agent: off"
+idles without a Kiro key, so the dashboard can show "Health Agent: off"
 instead of a permanent "0 approvals"."""
 from __future__ import annotations
 
