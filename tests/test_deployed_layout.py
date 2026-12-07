@@ -172,7 +172,7 @@ class TestUsersAtOnce:
 
     def test_the_summary_says_the_most_it_runs_at_once(self, new_model):
         out = new_model([], ergo())
-        assert re.search(r"at 64 users,?\s+the most it runs at once", " ".join(out.split()))
+        assert re.search(r"at 64 concurrent users \(max; more queue\)", " ".join(out.split()))
 
     def test_a_fleet_is_sized_on_the_cap(self, new_model):
         d = json.loads(new_model(["--json", "--users", "200"], ergo()))
