@@ -52,6 +52,10 @@ configMapGenerator:
       - dashboard__prom.py=scripts/dashboard/prom.py
       - dashboard__snapshot.py=scripts/dashboard/snapshot.py
       - dashboard__sources.py=scripts/dashboard/sources.py
+      - dashboard__states_infra.py=scripts/dashboard/states_infra.py
+      - dashboard__states.py=scripts/dashboard/states.py
+      - dashboard__memory.py=scripts/dashboard/memory.py
+      - dashboard__classify_common.py=scripts/dashboard/classify_common.py
       - dashboard__logs.py=scripts/dashboard/logs.py
       - dashboard__quantities.py=scripts/dashboard/quantities.py
       - dashboard__pods.py=scripts/dashboard/pods.py

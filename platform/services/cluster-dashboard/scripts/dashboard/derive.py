@@ -9,9 +9,13 @@ yet").
 from __future__ import annotations
 
 from dashboard import cost as dcost
-from dashboard.approvals import health_agent
-from dashboard.logs import tail_text
 from dashboard import models as m
+from dashboard.approvals import health_agent
+from dashboard.classify_common import Context
+from dashboard.logs import tail_text
+from dashboard.memory import Memory
+from dashboard.states import classify
+from pha import loading
 
 
 def _first(view: dict, name: str) -> dict:
@@ -19,12 +23,27 @@ def _first(view: dict, name: str) -> dict:
     return items[0] if items else {}
 
 
-def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | None = None) -> tuple[dict, list[str]]:
+def _budgets(view: dict) -> dict[str, int]:
+    """Engine budget of every serving CR (pha.loading.engine_budget of its extraEnv)."""
+    return {cr["metadata"]["name"]: loading.engine_budget((cr.get("spec") or {}).get("extraEnv"))
+            for _p, mode in m.SERVING_KINDS for cr in view.get(mode, [])}
+
+
+def _loading_pods(ctx: Context) -> set[str]:
+    return {p["metadata"]["name"] for p in ctx.pods
+            if loading.is_loading(p, ctx.now, ctx.budgets.get(ctx.owner.get(p["metadata"]["name"], ""),
+                                                             loading.DEFAULT_BUDGET_SEC))}
+
+
+def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | None = None,
+            memory: Memory | None = None) -> tuple[dict, list[str]]:
     """(sections, notes). `notes` are data problems worth surfacing (for
     example an invalid price ConfigMap, replaced by the shipped table); they
     never stop the computation. The app publishes them in the status section
-    and logs them when they change. `now` (seconds since the epoch) is used
-    for the one state that depends on time: a model waking from zero."""
+    and logs them when they change. `now` (seconds since the epoch) times the
+    states (dashboard.states); `memory` is what the derive loop keeps between
+    passes (a fresh one: the result of a first pass)."""
+    memory = memory if memory is not None else Memory()
     notes = []
     nodes, alerts = m.node_records(view.get("nodes", []))
     m.apply_usage(nodes, inputs.get("usage"))
@@ -58,13 +77,25 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     nodes = m.enrich_nodes(nodes, pods, dcgm)
 
     events = view.get("events-inference", [])
-    provisioning = m.provisioning_warnings(m.events_of_kind(view.get("events-nodeclaim", []), "NodeClaim"))
+    claims = m.nodeclaim_records(view.get("nodeclaims", []))
+    provisioning = m.provisioning_warnings(
+        m.active_provisioning(m.events_of_kind(view.get("events-nodeclaim", []), "NodeClaim"), claims))
     pods_by_name = {(p["metadata"].get("namespace"), p["metadata"]["name"]): p for p in view.get("pods", [])}
     logs = inputs.get("logs") or {}
+    argocd = m.argocd_records(view.get("argocd", []))
+    ctx = Context(now=now if now is not None else 0.0, endpoints=endpoints, models=models,
+                  pods=[p for p in view.get("pods", []) if p["metadata"].get("namespace") == "inference"],
+                  owner={p["name"]: p["model"] for p in pods if p.get("model")}, budgets=_budgets(view),
+                  nodes=nodes, raw_nodes=view.get("nodes", []), claims=claims, provisioning=provisioning,
+                  argocd=argocd, health=met.get("health") or {}, logs=logs, first_seen=memory.first_seen)
+    states, attention, model_states = classify(ctx)
+    memory.first_seen.sweep()
+    for model in models:
+        model["state"] = model_states.get(model["name"], "serving")
     m.deploy_diagnostics(
         models, pods, m.events_of_kind(events, "Pod"), provisioning,
         pod_status=lambda name: (pods_by_name.get(("inference", name)) or {}).get("status"),
-        log_tail=lambda name, _container: "\n".join(tail_text(logs.get(name))))
+        log_tail=lambda name, _container: "\n".join(tail_text(logs.get(name))), muted_pods=_loading_pods(ctx))
     ext = m.cost_ext(models, met)
 
     hpas = view.get("hpas", [])
@@ -79,12 +110,11 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     available, pending = (inputs.get("approvals") or (False, 0))[:2]
 
     return {
-        "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints, "nodeAlerts": alerts, "cost": cost,
-        "models": models, "teams": met.get("teams", []), "gpu": gpu,
-        "argocd": m.argocd_records(view.get("argocd", [])), "autoscaling": autoscaling,
-        "costExt": ext, "provisioning": provisioning,
-        "nodePools": m.nodepool_records(view.get("nodepools", [])),
-        "nodeClaims": m.nodeclaim_records(view.get("nodeclaims", [])),
+        "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints,
+        "nodeAlerts": alerts, "cost": cost, "models": models, "teams": met.get("teams", []), "gpu": gpu,
+        "argocd": argocd, "autoscaling": autoscaling, "costExt": ext, "provisioning": provisioning,
+        "states": states, "attention": attention,
+        "nodePools": m.nodepool_records(view.get("nodepools", [])), "nodeClaims": claims,
         "approvals": {"available": available, "pending": pending},
         "logs": logs,
         "healthAgent": health_agent(inputs.get("approvals"), now if now is not None else 0.0),

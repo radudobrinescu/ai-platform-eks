@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from dashboard.endpoints import SETTLED, model_status
 from dashboard.pods import deploy_pod
+from pha.loading import epoch
 
 
 # Karpenter warning reasons that explain a GPU deploy stuck on capacity.
@@ -25,6 +26,33 @@ def event_record(e: dict) -> dict:
 
 def events_of_kind(items: list[dict], kind: str) -> list[dict]:
     return [event_record(e) for e in items if (e.get("involvedObject", {}) or {}).get("kind") == kind]
+
+
+def claim_pool(claim_name: str, claims: dict[str, dict]) -> str:
+    """The NodePool of a NodeClaim: its record's, else its name without the
+    random suffix (Karpenter names claims <pool>-<suffix>; a claim that failed
+    to launch is often deleted before its event is read)."""
+    rec = claims.get(claim_name)
+    return rec["pool"] if rec and rec.get("pool") else claim_name.rsplit("-", 1)[0]
+
+
+def active_provisioning(nodeclaim_events: list[dict], nodeclaims: list[dict]) -> list[dict]:
+    """The events not cleared by a later launch: an event (capacity error,
+    ...) is dropped once a NodeClaim of the same pool created after it has
+    launched, since Karpenter has then found capacity."""
+    claims = {c["name"]: c for c in nodeclaims}
+    launched: dict[str, float] = {}
+    for c in nodeclaims:
+        created = epoch(c.get("created"))
+        if c.get("launched") and created is not None:
+            launched[c["pool"]] = max(launched.get(c["pool"], 0.0), created)
+    out = []
+    for e in nodeclaim_events:
+        at = epoch(e.get("ts"))
+        newest = launched.get(claim_pool(e.get("obj", ""), claims))
+        if at is None or newest is None or at > newest:
+            out.append(e)
+    return out
 
 
 def provisioning_warnings(nodeclaim_events: list[dict]) -> list[dict]:
@@ -66,13 +94,15 @@ def log_tail_targets(endpoints: list[dict], pods: list[dict],
 
 def deploy_diagnostics(models: list[dict], pods: list[dict], pod_events: list[dict],
                        provisioning: list[dict], pod_status: Callable[[str], dict | None],
-                       log_tail: Callable[[str, str], str]) -> None:
+                       log_tail: Callable[[str, str], str], muted_pods: frozenset | set = frozenset()) -> None:
     """Attach a `deploy` block to every self-hosted model that is starting or
     failing (not running, not scaled to zero): its pod's phase and waiting
     reason, the most useful recent events, GPU capacity warnings when the pod
     is unschedulable, and a log tail while the model loads. `pod_status(name)`
     returns the pod's `status` object; `log_tail(pod, container)` returns
-    recent log text."""
+    recent log text. Readiness-probe failures (Unhealthy) of a pod that is
+    still loading (`muted_pods`) are expected: they are marked `muted` and
+    listed after the others."""
     ev_index: dict = {}
     for e in pod_events:
         ev_index.setdefault(e["obj"], []).append(e)
@@ -89,11 +119,13 @@ def deploy_diagnostics(models: list[dict], pods: list[dict], pod_events: list[di
             # (The pre-rebuild sort put Normal events first, contrary to its
             # own comment; fixed here.)
             picked, reasons = [], set()
-            for e in sorted(evs, key=lambda e: (e["type"] == "Warning", e["ts"]), reverse=True):
+            muted = pod["name"] in muted_pods
+            for e in sorted(evs, key=lambda e: (not (muted and e["reason"] == "Unhealthy"), e["type"] == "Warning",
+                                                e["ts"]), reverse=True):
                 if e["reason"] in reasons:
                     continue
                 reasons.add(e["reason"])
-                picked.append(e)
+                picked.append(dict(e, muted=muted and e["reason"] == "Unhealthy"))
                 if len(picked) >= 4:
                     break
             dep["events"] = picked

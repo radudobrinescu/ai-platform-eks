@@ -181,9 +181,15 @@ def project_karpenter(o: dict) -> dict:
 
 
 def project_argo(o: dict) -> dict:
+    """Sync and health with the times the classifier needs: when the health
+    last changed, and the last sync operation's phase, start and message."""
     st = o.get("status", {}) or {}
-    return {"metadata": _meta(o), "status": {"sync": {"status": (st.get("sync") or {}).get("status")},
-                                             "health": {"status": (st.get("health") or {}).get("status")}}}
+    health, op = st.get("health") or {}, st.get("operationState") or {}
+    return {"metadata": _meta(o), "status": {
+        "sync": {"status": (st.get("sync") or {}).get("status"), "revision": (st.get("sync") or {}).get("revision")},
+        "health": {"status": health.get("status"), "lastTransitionTime": health.get("lastTransitionTime")},
+        "operationState": {k: op.get(k) for k in ("phase", "startedAt", "finishedAt", "message")},
+        "reconciledAt": st.get("reconciledAt")}}
 
 
 def project_ingress(o: dict) -> dict:

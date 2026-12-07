@@ -5,6 +5,7 @@ import pytest
 
 from dashboard import config, dcgm, models, prom
 from dashboard.k8s import project_argo
+from pha.loading import epoch
 
 
 def test_parse_text_handles_labels_comments_and_filters():
@@ -378,10 +379,16 @@ def test_compute_publishes_node_pools_and_claims_and_copes_without_karpenter():
 ])
 def test_argocd_app_without_status_shows_a_question_mark(app):
     """Never None: the UI prints the values as they are ("null · null")."""
-    assert models.argocd_records([project_argo(app)]) == [{"name": "new-app", "sync": "?", "health": "?"}]
-    assert models.argocd_records([app]) == [{"name": "new-app", "sync": "?", "health": "?"}]
+    unreported = {"name": "new-app", "sync": "?", "health": "?", "healthSince": None, "opPhase": None,
+                  "opStartedAt": None, "opMessage": None}
+    assert models.argocd_records([project_argo(app)]) == [unreported]
+    assert models.argocd_records([app]) == [unreported]
 
 
 def test_argocd_records_keep_reported_status():
-    app = {"metadata": {"name": "litellm"}, "status": {"sync": {"status": "OutOfSync"}, "health": {"status": "Degraded"}}}
-    assert models.argocd_records([project_argo(app)]) == [{"name": "litellm", "sync": "OutOfSync", "health": "Degraded"}]
+    app = {"metadata": {"name": "litellm"}, "status": {
+        "sync": {"status": "OutOfSync"}, "health": {"status": "Degraded", "lastTransitionTime": "2026-12-07T06:42:32Z"},
+        "operationState": {"phase": "Failed", "startedAt": "2026-12-07T06:33:12Z", "message": "one  failed"}}}
+    assert models.argocd_records([project_argo(app)]) == [{
+        "name": "litellm", "sync": "OutOfSync", "health": "Degraded", "healthSince": epoch("2026-12-07T06:42:32Z"),
+        "opPhase": "Failed", "opStartedAt": epoch("2026-12-07T06:33:12Z"), "opMessage": "one failed"}]

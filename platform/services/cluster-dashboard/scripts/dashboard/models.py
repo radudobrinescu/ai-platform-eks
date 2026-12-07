@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dashboard.autoscaling import attach_scale, autoscaling_status, quantile_map  # noqa: F401
 from dashboard.cost import model_cost, tok_per_dollar
-from dashboard.diagnostics import (PROVISION_HINTS, deploy_diagnostics, event_record, events_of_kind,  # noqa: F401
+from dashboard.diagnostics import (PROVISION_HINTS, active_provisioning, claim_pool, deploy_diagnostics, event_record, events_of_kind,  # noqa: F401
                                    log_container, log_tail_targets, provisioning_warnings)
 from dashboard.endpoints import (SERVING_KINDS, SETTLED, WAKE_MARGIN_SEC, endpoint_records, gpu_label,  # noqa: F401
                                  model_status, normalize_endpoint, waking_from_zero)
@@ -20,6 +20,7 @@ from dashboard.nodes import (CAPACITY_TYPE_KEY, GPU_RESOURCE, INSTANCE_FAMILY_KE
                              nodeclaim_records, nodepool_records)
 from dashboard.pods import deploy_pod, owned_by, owning_model, pod_records  # noqa: F401
 from dashboard.quantities import _int_or, cpu_m, mem_mi, quantity  # noqa: F401
+from pha.loading import epoch
 
 
 EMPTY_LITELLM = {"perModel": {}, "teams": [], "trend": [], "health": {}, "byTeam": [], "byUser": []}
@@ -113,13 +114,22 @@ def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
 
 
 def argocd_records(items: list[dict]) -> list[dict]:
-    """Name, sync and health of each Argo CD Application; "?" for a status
-    Argo CD has not reported yet (the projection keeps such a field as None)."""
+    """Name, sync and health of each Argo CD Application ("?" for a status
+    Argo CD has not reported yet), when the health last changed
+    (`healthSince`, epoch s) and the last sync operation (`opPhase`,
+    `opStartedAt`, `opMessage`); None when not reported."""
     def reported(app: dict, field: str) -> str:
         return ((app.get("status") or {}).get(field) or {}).get("status") or "?"
 
-    return [{"name": a["metadata"]["name"], "sync": reported(a, "sync"), "health": reported(a, "health")}
-            for a in items]
+    out = []
+    for a in items:
+        st = a.get("status") or {}
+        op = st.get("operationState") or {}
+        out.append({"name": a["metadata"]["name"], "sync": reported(a, "sync"), "health": reported(a, "health"),
+                    "healthSince": epoch((st.get("health") or {}).get("lastTransitionTime")),
+                    "opPhase": op.get("phase"), "opStartedAt": epoch(op.get("startedAt")),
+                    "opMessage": " ".join((op.get("message") or "").split())[:300] or None})
+    return out
 
 
 def cost_ext(models: list[dict], litellm: dict) -> dict:
