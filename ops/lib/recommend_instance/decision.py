@@ -86,10 +86,10 @@ def users_text(opt, vram, args, floor: float) -> str:
     """How many users one replica runs at once, and at what speed each."""
     u = users_at_once(opt, vram, args.safety_margin, floor)
     if u.at_cap:
-        return f"~{u.speed:.0f} tok/s each at {u.users:,} users, the most it runs at once"
+        return f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (max; more queue)"
     if u.users == 1 and u.one_user < floor:
         return f"~{u.one_user:.0f} tok/s for one user, under {floor:.0f} tok/s"
-    return f"~{u.speed:.0f} tok/s each at {u.users:,} users (the most at {floor:.0f} tok/s or more each)"
+    return f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (the most at {floor:.0f} tok/s or more each)"
 
 
 def _band() -> str:
