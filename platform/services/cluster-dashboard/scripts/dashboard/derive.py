@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dashboard import cost as dcost
 from dashboard import models as m
+from dashboard.activity import event_item
 from dashboard.approvals import health_agent
 from dashboard.classify_common import Context
 from dashboard.logs import tail_text
@@ -45,6 +46,21 @@ def _loading_pods(ctx: Context) -> set[str]:
     return {p["metadata"]["name"] for p in ctx.pods
             if loading.is_loading(p, ctx.now, ctx.budgets.get(ctx.owner.get(p["metadata"]["name"], ""),
                                                              loading.DEFAULT_BUDGET_SEC))}
+
+
+def _feed(view: dict, ctx: Context, memory: Memory, loading_pods: set[str], models: list[dict],
+          claims: list[dict]) -> list[dict]:
+    """Add this pass's events and transitions to the activity feed; return the feed."""
+    for e in view.get("events-inference", []) + view.get("events-nodeclaim", []):
+        io, meta = e.get("involvedObject") or {}, e.get("metadata") or {}
+        if e.get("reason") == "Unhealthy" and io.get("name") in loading_pods:
+            continue                    # readiness probe of a loading model: expected
+        item = event_item(e, ctx.owner.get(io.get("name", "")) if io.get("kind") == "Pod" else None)
+        if item:
+            memory.activity.add(item, key=("event", meta.get("namespace"), meta.get("name") or io.get("name"),
+                                           e.get("reason")))
+    memory.activity.observe(ctx.now, models, ctx.nodes, ctx.argocd, claims)
+    return memory.activity.items(ctx.now)
 
 
 def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | None = None,
@@ -108,10 +124,12 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     for model in models:
         model["state"] = model_states.get(model["name"], "serving")
         model["lastLoad"] = memory.last_loads.get(model["name"]) if model["tier"] != "bedrock" else None
+    loading_pods = _loading_pods(ctx)
+    activity = _feed(view, ctx, memory, loading_pods, models, claims)
     m.deploy_diagnostics(
         models, pods, m.events_of_kind(events, "Pod"), provisioning,
         pod_status=lambda name: (pods_by_name.get(("inference", name)) or {}).get("status"),
-        log_tail=lambda name, _container: "\n".join(tail_text(logs.get(name))), muted_pods=_loading_pods(ctx))
+        log_tail=lambda name, _container: "\n".join(tail_text(logs.get(name))), muted_pods=loading_pods)
     ext = m.cost_ext(models, met)
 
     hpas = view.get("hpas", [])
@@ -129,7 +147,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
         "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints,
         "nodeAlerts": alerts, "cost": cost, "models": models, "teams": met.get("teams", []), "gpu": gpu,
         "argocd": argocd, "autoscaling": autoscaling, "costExt": ext, "provisioning": provisioning,
-        "states": states, "attention": attention, "windows": WINDOWS,
+        "states": states, "attention": attention, "windows": WINDOWS, "activity": activity,
         "nodePools": m.nodepool_records(view.get("nodepools", [])), "nodeClaims": claims,
         "approvals": {"available": available, "pending": pending},
         "logs": logs,

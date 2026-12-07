@@ -1,4 +1,38 @@
 {
+  "activity": [
+    {
+      "kind": "k8s-event",
+      "level": "warn",
+      "message": "FailedScheduling: 0/6 nodes are available: insufficient nvidia.com/gpu",
+      "model": "gemma-12b",
+      "obj": "inference/gemma-12b-llmd-7c9d-abcde",
+      "ts": 1795168740.0
+    },
+    {
+      "kind": "k8s-event",
+      "level": "warn",
+      "message": "FailedScheduling: 0/6 nodes are available: 6 Insufficient nvidia.com/gpu",
+      "model": "mistral-7b",
+      "obj": "inference/mistral-7b-llmd-5b7c9d6f4-k8x2p",
+      "ts": 1795168710.0
+    },
+    {
+      "kind": "k8s-event",
+      "level": "warn",
+      "message": "InsufficientCapacityError: could not launch: InsufficientInstanceCapacity for g6.4xlarge",
+      "model": null,
+      "obj": "nodeclaim/gpu-inference-x1",
+      "ts": 1795168680.0
+    },
+    {
+      "kind": "k8s-event",
+      "level": "info",
+      "message": "SuccessfulRescale: New size: 2; reason: external metric above target",
+      "model": null,
+      "obj": "inference/keda-hpa-gemma-12b-llmd",
+      "ts": 1795168200.0
+    }
+  ],
   "approvals_available": false,
   "approvals_pending": 0,
   "argocd": [

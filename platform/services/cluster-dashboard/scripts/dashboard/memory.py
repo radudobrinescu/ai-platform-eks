@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Hashable
 
+from dashboard.activity import Activity
+
 
 class FirstSeen:
     """When each key was first seen in an unbroken run of derive passes. A
@@ -33,3 +35,4 @@ class Memory:
     def __init__(self):
         self.first_seen = FirstSeen()
         self.last_loads: dict[str, dict] = {}        # model -> {seconds, endedAt}
+        self.activity = Activity()
