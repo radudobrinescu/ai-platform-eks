@@ -157,14 +157,6 @@ class TestPage:
         # Workers are "joined" while the leader loads (review §4, loading states).
         assert "leader" in d and "worker 1" in d and "joined" in d
 
-    def test_infra_names_each_nodes_place_in_the_group(self, with_group):
-        gpu = infra_panels(with_group)["infra-gpu"]
-        block = gpu[gpu.index('class="ggroup"'):]
-        assert "<b>big</b>" in block and '<span class="gn-role">leader</span>' in block
-        assert '<span class="gn-role">worker 1</span>' in block
-        part = gpu[gpu.index(">gpu-large<"):]
-        assert part.index(NODES[0].split(".")[0]) < part.index(NODES[1].split(".")[0])
-
     def test_gpu_large_is_described_and_sorted_with_the_gpu_pools(self, with_group):
         pools = infra_panels(with_group)["infra-nodepools"]
         assert "GPU · large models (p5, p6), local NVMe" in pools

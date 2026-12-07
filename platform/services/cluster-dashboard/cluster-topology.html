@@ -287,7 +287,7 @@ tbody tr:hover{background:var(--surface-2)}
 .pill.bad .cw,.pill.crit .cw{color:var(--red);font-weight:700}
 .pill.crit{border-color:rgba(248,113,113,.45)}
 .pill.info{border-color:rgba(99,102,241,.4)} .pill.info .ci{color:var(--accent);font-weight:700}
-.pill.agent{color:var(--text-2)} .pill.agent.off{color:var(--text-muted);border-style:dashed}
+.pill.agent{color:var(--text-2)} .pill.agent.off{color:var(--text-muted);border-style:dashed} .pill.agent.on{color:var(--text-muted)}
 .pill.agent.todo{border-color:rgba(52,211,153,.45);color:var(--green);font-weight:700}
 .pill.agent.stale{border-color:rgba(251,191,36,.35);color:var(--amber)}
 a.pill{text-decoration:none;color:inherit}
@@ -504,7 +504,7 @@ details.ev-old summary{cursor:pointer;font-size:11.5px;color:var(--text-muted);m
           <div class="card"><div class="card-h"><h3>States in progress</h3><span class="muted" style="font-size:11px">elapsed / budget before it becomes an alert</span></div><div id="health-states"></div></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:16px">
-          <div class="card agent-card"><div class="card-h"><h3>Platform Health Agent</h3></div><div id="health-agent"></div></div>
+          <div class="card agent-card"><div class="card-h"><h3>Health Agent</h3></div><div id="health-agent"></div></div>
           <div class="card"><div class="card-h"><h3>Argo CD</h3></div><div id="argo-sync"></div></div>
         </div>
       </div>
@@ -550,10 +550,6 @@ let mtab = 'all',
   selectedNode = null,
   selectedTeam = null,
   curV = 'overview',
-  prevM = {},
-  prevN = null,
-  prevS = {},
-  activity = [],
   invs = [],
   lastSearch = [];
 const NAVIX = { overview: 0, models: 1, teams: 2, cost: 3, infra: 4, health: 5 };
@@ -584,7 +580,7 @@ function relTime(iso) {
   if (d < 86400) return Math.round(d / 3600) + 'h';
   return Math.round(d / 86400) + 'd';
 }
-const hist = { rpm: [], tok: [], cost: [], gpu: [] };
+const hist = { rpm: [], cost: [] };
 const $ = (id) => document.getElementById(id);
 // The one escaping helper: every value interpolated into HTML goes through
 // esc() or a number formatter below. Values never go into inline JavaScript:
@@ -612,24 +608,12 @@ const tierBadge = (t) => {
   const x = TIERS[t] || ['?', 'b-none'];
   return `<span class="badge2 ${x[1]}">${x[0]}</span>`;
 };
-// Model state -> [class of its dot and pill, words]. Two states are no
-// problem and never an alert: "scaled-to-zero" (an llm-d model idle at zero
-// replicas: holds no GPU, costs nothing, the next request starts it) and
-// "waking" (starting from zero within the time its router holds a request;
-// after that the backend reports "deploying").
-const mstate = (s) =>
-  s === 'running'
-    ? ['ok', 'running']
-    : s === 'error'
-      ? ['bad', 'error']
-      : s === 'waking'
-        ? ['info', 'waking']
-        : s === 'scaled-to-zero'
-          ? ['zero', 'scaled to zero']
-          : ['warn', 'deploying'];
-// The backend's model `state` (overhaul contract) when it sends one; the
-// legacy `status` otherwise. Only "failed" and "degraded" are problems; the
-// others are states in progress or at rest.
+// The backend's model `state` -> [class of its dot and pill, words]. Only
+// "failed" and "degraded" are problems; the others are states in progress or
+// at rest. Two are never an alert: "scaled-to-zero" (an llm-d model idle at
+// zero replicas: holds no GPU, costs nothing, the next request starts it)
+// and "waking" (starting from zero within the time its router holds a
+// request; after that the backend reports "waiting-for-capacity").
 const MSTATE = {
   serving: ['ok', 'serving'],
   loading: ['info', 'loading'],
@@ -639,16 +623,14 @@ const MSTATE = {
   failed: ['bad', 'failed'],
   degraded: ['warn', 'degraded'],
 };
-const mstateOf = (m) => (m && m.state && MSTATE[m.state]) || mstate(m && m.status);
-const mServing = (m) => (m.state ? m.state === 'serving' : m.status === 'running');
+const mstateOf = (m) => MSTATE[m && m.state] || ['warn', 'deploying'];
+const mServing = (m) => m.state === 'serving';
 const mdot = (m) => `<span class="dot ${mstateOf(m)[0]}"></span>`;
 const mpill = (m) => `<span class="st ${mstateOf(m)[0]}">${mstateOf(m)[1]}</span>`;
 // A multi-node model counts nodes: a group serves once every node of it is ready.
-const groupReadyN = (g) => (g.ready != null ? g.ready : (g.members || []).filter((x) => x.ready).length);
-const groupReady = (m) => `${groupReadyN(m.group)} of ${m.group.nodes * (m.replicas || 1)} nodes ready`;
+const groupReady = (m) => `${m.group.ready} of ${m.group.nodes * (m.replicas || 1)} nodes ready`;
 const groupProgress = (m) => (m.group && !mServing(m) ? ` <span class="muted">${groupReady(m)}</span>` : '');
-const mquiet = (m) =>
-  m.state ? m.state === 'scaled-to-zero' || m.state === 'waking' : m.status === 'scaled-to-zero' || m.status === 'waking';
+const mquiet = (m) => m.state === 'scaled-to-zero' || m.state === 'waking';
 const nowS = () => Date.now() / 1000;
 const isNum = (v) => typeof v === 'number' && isFinite(v);
 // Seconds as "42s", "4m", "1h05m"; `precise` keeps the seconds under an hour ("7m04s").
@@ -667,8 +649,8 @@ function dur(sec, precise) {
 const usdOr = (v) => (isNum(v) ? '$' + v.toFixed(2) : '—');
 const pctTxt = (v) => (isNum(v) ? Math.round(v) + '%' : '—');
 const gib = (mi) => (isNum(mi) ? (mi / 1024).toFixed(1) : '—');
-// Every number says its window: the backend's `windows` (contract), else today's 5 min.
-const win = (k) => ((D.windows || {})[k] || { traffic: '5m', now: '60s', latency: '5m', gpu: 'now' }[k]);
+// Every number says its window (the backend's `windows`).
+const win = (k) => (D.windows || {})[k] || '—';
 const winWords = (k) => {
   const w = String(win(k));
   const m = /^(\d+)\s*([smh])$/.exec(w);
@@ -780,8 +762,7 @@ const DATA_SECTIONS = [
   ['provisioning', []],
 ];
 const K8S_SECTIONS = ['nodes', 'pods', 'endpoints', 'nodeAlerts', 'cost', 'approvals', 'meta'];
-// Sections of the overhaul contract. Copied only when the backend sends them:
-// an older backend has none, and the page then uses today's fields.
+// Sections /data.json carries as they are (absent until the backend's first derive).
 const NEW_SECTIONS = ['states', 'attention', 'healthAgent', 'activity', 'logs', 'windows', 'gpuSummary'];
 let S = {},
   k8sAt = 0,
@@ -797,7 +778,6 @@ function toD(sec) {
   const d = {};
   for (const [k, def] of DATA_SECTIONS) d[k] = sec[k] == null ? def : sec[k];
   for (const k of NEW_SECTIONS) if (sec[k] != null) d[k] = sec[k];
-  if (d.healthAgent == null && sec.approvals && sec.approvals.healthAgent) d.healthAgent = sec.approvals.healthAgent;
   const a = sec.approvals || {},
     meta = sec.meta || {},
     st = sec.status || {};
@@ -813,15 +793,11 @@ function toD(sec) {
     ts: k8sAt,
   });
 }
-function setData(d) {
-  D = d;
-  diffActivity();
-}
 function applySections(sections, full) {
   const before = JSON.stringify(S.approvals || null);
   S = full ? Object.assign({}, sections) : Object.assign({}, S, sections);
   if (Object.keys(sections).some((k) => K8S_SECTIONS.includes(k))) k8sAt = Date.now() / 1000;
-  setData(toD(S));
+  D = toD(S);
   if (!started) {
     started = true;
     pushHist();
@@ -904,7 +880,7 @@ function stopPolling() {
   pollTimer = retryTimer = null;
 }
 async function loadInvestigations() {
-  const ha = S.healthAgent || (S.approvals || {}).healthAgent;
+  const ha = S.healthAgent;
   if (!(S.approvals || {}).available || (ha && ha.state === 'off' && !ha.pending)) {
     invs = [];
     return;
@@ -982,51 +958,10 @@ function pushHist() {
     hist.rpm,
     m.reduce((s, x) => s + (x.rpm || 0), 0),
   );
-  push(hist.tok, Math.round(m.reduce((s, x) => s + (x.tps || 0), 0) * 60));
   push(hist.cost, (D.cost || {}).hourly || 0);
-  const g = (D.gpu || []).flatMap((x) => x.util || []);
-  push(hist.gpu, g.length ? Math.round(g.reduce((a, b) => a + b, 0) / g.length) : 0);
 }
-function diffActivity() {
-  const t = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const cur = {};
-  (D.models || []).forEach((m) => (cur[m.name] = mstate(m.status)[1]));
-  for (const n in cur) {
-    if (!(n in prevM)) activity.unshift([t, `Model "${n}" appeared → ${cur[n]}`]);
-    else if (prevM[n] !== cur[n]) activity.unshift([t, `Model "${n}" → ${cur[n]}`]);
-  }
-  for (const n in prevM) {
-    if (!(n in cur)) activity.unshift([t, `Model "${n}" removed`]);
-  }
-  prevM = cur;
-  const curN = {};
-  (D.nodes || []).forEach((nd) => (curN[nd.name] = nd.instance || 'node'));
-  if (prevN !== null) {
-    for (const nm in curN) {
-      if (!(nm in prevN)) activity.unshift([t, `Node ${nm.split('.')[0]} (${curN[nm]}) joined`]);
-    }
-    for (const nm in prevN) {
-      if (!(nm in curN)) activity.unshift([t, `Node ${nm.split('.')[0]} removed`]);
-    }
-  }
-  prevN = curN;
-  const curS = {};
-  (D.autoscaling || []).forEach((a) => {
-    const k = a.pool + (a.role ? ' (' + a.role + ')' : '');
-    curS[k] = a.current;
-  });
-  for (const k in curS) {
-    if (k in prevS && prevS[k] !== curS[k])
-      activity.unshift([t, `⇅ ${k} scaled ${prevS[k]} → ${curS[k]} replicas`]);
-  }
-  prevS = curS;
-  while (activity.length > 18) activity.pop();
-  if (!activity.length) activity = [[t, 'Connected to cluster']];
-}
-
-// Alerts: a person should look. With the overhaul backend they come only from
-// `attention` (one classifier for every screen and the agent); an older
-// backend has no `attention`, and the page classifies as before.
+// Alerts: a person should look. They come only from the backend's
+// `attention` (one classifier for every screen and the agent).
 function attnTarget(a) {
   const o = String(a.obj || '');
   if (a.model && (D.models || []).some((m) => m.name === a.model)) return ['model', a.model];
@@ -1035,8 +970,7 @@ function attnTarget(a) {
   return ['view', 'infra'];
 }
 function alerts() {
-  if (!Array.isArray(D.attention)) return legacyAlerts();
-  return D.attention
+  return (D.attention || [])
     .map((a) => ({
       icon: a.sev === 'crit' ? '✗' : '⚠',
       sev: a.sev === 'crit' ? 'crit' : 'warn',
@@ -1047,92 +981,15 @@ function alerts() {
     .sort((x, y) => (x.sev === y.sev ? 0 : x.sev === 'crit' ? -1 : 1));
 }
 const alertList = alerts;
-// Fix proposals the Platform Health Agent waits on; its state when the backend reports it.
+// The Platform Health Agent's state and the fix proposals it waits on (the
+// backend's `healthAgent`; none before the backend's first derive).
 function agentInfo() {
   const h = D.healthAgent;
-  const pending = h && isNum(h.pending) ? h.pending : D.approvals_pending || 0;
-  if (!h) return { state: null, reason: '', pending, updatedAt: null };
-  return { state: h.state || 'unknown', reason: h.reason || '', pending, updatedAt: h.updatedAt };
+  if (!h) return { state: null, reason: '', pending: 0, updatedAt: null };
+  return { state: h.state || 'unknown', reason: h.reason || '', pending: isNum(h.pending) ? h.pending : 0, updatedAt: h.updatedAt };
 }
 const AGENT_HOWTO =
   'To enable it: create the platform-health-agent-secrets Secret (Kiro API key) in the ai-platform namespace, then restart the event watcher (kubectl -n ai-platform rollout restart deploy/event-watcher). See PLATFORM-HEALTH-AGENT.md.';
-function legacyAlerts() {
-  const out = [];
-  (D.models || []).forEach((m) => {
-    // Scaled to zero and waking from zero are no alerts. Their router still
-    // is (it must hold the request that wakes the model); a stored LiteLLM
-    // health check is not (no replica was there to answer it).
-    if (m.status !== 'running' && !mquiet(m)) {
-      const d = m.deploy || {};
-      let reason = '';
-      if (m.reconcileError) reason = m.reconcileError;
-      else if (d.provisioning && d.provisioning.length)
-        reason = 'waiting for GPU node — ' + d.provisioning[0].reason;
-      else if (d.waiting && d.waiting.reason) reason = d.waiting.reason;
-      else if (d.events && d.events.length) {
-        const w = d.events.find((e) => e.type === 'Warning') || d.events[0];
-        reason = w.reason;
-      }
-      const sev = m.status === 'error' || (d.provisioning && d.provisioning.length) ? 'crit' : 'warn';
-      out.push({
-        icon: m.status === 'error' ? '✗' : '⚠',
-        sev,
-        t: `${m.name} · ${m.status}`,
-        d: reason
-          ? `${tierLabel(m.tier)} · ${reason}`
-          : m.group
-            ? `${tierLabel(m.tier)} · ${groupReady(m)}`
-            : `${tierLabel(m.tier)} · ${m.availableReplicas || 0}/${m.replicas || 1} replicas ready`,
-        open: ['model', m.name],
-      });
-    } else if ((m.tier === 'llm-d' || m.tier === 'llm-d-disagg') && m.router && m.router !== 'Healthy')
-      out.push({
-        icon: '⚠',
-        sev: 'warn',
-        t: `${m.name} · router ${m.router}`,
-        d: 'llm-d EPP/router not yet Healthy',
-        open: ['model', m.name],
-      });
-    else if (!mquiet(m) && m.health && m.health.toLowerCase() !== 'healthy')
-      out.push({
-        icon: '⚠',
-        sev: 'warn',
-        t: `${m.name} · ${m.health}`,
-        d: 'LiteLLM health check',
-        open: ['model', m.name],
-      });
-  });
-  (D.provisioning || []).slice(0, 1).forEach((e) =>
-    out.push({
-      icon: '☁',
-      sev: 'crit',
-      t: `GPU capacity · ${e.reason}`,
-      d: e.message,
-      open: ['view', 'infra'],
-    }),
-  );
-  (D.argocd || []).forEach((a) => {
-    if (a.sync !== 'Synced' || a.health !== 'Healthy')
-      out.push({
-        icon: '🚢',
-        sev: a.health === 'Degraded' || a.health === 'Missing' ? 'crit' : 'warn',
-        t: `ArgoCD · ${a.name}`,
-        d: `${a.sync} · ${a.health}`,
-        open: ['link', 'argocd'],
-      });
-  });
-  (D.nodeAlerts || []).forEach((a) =>
-    out.push({
-      icon: '🖥',
-      sev: a.issue === 'NotReady' ? 'crit' : 'warn',
-      t: `Node ${a.node} · ${a.issue}`,
-      d: 'EKS node condition',
-      open: ['node', a.node],
-    }),
-  );
-  return out;
-}
-
 function renderAll() {
   topSources();
   degradedBanner();
@@ -1165,12 +1022,12 @@ function ovSub() {
   s.textContent = parts.join(' · ');
 }
 
-// Bedrock $/hr: the backend's figure, else the sum of the Bedrock models; null without Bedrock.
+// Bedrock $/hr: the backend's figure; null without Bedrock models or while
+// LiteLLM's traffic is unread (unknown, never $0.00).
 function bedrockHourly() {
   const c = D.cost || {};
-  if (isNum(c.bedrockHourly)) return c.bedrockHourly;
-  const b = (D.models || []).filter((m) => m.tier === 'bedrock');
-  return b.length ? b.reduce((a, m) => a + (m.costHr || 0), 0) : null;
+  const any = (D.models || []).some((m) => m.tier === 'bedrock');
+  return any && isNum(c.bedrockHourly) ? c.bedrockHourly : null;
 }
 function costNow() {
   const c = D.cost || {},
@@ -1212,8 +1069,10 @@ function topbar() {
     hb.style.display = n ? '' : 'none';
   }
 }
-// Health agent chip: "health agent: off" (grey, how to enable in the tooltip),
-// "N fixes to approve" when it waits on you, nothing when on and idle.
+// Health Agent chip: "Health Agent: off" (grey, how to enable in the tooltip),
+// "Health Agent: on" (muted), "Health Agent: stale" (amber), "Health Agent:
+// N fixes to approve" (highlighted) when it waits on you.
+const AGENT = 'Health Agent';
 function topAgent() {
   const a = agentInfo(),
     el = $('top-agent');
@@ -1221,19 +1080,23 @@ function topAgent() {
     cls = 'pill agent',
     title = '';
   if (a.pending > 0 && a.state !== 'off') {
-    html = `${a.pending} fix${a.pending === 1 ? '' : 'es'} to approve`;
+    html = `${AGENT}: ${a.pending} fix${a.pending === 1 ? '' : 'es'} to approve`;
     cls += ' todo';
-    title = 'The Platform Health Agent proposes fixes — open Health to review them';
+    title = 'The Health Agent proposes fixes — open Health to review them';
   } else if (a.state === 'off') {
-    html = 'health agent: off';
+    html = `${AGENT}: off`;
     cls += ' off';
-    title = `${a.reason || 'The Platform Health Agent is off'}. ${AGENT_HOWTO}`;
+    title = `${a.reason || 'The Health Agent is off'}. ${AGENT_HOWTO}`;
+  } else if (a.state === 'on') {
+    html = `${AGENT}: on`;
+    cls += ' on';
+    title = 'Watching events; it investigates failures and proposes fixes for you to approve.';
   } else if (a.state === 'stale') {
-    html = 'health agent: stale';
+    html = `${AGENT}: stale`;
     cls += ' stale';
     title = `No heartbeat from the event watcher for over 5 minutes (last ${ago(a.updatedAt)}). Check the event-watcher pod in ai-platform.`;
   } else if (a.state === 'unknown') {
-    html = 'health agent: unknown';
+    html = `${AGENT}: unknown`;
     cls += ' off';
     title = 'The dashboard cannot read the agent’s heartbeat (agent database unreachable?).';
   }
@@ -1249,24 +1112,16 @@ function kpis() {
   const al = alerts(),
     crit = al.filter((a) => a.sev === 'crit').length,
     pend = agentInfo().pending;
-  // "live" = serving now. With the backend's `state`, each state counts for
-  // itself; with the legacy status, everything else is "deploying".
+  // "live" = serving now; each other state counts for itself.
   const count = (f) => m.filter(f).length;
-  const parts = m.some((x) => x.state)
-    ? [
-        [count((x) => x.state === 'serving'), 'live'],
-        [count((x) => x.state === 'loading'), 'loading'],
-        [count((x) => x.state === 'waiting-for-capacity'), 'waiting for capacity'],
-        [count((x) => x.state === 'waking'), 'waking'],
-        [count((x) => x.state === 'scaled-to-zero'), 'scaled to zero'],
-        [count((x) => x.state === 'failed' || x.state === 'degraded'), 'failing'],
-      ]
-    : [
-        [count((x) => x.status === 'running'), 'live'],
-        [count((x) => x.status === 'scaled-to-zero'), 'scaled to zero'],
-        [count((x) => x.status === 'waking'), 'waking'],
-        [count((x) => !['running', 'scaled-to-zero', 'waking'].includes(x.status)), 'deploying'],
-      ];
+  const parts = [
+    [count((x) => x.state === 'serving'), 'live'],
+    [count((x) => x.state === 'loading'), 'loading'],
+    [count((x) => x.state === 'waiting-for-capacity'), 'waiting for capacity'],
+    [count((x) => x.state === 'waking'), 'waking'],
+    [count((x) => x.state === 'scaled-to-zero'), 'scaled to zero'],
+    [count((x) => x.state === 'failed' || x.state === 'degraded'), 'failing'],
+  ];
   const sub = parts.filter((x, i) => i === 0 || x[0]).map((x) => `${x[0]} ${x[1]}`).join(' · ');
   const hasNow = m.some((x) => isNum(x.rpmNow));
   // Traffic is known when LiteLLM answers and the backend gave a number (null: not read yet).
@@ -1328,19 +1183,8 @@ function kpis() {
       .join(''),
   );
 }
-// Busy GPUs / total, avg and max util: the backend's one definition, else from DCGM records.
-function gpuSummary() {
-  const g = D.gpuSummary;
-  if (g && isNum(g.total)) return g;
-  const u = (D.gpu || []).flatMap((x) => x.util || []).filter(isNum);
-  if (!u.length) return null;
-  return {
-    busy: u.filter((x) => x > 0).length,
-    total: u.length,
-    avgUtil: u.reduce((a, b) => a + b, 0) / u.length,
-    maxUtil: Math.max(...u),
-  };
-}
+// Busy GPUs / total, avg and max util: the backend's one definition.
+const gpuSummary = () => D.gpuSummary || null;
 
 function ovModels() {
   const rows = (D.models || []).slice(0, 8);
@@ -1401,30 +1245,23 @@ function ovHealth() {
   );
 }
 // Activity: the backend's feed (Kubernetes events and state transitions, kept
-// 24 h, times in UTC) when it sends one; else what this page saw change.
+// 24 h, times in UTC).
 const utc = (t) => new Date(t * 1000).toISOString().slice(11, 19);
 const localT = (t) => new Date(t * 1000).toLocaleString('en-GB', { hour12: false });
 function ovFeed() {
-  if (Array.isArray(D.activity)) {
-    put('ov-feed-sub', 'last 24 h · UTC');
-    put(
-      'ov-feed',
-      D.activity.length
-        ? D.activity
-            .slice(0, 30)
-            .map(
-              (f) =>
-                `<div class="fr"><span class="ft" title="UTC · local ${esc(localT(f.ts))}">${esc(isNum(f.ts) ? utc(f.ts) : '—')}</span><span class="fk">${esc(f.kind || '')}</span><span>${esc(f.message)}</span></div>`,
-            )
-            .join('')
-        : '<div class="muted">Nothing happened in the last 24 h</div>',
-    );
-    return;
-  }
-  put('ov-feed-sub', 'since this page opened');
+  const feed = D.activity || [];
+  put('ov-feed-sub', 'last 24 h · UTC');
   put(
     'ov-feed',
-    activity.map((f) => `<div class="fr"><span class="ft">${esc(f[0])}</span><span>${esc(f[1])}</span></div>`).join(''),
+    feed.length
+      ? feed
+          .slice(0, 30)
+          .map(
+            (f) =>
+              `<div class="fr"><span class="ft" title="UTC · local ${esc(localT(f.ts))}">${esc(isNum(f.ts) ? utc(f.ts) : '—')}</span><span class="fk">${esc(f.kind || '')}</span><span>${esc(f.message)}</span></div>`,
+          )
+          .join('')
+      : '<div class="muted">Nothing happened in the last 24 h</div>',
   );
 }
 
@@ -1708,22 +1545,16 @@ function infraModel() {
   const pools = S.nodePools || [],
     claims = S.nodeClaims || [];
   const gpuPools = new Set(pools.filter((p) => p.isGpu).map((p) => p.name));
-  const names = [...new Set([...(D.endpoints || []), ...(D.models || [])].map((m) => m.name))].sort(
-    (a, b) => b.length - a.length,
-  );
-  // Pod ownership: the backend's exact `model` label when it sends one (the
-  // name prefix lets `qwen` claim `qwen-large`'s pods); the longest prefix else.
+  // Pod ownership: the backend's exact `model` of each pod.
   const owner = {};
-  (D.pods || []).forEach((p) => {
-    if (p.model !== undefined) owner[p.name] = p.model;
-  });
-  const modelOf = (pod) => (pod in owner ? owner[pod] : names.find((n) => pod.startsWith(n + '-')) || null);
+  (D.pods || []).forEach((p) => (owner[p.name] = p.model));
+  const modelOf = (pod) => owner[pod] || null;
   const rpm = {},
     state = {},
     byModel = {};
   (D.models || []).forEach((m) => {
     rpm[m.name] = m.rpm;
-    state[m.name] = m.state === 'waking' ? 'waking' : m.state === 'scaled-to-zero' ? 'scaled-to-zero' : m.status;
+    state[m.name] = m.state;
     byModel[m.name] = m;
   });
   const byNode = {};
@@ -1744,7 +1575,6 @@ function infraModel() {
       memPct: pctOf(n.memUsedMi, n.memAllocMi),
       cpuReq: pctOf(pods.reduce((a, p) => a + (p.cpuReqM || 0), 0), n.cpuAllocM),
       memReq: pctOf(pods.reduce((a, p) => a + (p.memReqMi || 0), 0), n.memAllocMi),
-      stats: (D.gpu || []).find((g) => g.node === host),
       groupId: n.group || ((gpuPods.find((p) => p.group && p.model) || {}).model || null),
       roleWord:
         n.role === 'leader'
@@ -1760,35 +1590,32 @@ function infraModel() {
   });
   return { nodes, pools, claims, rpm, state, byModel, modelOf };
 }
-// Needs attention: with the overhaul backend, the shared classifier's
-// `attention` and the states that concern capacity and nodes; Karpenter's
-// node claims (on their way, stuck, being replaced) are drawn here either way.
+// Needs attention: the shared classifier's `attention`, the states that
+// concern capacity and nodes, and Karpenter's node claims (on their way,
+// stuck, being replaced).
 function infraIssues(m) {
   const out = [];
-  const shared = Array.isArray(D.attention);
   // A node that is still starting is NotReady for a minute or two; its claim
   // below already says "on its way".
   const arriving = new Set(m.claims.filter((c) => !c.ready && !c.deleting && c.node).map((c) => c.node));
-  if (shared) {
-    for (const a of D.attention)
+  for (const a of D.attention || [])
+    out.push({
+      lvl: a.sev === 'crit' ? 'crit' : 'warn',
+      what: esc(a.message || a.kind),
+      why: esc([a.detail, isNum(a.since) ? 'for ' + dur(nowS() - a.since) : ''].filter(Boolean).join(' · ')),
+    });
+  const joiningByClaim = (st) => st.kind === 'node-joining' && arriving.has(String(st.obj || '').replace(/^node\//, ''));
+  for (const st of D.states || [])
+    if (['waiting-for-capacity', 'node-joining', 'model-waking'].includes(st.kind) && !joiningByClaim(st))
       out.push({
-        lvl: a.sev === 'crit' ? 'crit' : 'warn',
-        what: esc(a.message || a.kind),
-        why: esc([a.detail, isNum(a.since) ? 'for ' + dur(nowS() - a.since) : ''].filter(Boolean).join(' · ')),
+        lvl: 'info',
+        what: `${esc(st.model || stateObjName(st))}: ${esc(stateWord(st))} ${esc(stateTiming(st))}`,
+        why: esc(st.message || ''),
+        todo:
+          st.kind === 'waiting-for-capacity'
+            ? 'Nothing to do yet: Karpenter tries other instance types and zones. It becomes a warning after 10 minutes without a launch.'
+            : '',
       });
-    const joiningByClaim = (st) => st.kind === 'node-joining' && arriving.has(String(st.obj || '').replace(/^node\//, ''));
-    for (const st of D.states || [])
-      if (['waiting-for-capacity', 'node-joining', 'model-waking'].includes(st.kind) && !joiningByClaim(st))
-        out.push({
-          lvl: 'info',
-          what: `${esc(st.model || stateObjName(st))}: ${esc(stateWord(st))} ${esc(stateTiming(st))}`,
-          why: esc(st.message || ''),
-          todo:
-            st.kind === 'waiting-for-capacity'
-              ? 'Nothing to do yet: Karpenter tries other instance types and zones. It becomes a warning after 10 minutes without a launch.'
-              : '',
-        });
-  }
   for (const c of m.claims) {
     if (c.ready || c.deleting) continue;
     const type = c.instance ? `<span class="m-id">${esc(c.instance)}</span>` : 'a node';
@@ -1821,54 +1648,6 @@ function infraIssues(m) {
         why: "Its pool's settings changed since it started. Karpenter starts a replacement first, then drains it.",
       });
   const rank = { crit: 0, warn: 1, info: 2 };
-  if (shared) return out.sort((a, b) => rank[a.lvl] - rank[b.lvl]);
-  for (const e of D.provisioning || [])
-    out.push({
-      lvl: 'warn',
-      what: `The cloud had no capacity for a node${e.obj ? ' (' + esc(e.obj) + ')' : ''}`,
-      why: `${esc(e.message)}${e.ts ? ' · ' + relTime(e.ts) + ' ago' : ''}${e.count > 1 ? ' · ' + num(e.count) + ' times' : ''}`,
-      todo: 'Nothing to do yet: Karpenter tries other instance types and zones. If it stays, the pool allows too few instance types.',
-    });
-  for (const a of D.nodeAlerts || []) {
-    if (a.issue === 'NotReady' && arriving.has(a.node)) continue;
-    out.push({
-      lvl: a.sev === 'crit' ? 'crit' : 'warn',
-      what: `<span class="m-id">${esc(String(a.node).split('.')[0])}</span>: ${esc(a.issue)}`,
-      why: 'Reported by the node itself.',
-    });
-  }
-  for (const n of m.nodes) {
-    if (n.memPct >= INFRA.memWarn)
-      out.push({
-        lvl: n.memPct >= INFRA.memBad ? 'crit' : 'warn',
-        what: `<span class="m-id">${esc(n.host)}</span> is at ${n.memPct}% memory`,
-        why: `${esc(n.instance)} in ${esc(poolName(n.pool))} · ${n.pods.length} pods · ${n.memReq}% reserved`,
-        todo: 'The next pod placed here may not fit. Karpenter adds a node when a pod cannot be scheduled, not when a node is nearly full.',
-      });
-    else if (n.cpuPct >= INFRA.cpuWarn)
-      out.push({
-        lvl: 'warn',
-        what: `<span class="m-id">${esc(n.host)}</span> is at ${n.cpuPct}% CPU`,
-        why: `${esc(n.instance)} in ${esc(poolName(n.pool))} · ${n.pods.length} pods`,
-      });
-  }
-  for (const p of D.pods || [])
-    if (p.phase === 'Pending' && !p.node && minsSince(p.created) >= INFRA.pendingMin) {
-      // The pod of a model waking from zero waits for the GPU node Karpenter adds.
-      const model = m.modelOf(p.name);
-      if (m.state[model] === 'waking')
-        out.push({
-          lvl: 'info',
-          what: `${esc(model)} is waking from zero`,
-          why: `<span class="m-id">${esc(p.name)}</span> waits for a GPU node · ${relTime(p.created)} so far`,
-        });
-      else
-        out.push({
-          lvl: 'warn',
-          what: `<span class="m-id">${esc(p.name)}</span> has waited ${relTime(p.created)} for a node`,
-          why: `namespace ${esc(p.namespace)}${p.gpu ? ' · needs a GPU' : ''}`,
-        });
-    }
   return out.sort((a, b) => rank[a.lvl] - rank[b.lvl]);
 }
 function infraAttn(m) {
@@ -1891,19 +1670,14 @@ function infraAttn(m) {
     )
     .join('');
 }
-// Per GPU: the backend's DCGM list (`gpus`), else today's util/mem arrays.
-function gpuList(n) {
-  if (Array.isArray(n.gpus) && n.gpus.length) return n.gpus;
-  const st = n.stats || {};
-  const u = st.util || [];
-  return u.map((x, i) => ({ idx: i, util: x, memPct: (st.mem || [])[i] }));
-}
+// Per GPU: the backend's DCGM list (`gpus`; null while the node is not reported).
+const gpuList = (n) => n.gpus || [];
 const gcellCls = (u) => (!isNum(u) ? 'na' : u >= 70 ? 'u3' : u >= 30 ? 'u2' : u > 0 ? 'u1' : '');
 function gpuCells(n) {
   const list = gpuList(n);
   const cells = list.length
     ? list.map((g) => {
-        const mem = isNum(g.memUsedMi) && isNum(g.memTotalMi) ? `${gib(g.memUsedMi)} / ${gib(g.memTotalMi)} GiB` : isNum(g.memPct) ? g.memPct + '%' : '—';
+        const mem = isNum(g.memUsedMi) && isNum(g.memTotalMi) ? `${gib(g.memUsedMi)} / ${gib(g.memTotalMi)} GiB` : '—';
         return `<span class="gcell ${gcellCls(g.util)}" title="GPU ${esc(g.idx)}: util ${pctTxt(g.util)} · memory ${esc(mem)}"></span>`;
       })
     : Array.from({ length: Math.min(16, n.pool === 'gpu-shared' ? 1 : n.gpu || 0) }, () => '<span class="gcell na" title="no GPU metrics for this node yet"></span>');
@@ -1917,14 +1691,9 @@ function gpuUtilMem(n) {
     : u.length === 1
       ? `util ${pctTxt(u[0])}`
       : `util avg ${pctTxt(u.reduce((a, b) => a + b, 0) / u.length)} · max ${pctTxt(Math.max(...u))}`;
-  let used = n.gpuMemUsedMi,
+  const used = n.gpuMemUsedMi,
     tot = n.gpuMemTotalMi;
-  if (!isNum(tot) && list.some((g) => isNum(g.memTotalMi))) {
-    used = list.reduce((a, g) => a + (g.memUsedMi || 0), 0);
-    tot = list.reduce((a, g) => a + (g.memTotalMi || 0), 0);
-  }
-  const pcts = list.map((g) => g.memPct).filter(isNum);
-  const mem = isNum(tot) && tot ? `mem ${gib(used)} / ${gib(tot)} GiB` : pcts.length ? `mem ${pctTxt(Math.max(...pcts))}${pcts.length > 1 ? ' (max)' : ''}` : 'mem —';
+  const mem = isNum(tot) && tot ? `mem ${gib(used)} / ${gib(tot)} GiB` : 'mem —';
   return `${util} · ${mem}`;
 }
 // One GPU node, two lines: identity, price and its models; GPU, CPU, RAM, pods.
@@ -1973,8 +1742,7 @@ function gpuNodeRow(n, m, role) {
   const cpuTot = isNum(n.vcpu) ? `${n.vcpu} vCPU` : isNum(n.cpuAllocM) ? `${(n.cpuAllocM / 1000).toFixed(1)} vCPU alloc` : '— vCPU';
   const cpuUsed = isNum(n.cpuUsedM) ? (n.cpuUsedM / 1000).toFixed(1) : '—';
   const ramTot = isNum(n.memCapMi) ? n.memCapMi : n.memAllocMi;
-  const gm = gpuList(n).find((g) => isNum(g.memTotalMi));
-  const gMem = isNum(n.gpuMemTotalMi) ? n.gpuMemTotalMi / Math.max(1, gpuList(n).length || 1) : gm ? gm.memTotalMi : null;
+  const gMem = isNum(n.gpuMemTotalMi) ? n.gpuMemTotalMi / Math.max(1, gpuList(n).length) : null;
   const hw = [
     `<span class="m-id">${esc(n.instance)}</span>`,
     n.gpuProduct ? esc(gpuShort(n.gpuProduct)) + (isNum(gMem) ? ' ' + Math.round(gMem / 1024) + ' GiB' : '') + (n.gpu > 1 && n.pool !== 'gpu-shared' ? ' ×' + n.gpu : '') : '',
@@ -1992,7 +1760,7 @@ function gpuNodeRow(n, m, role) {
 // A multi-node model's nodes as one block: header (model, layout, network,
 // nodes, $/hr, state), then one line per member, leader first.
 function gpuGroupBlock(id, members, m) {
-  const mod = m.byModel[id] || { name: id, tier: 'multi-node', status: 'deploying' };
+  const mod = m.byModel[id] || { name: id, tier: 'multi-node' };
   const g = mod.group || {},
     ep = (D.endpoints || []).find((e) => e.name === id) || {};
   const tp = g.tp != null ? g.tp : ep.tp,
@@ -2212,30 +1980,19 @@ function stateRow(st) {
   const [k, arg] = stateTarget(st);
   return `<div class="state-row alert clickable" data-kind="${esc(k)}" data-arg="${esc(arg)}" onclick="alertOpen(this.dataset.kind,this.dataset.arg)" ${KEYS_CLICK}><span class="ai">⏳</span><div class="sr-w"><div class="at"><b>${esc(name)}</b> · ${esc(stateWord(st))} ${esc(stateTiming(st))}</div><div class="ad">${esc(st.message || '')}${stateOver(st) ? ' · over its budget' : ''}</div></div>${stateBar(st)}</div>`;
 }
-// States in progress: the backend's `states`; an older backend: the models still deploying or waking.
+// States in progress: the backend's `states`, oldest first.
 function statesHTML() {
-  const none = '<div class="muted" style="font-size:12px;padding:8px 0">Nothing in progress</div>';
-  if (!Array.isArray(D.states)) {
-    const ms = (D.models || []).filter((m) => m.status === 'deploying' || m.status === 'waking');
-    return ms.length
-      ? ms
-          .map(
-            (m) =>
-              `<div class="state-row alert clickable" data-kind="model" data-arg="${esc(m.name)}" onclick="alertOpen(this.dataset.kind,this.dataset.arg)" ${KEYS_CLICK}><span class="ai">⏳</span><div class="sr-w"><div class="at"><b>${esc(m.name)}</b> · ${esc(mstateOf(m)[1])}</div><div class="ad">${m.group ? groupReady(m) : `${m.availableReplicas || 0}/${m.replicas || 1} replicas ready`}</div></div></div>`,
-          )
-          .join('')
-      : none;
-  }
-  const list = D.states.slice().sort((a, b) => (a.since || 0) - (b.since || 0));
-  return list.length ? list.map(stateRow).join('') : none;
+  const list = (D.states || []).slice().sort((a, b) => (a.since || 0) - (b.since || 0));
+  return list.length
+    ? list.map(stateRow).join('')
+    : '<div class="muted" style="font-size:12px;padding:8px 0">Nothing in progress</div>';
 }
 function agentCard() {
   const a = agentInfo();
   const pend = a.pending
     ? `<div class="at" style="margin-top:8px;color:var(--green)">${a.pending} fix${a.pending === 1 ? '' : 'es'} to approve (listed under Alerts)</div>`
     : '';
-  if (a.state == null)
-    return `<div class="ag-state">not reported</div><div class="muted" style="font-size:11.5px;margin-top:4px">This dashboard backend does not report whether the agent runs.</div>${pend}`;
+  if (a.state == null) return `<div class="ag-state">—</div>${pend}`;
   const why =
     {
       on: 'Watching events; it investigates failures and proposes fixes for you to approve.',
@@ -2253,7 +2010,6 @@ function argoGrid() {
   const good = (x) => x.health === 'Healthy' && x.sync === 'Synced';
   const ok = a.filter(good),
     bad = a.filter((x) => !good(x));
-  const shared = Array.isArray(D.attention);
   const chip = (x) => {
     const st = (D.states || []).find((y) => y.obj === 'argocd/' + x.name);
     const at = (D.attention || []).find((y) => y.obj === 'argocd/' + x.name);
@@ -2261,7 +2017,7 @@ function argoGrid() {
       ? ''
       : x.health === 'Degraded' || x.health === 'Missing' || (at && at.sev === 'crit')
         ? 'crit'
-        : at || !shared
+        : at
           ? 'warn'
           : 'prog';
     const dot = { crit: 'bad', warn: 'warn', prog: 'info', '': 'ok' }[cls];
@@ -2407,7 +2163,7 @@ function groupHTML(m) {
       const leader = x.role ? x.role === 'leader' : x.worker === 0;
       const role = leader ? 'leader' : 'worker ' + (x.worker != null ? x.worker : ++wi);
       const n = x.node ? findNode(x.node) : null;
-      const gm = n ? gpuUtilMem(Object.assign({ stats: (D.gpu || []).find((y) => y.node === n.name.split('.')[0]) }, n)) : '';
+      const gm = n ? gpuUtilMem(n) : '';
       const state = x.ready
         ? 'ready'
         : !x.node
@@ -2430,7 +2186,6 @@ function groupHTML(m) {
 }
 const manyGroups = (m) => (m.replicas || 1) > 1;
 const evTs = (e) => (e && e.ts ? Date.parse(e.ts) / 1000 : null);
-const isProbe = (e) => e.reason === 'Unhealthy' && /probe/i.test(e.message || '');
 function evRow(e, muted) {
   const t = evTs(e);
   return `<div class="ev ${muted ? 'muted' : e.type === 'Warning' ? 'warn' : ''}"${muted ? ' title="Expected while the model loads: the readiness probe fails until vLLM is up. Not an alert."' : ''}>${isNum(t) ? `<span class="ev-t" title="UTC">${esc(utc(t))}</span>` : ''}<span class="ev-r">${esc(e.reason)}</span> <span class="ev-m">${esc(e.message)}</span>${e.count > 1 ? ` <span class="muted">×${esc(e.count)}</span>` : ''}</div>`;
@@ -2453,16 +2208,15 @@ function deployHTML(m) {
   h += `<div class="kv">${rows.join('')}</div>`;
   // Karpenter's capacity events matter while the model waits for a node; once
   // the backend says it is loading (a node was found), they are history.
-  if (d.provisioning && d.provisioning.length && (!m.state || m.state === 'waiting-for-capacity'))
+  if (d.provisioning && d.provisioning.length && m.state === 'waiting-for-capacity')
     h += `<div class="dep-warn"><b>⚠ GPU capacity</b> — Karpenter has not launched a node yet; it keeps trying other instance types and zones:<ul>${d.provisioning.map((e) => `<li>${esc(e.reason)}: ${esc(e.message)}</li>`).join('')}</ul></div>`;
   const ev = (d.events || []).slice().sort((a, b) => (evTs(b) || 0) - (evTs(a) || 0));
   if (ev.length) {
-    const loading = m.state ? m.state === 'loading' || m.state === 'waking' : d.phase === 'Running' && !mServing(m);
     const pod = (D.pods || []).find((p) => p.name === d.pod);
     const since = pod && isNum(pod.startedAt) ? pod.startedAt : null;
     const cur = ev.filter((e) => !(since && isNum(evTs(e)) && evTs(e) < since)),
       old = ev.filter((e) => !cur.includes(e));
-    const muted = (e) => loading && isProbe(e);
+    const muted = (e) => e.muted === true;   // the backend's rule: a probe failure of a loading pod
     h +=
       `<div class="sub-title">Events${since ? ' · since this container started' : ''}</div><div class="ev-list">` +
       cur
@@ -2568,7 +2322,7 @@ function drawerConfig(m) {
       kv('Input tokens/s', num(m.inTps)) +
       kv('Whole request p50 / p95', m.p50 == null ? '—' : ms(m.p50) + ' / ' + ms(m.p95)) +
       (m.latencySource ? kv('Latency measured by', m.latencySource === 'vllm' ? 'vLLM' : 'LiteLLM') : '') +
-      kv('Window', `${esc(winWords('traffic'))}${D.windows ? ` · “now” = ${esc(winWords('now'))}` : ''}`)
+      kv('Window', `${esc(winWords('traffic'))} · “now” = ${esc(winWords('now'))}`)
     : '';
   const health =
     m.health && m.health.toLowerCase() !== 'healthy' && mServing(m)
@@ -2632,15 +2386,15 @@ function openModel(name, keep) {
 // seq, phase}; `seq` counts every line it ever appended, so the last
 // `seq - lastSeq` lines are new). The page appends only those, follows the
 // bottom while the reader is there, and otherwise counts "▼ N new lines".
-// An older backend sends `deploy.log` (a short tail, no seq): replaced when it changes.
 // ---------------------------------------------------------------------------
 const LOG_MAX = 400;
 let logWrapOn = false;
-const logFresh = (pod) => ({ pod, seq: null, text: null, pending: 0, lines: [], fresh: true });
+const logFresh = (pod) => ({ pod, seq: null, pending: 0, lines: [], fresh: true });
 let LOG = logFresh(null);
-// The text of one line: progress bars ("\r") keep their last state, colours dropped.
+// The text of one line (a string, or {text, full}): progress bars ("\r") keep
+// their last state, colours dropped.
 function logText(l) {
-  const raw = typeof l === 'string' ? l : l ? (l.text != null ? l.text : l.line != null ? l.line : l.t) : '';
+  const raw = typeof l === 'string' ? l : l ? l.text : '';
   const parts = String(raw == null ? '' : raw)
     .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
     .split('\r');
@@ -2670,7 +2424,6 @@ function logSource(m) {
   const lead = m.group && (m.group.members || []).find((x) => x.role === 'leader' || x.worker === 0);
   const pods = [d.pod, lead && lead.pod].filter(Boolean);
   for (const pod of pods) if (D.logs && D.logs[pod]) return { pod, entry: D.logs[pod] };
-  if (d.log && d.log.length) return { pod: d.pod || '', entry: { seq: null, lines: d.log } };
   return null;
 }
 function logPhase(phase, m) {
@@ -2695,16 +2448,8 @@ function logUpdate(m) {
   body.className = 'code logview' + (logWrapOn ? ' wrap' : '');
   put('dm-log-phase', logPhase(src.entry.phase, m));
   put('dm-log-cmd', src.pod ? esc(`kubectl logs -n inference ${src.pod} --all-containers --tail=${LOG_MAX} -f`) : '');
-  let add;
-  if (!isNum(src.entry.seq)) {
-    const text = (src.entry.lines || []).map(logText).join('\n');
-    add = text === LOG.text ? { reset: false, lines: [] } : { reset: true, lines: (src.entry.lines || []).slice() };
-    LOG.text = text;
-    LOG.seq = null;
-  } else {
-    add = logNew(LOG.seq, src.entry);
-    LOG.seq = src.entry.seq;
-  }
+  const add = logNew(LOG.seq, src.entry);
+  LOG.seq = src.entry.seq;
   if (!add.reset && !add.lines.length) return;
   const follow = LOG.fresh || logAtBottom(body);
   const html = add.lines.map(logLineHTML).join('');
@@ -2809,12 +2554,12 @@ function openNode(name, keep) {
   const host = n.name.split('.')[0];
   const g = (D.gpu || []).find((x) => x.node === host);
   const im = infraModel(),
-    me = im.nodes.find((x) => x.name === n.name) || Object.assign({ stats: g, gpuPods: [], pods: [] }, n);
+    me = im.nodes.find((x) => x.name === n.name) || Object.assign({ gpuPods: [], pods: [] }, n);
   const glist = gpuList(me),
     gu = glist.map((x) => x.util).filter(isNum);
   const gutil = gu.length ? Math.round(gu.reduce((a, b) => a + b, 0) / gu.length) : null;
   const gmemA = glist
-    .map((x) => (isNum(x.memUsedMi) && x.memTotalMi ? (100 * x.memUsedMi) / x.memTotalMi : x.memPct))
+    .map((x) => (isNum(x.memUsedMi) && x.memTotalMi ? (100 * x.memUsedMi) / x.memTotalMi : null))
     .filter(isNum);
   const gmem = gmemA.length ? Math.round(gmemA.reduce((s, x) => s + x, 0) / gmemA.length) : null;
   const peers = me.groupId ? im.nodes.filter((x) => x.groupId === me.groupId && x.name !== n.name) : [];

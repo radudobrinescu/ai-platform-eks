@@ -28,6 +28,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 
 from dashboard import prom
+from dashboard.samples import PodSamples
 from dashboard.sources import SourceUnavailable
 
 TIMEOUT = 5                       # every LiteLLM call (s)
@@ -340,27 +341,12 @@ def _ms(seconds: float | None) -> int | None:
     return round(seconds * 1000) if seconds is not None else None
 
 
-class Traffic:
+class Traffic(PodSamples):
     """Per-pod scrape windows and the per-model figures computed from them.
     Thread-safe; used by the `litellm-metrics` source only."""
 
     def __init__(self, window: float = WINDOW):
-        self.window = window
-        self._pods: dict[str, list[tuple[float, dict]]] = {}
-        self._lock = threading.Lock()
-
-    def add(self, pod: str, at: float, per_model: dict) -> None:
-        with self._lock:
-            samples = self._pods.setdefault(pod, [])
-            samples.append((at, per_model))
-            # keep the window plus the newest sample before it
-            while len(samples) > 2 and samples[1][0] <= at - self.window:
-                samples.pop(0)
-
-    def retain(self, pods: set[str]) -> None:
-        with self._lock:
-            for p in set(self._pods) - pods:
-                del self._pods[p]
+        super().__init__(window)
 
     def figures(self) -> dict[str, dict] | None:
         """{model: {rpm, p50, p95, ttftP50, ttftP95, tps, inTps, errPct,
@@ -369,8 +355,7 @@ class Traffic:
         tpsNow the last NOW_WINDOW s. p50/p95: whole request, ms; ttft*:
         first token, ms; tps: generated tokens/s; inTps: input tokens/s;
         errPct: None without requests."""
-        with self._lock:
-            pods = {p: list(s) for p, s in self._pods.items() if len(s) >= 2}
+        pods = self.paired()
         if not pods:
             return None
         inc, elapsed = _accumulate(pods, None)
