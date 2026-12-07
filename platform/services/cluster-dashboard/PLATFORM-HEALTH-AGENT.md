@@ -65,8 +65,8 @@ kubectl rollout restart deployment event-watcher -n ai-platform
 ```
 
 It returns to idle. The `platform_health_agent` postgres database persists
-(intentional — re-enabling resumes from the same state), and the dashboard's
-approvals UI hides the badge once no investigations are pending.
+(intentional — re-enabling resumes from the same state). The dashboard's top
+bar then reads **Health Agent: off**, with the reason in its tooltip.
 
 ---
 
@@ -174,10 +174,11 @@ logic lives in the shared `pha` package (ConfigMap
 | Module | Content |
 |---|---|
 | `pha/triggers.py` | Trigger rules as pure functions on Kubernetes objects in their JSON shape: pods, Warning events, nodes, stuck kro resources; owner key for debounce; own workloads and namespace filters |
+| `pha/loading.py` | Whether a model pod is still loading (container started, no restart, within its engine timeout, `VLLM_ENGINE_READY_TIMEOUT_S`, default 600 s, + 120 s). The agent investigates no loading pod; the dashboard shows it as a state, not an alert (shared with the dashboard backend) |
 | `pha/watch.py` | Watch loops for pods, events and nodes, the stuck-resource scan, and spawning an investigation (throttle, row, Job, debounce) |
 | `pha/rbac.py` | Writer RoleBindings in `inference` and `team-*` (every 5 minutes) |
 | `pha/health.py` | Health endpoint on port 8080 for the probes (Kubernetes API and database reachable) |
-| `pha/db.py` | Agent database: throttle, counters, investigation rows, approvals |
+| `pha/db.py` | Agent database: throttle, counters, investigation rows, approvals, and the `agent_status` heartbeat (on / off and why, written every minute, also while idle) |
 | `pha/jobs.py` | Investigator and Remediator Job specs (shared with the dashboard backend) |
 | `pha/log.py` | JSON logs |
 
@@ -257,7 +258,13 @@ kubectl logs -n ai-platform job/investigator-<8-char-hex>
 
 ## Troubleshooting
 
-### "Dashboard topbar doesn't show the approvals badge"
+### "The top bar says Health Agent: off, stale or unknown"
+
+The chip reads the watcher's `agent_status` heartbeat: **off** (the watcher
+runs but has no Kiro key; the tooltip says why), **stale** (no heartbeat for
+5 minutes: the watcher is down or cannot reach the database), **unknown** (the
+dashboard cannot reach the agent database, or the watcher has not written its
+first heartbeat yet), **on**, or **N fixes to approve**.
 
 1. `kubectl logs -n ai-platform deploy/cluster-dashboard --tail=50` — should show successful `db_health` polls. If `connection refused` or `database does not exist`, the watcher's `db-init` initContainer didn't run.
 2. `kubectl logs -n ai-platform deploy/event-watcher -c db-init` — the DB-provisioning initContainer; check it completed without error.
