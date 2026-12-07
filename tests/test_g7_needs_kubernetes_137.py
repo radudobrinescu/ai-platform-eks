@@ -111,3 +111,26 @@ def test_new_model_is_told_the_clusters_kubernetes_version(tmp_path: Path) -> No
     assert r.returncode == 0, r.stdout + r.stderr
     assert "K8S=1.36" in r.stdout
     assert "tfvar_kubernetes_version()" in text
+
+
+@pytest.mark.parametrize("tfvars", ['region = "us-west-2"\n', None])
+def test_new_model_runs_when_the_env_has_no_kubernetes_version(tmp_path: Path, tfvars) -> None:
+    """An active env whose tfvars set no kubernetes_version (or that has no
+    tfvars, e.g. one removed after a teardown): under set -euo pipefail the
+    failed grep ended new-model before it printed a line."""
+    vars_dir = tmp_path / "00.global" / "vars"
+    vars_dir.mkdir(parents=True)
+    if tfvars is not None:
+        (vars_dir / "dev.tfvars").write_text(tfvars)
+    fake = tmp_path / "recommend-instance.py"
+    fake.write_text('import os\nprint("RAN K8S=" + os.environ.get("PLATFORM_KUBERNETES_VERSION", ""))\n')
+    text = (ROOT / "platformctl").read_text(encoding="utf-8")
+    helpers = _function("resolve_env") + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
+    script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
+              f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
+              'model_cache_bucket(){ :; }\npin_region(){ :; }\n'
+              + helpers + _function("cmd_new_model") + "cmd_new_model org/m\n")
+    env = {**os.environ, "PLATFORM_ENV": "dev"}
+    env.pop("PLATFORM_KUBERNETES_VERSION", None)
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and "RAN K8S=" in r.stdout, r.stdout + r.stderr
