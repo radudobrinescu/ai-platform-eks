@@ -4,8 +4,8 @@
 reference time (`_ref`). `new_sections()` moves every timestamp by the same
 amount so the scene happens "now": elapsed times in pills and ages stay as
 recorded. Also used to serve the page locally for visual checks
-(`python3 ui_fixture.py --serve 8765`, `... --serve 8765 old`, or
-`... --serve 8765 snapshot.json` for a saved `{"sections": ...}` snapshot).
+(`python3 ui_fixture.py --serve 8765`, or `... --serve 8765 snapshot.json`
+for a saved `{"sections": ...}` snapshot).
 """
 from __future__ import annotations
 
@@ -56,24 +56,6 @@ def new_sections(now: float | None = None) -> dict:
     return _shift(copy.deepcopy(raw), delta)
 
 
-def old_sections() -> dict:
-    """The golden /data.json mapped back to store sections (no new fields)."""
-    with open(os.path.join(HERE, "fixtures", "data.json.golden"), encoding="utf-8") as f:
-        d = json.load(f)
-    keys = ("nodes", "pods", "endpoints", "nodeAlerts", "cost", "models", "teams", "gpu", "argocd",
-            "autoscaling", "costExt", "provisioning")
-    sec = {k: d[k] for k in keys}
-    sec["approvals"] = {"available": d["approvals_available"], "pending": d["approvals_pending"]}
-    sec["meta"] = {"cluster": d["cluster"], "region": d["region"], "links": d["links"]}
-    # The golden file predates `sourceStatus`: every source reports ok, as today's backend would.
-    names = ("kubernetes", "k8s-usage", "litellm-api", "litellm-metrics", "dcgm", "autoscaling", "pricing",
-             "approvals", "diagnostics")
-    ok = [{"name": n, "state": "ok", "lastSuccess": time.time(), "lastError": None, "detail": None} for n in names]
-    sec["status"] = {"sources": d.get("sourceStatus") or ok, "degraded": d.get("degraded") or [],
-                     "legacy": d["sources"]}
-    return sec
-
-
 def _snapshot_file(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         return json.load(f)["sections"]
@@ -108,8 +90,7 @@ def serve(port: int, which: str) -> None:  # pragma: no cover - manual visual ch
                     with open(p, "rb") as f:
                         return self._send(200, "font/woff2", f.read())
             if path == "/api/v1/snapshot":
-                sec = (new_sections() if which == "new" else old_sections() if which == "old"
-                       else _snapshot_file(which))
+                sec = new_sections() if which == "new" else _snapshot_file(which)
                 return self._send(200, "application/json", json.dumps({"sections": sec}).encode())
             if path == "/api/v1/investigations":
                 return self._send(200, "application/json", b'{"items": []}')

@@ -175,7 +175,7 @@ def hostile_scene(plain):
     model as "deploying")."""
     bad = hostile_sections(plain)
     for m, was in zip(bad["models"], plain["models"]):
-        m.update(status=was["status"], tier=was["tier"], state=was["state"])
+        m.update(tier=was["tier"], state=was["state"])
     for p, was in zip(bad["pods"], plain["pods"]):
         p.update(phase=was["phase"], created=was["created"], node=p["node"] if was["node"] else "")
     for k in ("states", "attention"):
@@ -402,7 +402,6 @@ def infra_panels(sections):
 # dcgm-exporter's L4 on the GPU node as today's dcgm source aggregates it (dashboard.dcgm.aggregate).
 DCGM_NOW = {"ip-10-10-7-165": {"util": [37], "mem": [92],
                                "gpus": [{"idx": 0, "util": 37, "memUsedMi": 21197, "memTotalMi": 23034}]}}
-NODE_GPU_KEYS = ("gpus", "gpuMemUsedMi", "gpuMemTotalMi")
 
 
 def as_shared_node(lists):
@@ -414,18 +413,12 @@ def as_shared_node(lists):
 
 def test_infra_shows_who_holds_each_gpu_slot_and_what_is_free():
     """One model chip per GPU pod (model, load, $/hr), free slots as one chip;
-    the per-GPU cells from the nodes' `gpus`, and an old backend's DCGM
-    arrays (no `gpus` on the nodes) still draw them."""
+    the per-GPU cells from the nodes' `gpus`."""
     gpu = infra_panels(derived(inputs={"dcgm": DCGM_NOW}))["infra-gpu"]
     assert '<b class="m-id" style="color:var(--text)">gpu-inference</b> · 1 node · 1 of 1 GPUs in use · none free' in gpu
     assert '<span class="mchip t-vllm"' in gpu and "<b>qwen2-5-3b-instruct</b> · vLLM · 12 req/min" in gpu and "/hr</span>" in gpu
     assert 'class="mchip free"' not in gpu
     assert "util 37% · mem 20.7 / 22.5 GiB" in gpu and 'class="gcell u2"' in gpu
-
-    _, sections = store_sections()
-    old = dict(sections, nodes=[{k: v for k, v in n.items() if k not in NODE_GPU_KEYS} for n in sections["nodes"]])
-    gpu = infra_panels(old)["infra-gpu"]
-    assert "util 37% · mem 92%" in gpu and 'class="gcell u2"' in gpu
 
     gpu = infra_panels(derived(as_shared_node))["infra-gpu"]
     assert '<span class="mchip free">3 slices free</span>' in gpu and gpu.count('class="mchip t-') == 1
@@ -611,7 +604,7 @@ def test_new_fields_are_escaped_too():
         for x, y in zip(bad[k], good[k]):
             x.update({f: y[f] for f in ("kind", "sev", "since", "budget", "phase", "progress") if f in y})
     for m, y in zip(bad["models"], good["models"]):
-        m.update(state=y["state"], status=y["status"], tier=y["tier"])
+        m.update(state=y["state"], tier=y["tier"])
     bad["healthAgent"].update(state="off")
     out = render(bad, [hostile(INVESTIGATION)], search="x-pwn")
     assert_escaped(out["written"])
@@ -644,17 +637,6 @@ def test_health_agent_chip_states(agent, text):
         assert out["display"] == "none"
     if agent["state"] == "off":
         assert "platform-health-agent-secrets" in out["title"]
-
-
-def test_health_agent_chip_without_the_new_field():
-    """An old backend: no healthAgent. Pending fixes still show; zero says nothing."""
-    s = new_sections()
-    del s["healthAgent"]
-    _, out = scenario(s, "__out.d = $('top-agent').style.display;")
-    assert out["d"] == "none"
-    s["approvals"] = {"available": True, "pending": 3}
-    _, out = scenario(s, "__out.h = $('top-agent').innerHTML;")
-    assert "3 fixes to approve" in out["h"]
 
 
 def test_alerts_come_only_from_attention():
