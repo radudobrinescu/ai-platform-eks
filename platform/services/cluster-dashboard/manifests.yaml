@@ -353,6 +353,7 @@ spec:
               - { key: dashboard__prom.py, path: dashboard/prom.py }
               - { key: dashboard__snapshot.py, path: dashboard/snapshot.py }
               - { key: dashboard__sources.py, path: dashboard/sources.py }
+              - { key: dashboard__logs.py, path: dashboard/logs.py }
               - { key: dashboard__quantities.py, path: dashboard/quantities.py }
               - { key: dashboard__pods.py, path: dashboard/pods.py }
               - { key: dashboard__nodes.py, path: dashboard/nodes.py }

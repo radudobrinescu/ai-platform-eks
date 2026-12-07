@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dashboard import cost as dcost
 from dashboard.approvals import health_agent
+from dashboard.logs import tail_text
 from dashboard import models as m
 
 
@@ -63,7 +64,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     m.deploy_diagnostics(
         models, pods, m.events_of_kind(events, "Pod"), provisioning,
         pod_status=lambda name: (pods_by_name.get(("inference", name)) or {}).get("status"),
-        log_tail=lambda name, _container: logs.get(name, ""))
+        log_tail=lambda name, _container: "\n".join(tail_text(logs.get(name))))
     ext = m.cost_ext(models, met)
 
     hpas = view.get("hpas", [])
@@ -85,6 +86,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
         "nodePools": m.nodepool_records(view.get("nodepools", [])),
         "nodeClaims": m.nodeclaim_records(view.get("nodeclaims", [])),
         "approvals": {"available": available, "pending": pending},
+        "logs": logs,
         "healthAgent": health_agent(inputs.get("approvals"), now if now is not None else 0.0),
         "meta": {"cluster": settings.cluster_name, "region": cost.get("region", "") or settings.aws_region,
                  "links": links},

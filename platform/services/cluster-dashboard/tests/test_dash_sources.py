@@ -38,13 +38,17 @@ class Kube(FakeKube):
     def __init__(self, lists, logs=None):
         super().__init__(lists)
         self.logs = dict(logs or {})
+        self.queries = []
 
     def get_text(self, path, query=None):
         pod = path.split("/")[-2]
         self.calls.append(("LOG", pod, (query or {}).get("container")))
+        self.queries.append(dict(query or {}))
         answer = self.logs.get(pod, "")
         if isinstance(answer, Exception):
             raise answer
+        if (query or {}).get("timestamps") == "true":     # as the API answers: one timestamp per line
+            return "".join(f"2026-11-20T09:59:00.5Z {ln}\n" for ln in answer.split("\n"))
         return answer
 
     def log_calls(self):
@@ -227,6 +231,11 @@ def loading(name, created="2026-11-20T09:00:00Z", gpu=1):
     return pod(name, containers=[("vllm", False)], gpu=gpu, created=created)
 
 
+def log_texts(app):
+    """{pod: its buffered log text} of the diagnostics source's input."""
+    return {pod: "\n".join(ln["text"] for ln in snap["lines"]) for pod, snap in app.inputs()["logs"].items()}
+
+
 def shown_log(app, model):
     app.derive_once()
     _, sections = app.store.get()
@@ -240,7 +249,7 @@ def test_log_tails_one_failing_pod_does_not_stop_the_others():
                                "b-vllm-1": "Loading weights 40%"})
     st = run(app, "diagnostics")
     assert (st.state, st.detail) == ("ok", None), "a container that has no log yet is not a failure"
-    assert app.inputs()["logs"] == {"b-vllm-1": "Loading weights 40%"}
+    assert log_texts(app) == {"b-vllm-1": "Loading weights 40%"}
     assert kube.log_calls() == [("a-vllm-1", "vllm"), ("b-vllm-1", "vllm")]
     assert shown_log(app, "b") == ["Loading weights 40%"] and shown_log(app, "a") == []
 
@@ -250,7 +259,7 @@ def test_log_tails_report_real_failures_without_dropping_the_rest():
                       logs={"a-vllm-1": ApiError(403, "pods/log is forbidden"), "b-vllm-1": "ok so far"})
     st = run(app, "diagnostics")
     assert st.state == "ok" and st.detail == "some log tails failed: a-vllm-1: HTTP 403: pods/log is forbidden"
-    assert app.inputs()["logs"] == {"b-vllm-1": "ok so far"}
+    assert log_texts(app) == {"b-vllm-1": "ok so far"}
 
 
 def test_log_tails_all_failing_is_an_error():
@@ -281,7 +290,7 @@ def test_log_tails_skip_what_the_diagnostics_do_not_show():
             pod("m-vllm-2", namespace="other", containers=[("vllm", False)], gpu=1)]
     app, kube = make_app(pods=pods, lists=endpoints("ready", "m", "p", ready=("ready",)))
     assert run(app, "diagnostics").state == "ok"
-    assert kube.log_calls() == [] and app.inputs()["logs"] == {}
+    assert kube.log_calls() == [] and log_texts(app) == {}
 
 
 def test_log_tails_take_turns_when_more_models_deploy_than_the_budget():
@@ -291,7 +300,7 @@ def test_log_tails_take_turns_when_more_models_deploy_than_the_budget():
     run(app, "diagnostics")
     assert len(kube.log_calls()) == 3
     run(app, "diagnostics")
-    assert app.inputs()["logs"] == {f"{n}-vllm-1": f"log of {n}" for n in names}, "every shown pod got its turn"
+    assert log_texts(app) == {f"{n}-vllm-1": f"log of {n}" for n in names}, "every shown pod got its turn"
     assert len(kube.log_calls()) == 6 and len(set(kube.log_calls())) == 5
     kube.logs["m0-vllm-1"] = ApiError(404, "pod not found")
     for _ in range(2):
@@ -335,3 +344,33 @@ def test_legacy_bedrock_flag_follows_the_bedrockmodels_watch():
     assert (_legacy(app)["bedrock"], _legacy(app)["argocd"]) == (False, True)
     app.caches["bedrockmodels"]._not_installed()             # no CRD: Bedrock models can still come from litellm-config
     assert _legacy(app)["bedrock"] is True
+
+
+def test_log_tails_append_from_the_newest_timestamp():
+    """The first fetch reads the last lines; the next ones from the newest
+    timestamp seen, and only new lines are appended (seq grows)."""
+    app, kube = make_app(pods=[loading("a-vllm-1")], lists=endpoints("a"), logs={"a-vllm-1": "one\ntwo"})
+    run(app, "diagnostics")
+    assert kube.queries[0] == {"container": "vllm", "timestamps": "true", "tailLines": "200"}
+    kube.logs["a-vllm-1"] = "one\ntwo\nthree"
+    run(app, "diagnostics")
+    assert kube.queries[1] == {"container": "vllm", "timestamps": "true", "sinceTime": "2026-11-20T09:59:00Z"}
+    snap = app.inputs()["logs"]["a-vllm-1"]
+    assert [ln["text"] for ln in snap["lines"]] == ["one", "two", "three"] and snap["seq"] == 3
+    app.derive_once()
+    assert app.store.section("logs")["a-vllm-1"]["seq"] == 3
+
+
+def test_a_log_buffer_outlives_its_load_for_a_while():
+    clock = [1000.0]
+    app, kube = make_app(pods=[loading("a-vllm-1")], lists=endpoints("a"), logs={"a-vllm-1": "loading"})
+    app._clock = lambda: clock[0]
+    run(app, "diagnostics")
+    app.caches["vllm"]._items = {"/a": {"metadata": {"name": "a"}, "spec": {"model": "org/a"},
+                                        "status": {"ready": "True"}}}        # the model became ready
+    clock[0] += 300
+    run(app, "diagnostics")
+    assert "a-vllm-1" in app.inputs()["logs"], "kept a while after the model became ready"
+    clock[0] += 400
+    run(app, "diagnostics")
+    assert app.inputs()["logs"] == {}

@@ -324,6 +324,7 @@
       "url": "https://argocd.example"
     }
   ],
+  "logs": {},
   "models": [
     {
       "availableReplicas": 1,
