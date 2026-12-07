@@ -11,11 +11,11 @@ Models it has no samples for keep LiteLLM's latency (`latencySource`).
 from __future__ import annotations
 
 import math
-import threading
 
 from dashboard import prom
 from dashboard.k8s import LWS_WORKER_LABEL
 from dashboard.litellm import _increase, _ms, quantile
+from dashboard.samples import PodSamples
 from pha import loading
 
 WINDOW = 300
@@ -56,31 +56,16 @@ def targets(pods: list[dict]) -> list[tuple[str, str, str]]:
     return out
 
 
-class Latency:
+class Latency(PodSamples):
     """Per-pod histogram samples over the last WINDOW s. Thread-safe."""
 
     def __init__(self, window: float = WINDOW):
-        self.window = window
-        self._pods: dict[str, list[tuple[float, dict]]] = {}
-        self._lock = threading.Lock()
-
-    def add(self, pod: str, at: float, hist: dict) -> None:
-        with self._lock:
-            samples = self._pods.setdefault(pod, [])
-            samples.append((at, hist))
-            while len(samples) > 2 and samples[1][0] <= at - self.window:
-                samples.pop(0)
-
-    def retain(self, pods: set[str]) -> None:
-        with self._lock:
-            for p in set(self._pods) - pods:
-                del self._pods[p]
+        super().__init__(window)
 
     def figures(self, owner: dict[str, str]) -> dict[str, dict]:
         """{model: {ttftP50, ttftP95, p50, p95 (ms or None), requests}} for
         every model with a pod that has two samples (`owner`: pod -> model)."""
-        with self._lock:
-            pods = {p: list(s) for p, s in self._pods.items() if len(s) >= 2}
+        pods = self.paired()
         acc: dict[str, dict[str, dict[float, float]]] = {}
         for pod, samples in pods.items():
             model = owner.get(pod)

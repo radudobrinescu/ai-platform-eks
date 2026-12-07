@@ -67,6 +67,7 @@ configMapGenerator:
       - dashboard__endpoints.py=scripts/dashboard/endpoints.py
       - dashboard__diagnostics.py=scripts/dashboard/diagnostics.py
       - dashboard__autoscaling.py=scripts/dashboard/autoscaling.py
+      - dashboard__samples.py=scripts/dashboard/samples.py
       # The modules of the shared `pha` package that the dashboard imports
       # (approval SQL, the Remediator Job spec, logging). They are in this
       # hashed ConfigMap too, and the dashboard mounts them from here, so a

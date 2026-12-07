@@ -368,6 +368,7 @@ spec:
               - { key: dashboard__endpoints.py, path: dashboard/endpoints.py }
               - { key: dashboard__diagnostics.py, path: dashboard/diagnostics.py }
               - { key: dashboard__autoscaling.py, path: dashboard/autoscaling.py }
+              - { key: dashboard__samples.py, path: dashboard/samples.py }
         - name: html
           configMap:
             name: cluster-dashboard-html
