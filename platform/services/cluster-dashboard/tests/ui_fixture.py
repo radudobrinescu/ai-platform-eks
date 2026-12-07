@@ -64,7 +64,12 @@ def old_sections() -> dict:
     sec = {k: d[k] for k in keys}
     sec["approvals"] = {"available": d["approvals_available"], "pending": d["approvals_pending"]}
     sec["meta"] = {"cluster": d["cluster"], "region": d["region"], "links": d["links"]}
-    sec["status"] = {"sources": d["sourceStatus"], "degraded": d["degraded"], "legacy": d["sources"]}
+    # The golden file predates `sourceStatus`: every source reports ok, as today's backend would.
+    names = ("kubernetes", "k8s-usage", "litellm-api", "litellm-metrics", "dcgm", "autoscaling", "pricing",
+             "approvals", "diagnostics")
+    ok = [{"name": n, "state": "ok", "lastSuccess": time.time(), "lastError": None, "detail": None} for n in names]
+    sec["status"] = {"sources": d.get("sourceStatus") or ok, "degraded": d.get("degraded") or [],
+                     "legacy": d["sources"]}
     return sec
 
 
