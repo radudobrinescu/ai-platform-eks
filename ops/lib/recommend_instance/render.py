@@ -899,14 +899,19 @@ def _decode_only(o, users: int) -> float | None:
     return round(per_user_tok_s(o.single_stream_tok_s, max(1, users), replace(o.step, prefill_s=0.0)), 1)
 
 
-def worker_cpu_line(kind: str, gpus: int, dp: int, vcpu: int | None, args) -> str | None:
+def worker_cpu_line(kind: str, gpus: int, dp: int, vcpu: int | None, args, *,
+                    streams_large: bool = False, whole_node: bool = True) -> str | None:
     """The manifest's workerCpu line: --worker-cpu, else cpu.worker_cpu (None:
     the kind's default is enough, nothing is written)."""
     override = getattr(args, "worker_cpu", None)
     if override:
         return f'  workerCpu: "{_valid_cpu(override)}"   # set via --worker-cpu'
-    cores = cpu.worker_cpu(kind, gpus, dp, vcpu)
-    return f'  workerCpu: "{cores}"   # {cpu.explain(gpus, dp)}' if cores else None
+    cores = cpu.worker_cpu(kind, gpus, dp, vcpu, streams_large=streams_large, whole_node=whole_node)
+    if not cores:
+        return None
+    why = ("the S3 cache streamer's reads while loading; the node is the model's alone"
+           if cores > cpu.wanted_cpu(gpus, dp) else cpu.explain(gpus, dp))
+    return f'  workerCpu: "{cores}"   # {why}'
 
 
 _CPU_RE = re.compile(r"^(\d+(\.\d+)?|\d+m)$")
@@ -1098,8 +1103,10 @@ def build_endpoint_yaml(
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
     else:
         lines.append(f'  workerMemory: "{worker_mem_gib}Gi"')
+    streams_large = bool(getattr(args, "stream_from_cache", False)) and vram.weights_gb >= STREAM_ADVICE_MIN_GIB
     cpu_line = worker_cpu_line(kind, best.total_gpus, layout.dp if layout else 1,
-                               inst.vcpu if inst is not None else None, args)
+                               inst.vcpu if inst is not None else None, args, streams_large=streams_large,
+                               whole_node=inst is not None and best.total_gpus == inst.num_gpus)
     if cpu_line:
         lines.append(cpu_line)
 
@@ -1230,7 +1237,9 @@ def build_endpoint_yaml(
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu))
+    # the disaggregated kind has no extraEnv for the streamer's settings
+    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
+                             streamed=bool(getattr(args, "stream_from_cache", False)) and not is_disagg)
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
