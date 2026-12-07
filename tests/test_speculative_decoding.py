@@ -93,10 +93,10 @@ class TestRule:
         # measured (us-west-2, H200): 1.98x at one user, 1.53x at 8 (the model says ~2.1), 1.10x at 64
         assert gain[1] == pytest.approx(1.98, rel=0.30) and gain[64] == pytest.approx(1.10, rel=0.30)
 
-    @pytest.mark.parametrize("mode, users, on", [("auto", 1, True), ("auto", 512, True), ("on", 64, True),
-                                                 ("off", 1, False)])
-    def test_a_candidate_unless_off(self, mode, users, on):
-        assert speculative.enabled(recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo"), mode, users) is on
+    @pytest.mark.parametrize("mode, on", [("auto", True), ("on", True), ("off", False)])
+    def test_a_candidate_unless_off(self, mode, on):
+        # whatever the load: whether it pays at that load is pays()' decision
+        assert speculative.enabled(recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo"), mode) is on
 
     @pytest.mark.parametrize("mode, with_spec, without, used", [
         ("auto", 110, 100, True), ("auto", 104, 100, False), ("auto", 46, 91, False),   # gpt-oss + Eagle3, 64 users
@@ -105,7 +105,7 @@ class TestRule:
         assert speculative.pays(mode, with_spec, without) is used
 
     def test_a_recipe_without_it(self):
-        assert speculative.enabled(None, "on", 1) is False
+        assert speculative.enabled(None, "on") is False
 
 
 class TestRecipes:
