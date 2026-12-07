@@ -129,8 +129,8 @@ def with_group():
 class TestPage:
     def test_models_has_a_multi_node_tab_and_badge(self, with_group):
         last, _ = panels(with_group)
-        assert 'data-tab="multi-node" onclick="setTab(this.dataset.tab)">Multi-node<span class="cnt">1</span>' \
-            in last["model-tabs"]
+        tabs = last["model-tabs"]
+        assert 'data-tab="multi-node"' in tabs and '>Multi-node<span class="cnt">1</span>' in tabs
         big = row(last["models-body"], "big")
         assert 'class="badge2 b-mn"' in big and "1 of 2 nodes ready" in big
 
@@ -140,11 +140,14 @@ class TestPage:
         assert "1 group × 2 nodes" in d and "Replicas</span>" not in d
         assert "EFA, 32 devices per node" in d
         assert d.index('data-node="' + NODES[0]) < d.index('data-node="' + NODES[1])
-        assert "leader" in d and "worker 1" in d and "loading" in d
+        # Workers are "joined" while the leader loads (review §4, loading states).
+        assert "leader" in d and "worker 1" in d and "joined" in d
 
     def test_infra_names_each_nodes_place_in_the_group(self, with_group):
         gpu = infra_panels(with_group)["infra-gpu"]
-        assert "big · leader" in gpu and "big · worker 1" in gpu
+        block = gpu[gpu.index('class="ggroup"'):]
+        assert "<b>big</b>" in block and '<span class="gn-role">leader</span>' in block
+        assert '<span class="gn-role">worker 1</span>' in block
         part = gpu[gpu.index(">gpu-large<"):]
         assert part.index(NODES[0].split(".")[0]) < part.index(NODES[1].split(".")[0])
 
