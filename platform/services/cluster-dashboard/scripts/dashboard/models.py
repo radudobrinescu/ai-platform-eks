@@ -170,7 +170,7 @@ def argocd_records(items: list[dict]) -> list[dict]:
 def cost_ext(models: list[dict], litellm: dict) -> dict:
     """Cost views: by model, team, user, 14-day trend, tokens-per-dollar ranking.
     Models with a cost basis but no throughput rank last (idle but billing)."""
-    by_model = sorted([[m["name"], m["costHr"], m["tier"]] for m in models if m["costHr"] > 0],
+    by_model = sorted([[m["name"], m["costHr"], m["tier"]] for m in models if (m["costHr"] or 0) > 0],
                       key=lambda x: -x[1])
     by_eff = sorted([[m["name"], m["tokPerDollar"], m["tier"]] for m in models
                      if m.get("tokPerDollar") is not None], key=lambda x: -x[1])
