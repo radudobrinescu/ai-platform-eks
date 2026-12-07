@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -100,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "boto3 session, or us-east-1)")
     p.add_argument("--max-price", type=float, default=None,
                    help="Per-hour price ceiling in USD. Options above are still shown "
-                        "but flagged (default: 20.0)")
+                        "but flagged (default: no ceiling)")
     p.add_argument("--refresh-prices", action="store_true",
                    help="Ignore cached prices and refetch from AWS Pricing API")
     p.add_argument("--in-cluster-only", action="store_true",
@@ -416,10 +417,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if not 0.0 <= args.safety_margin < 0.5:
         sys.exit("error: --safety-margin must be in [0.0, 0.5)")
-    args.max_price_given = args.max_price is not None
-    args.max_price = args.max_price if args.max_price is not None else 20.0
-    if args.max_price <= 0:
+    # No ceiling unless --max-price sets one: the table lists every type the
+    # model fits on and the cheapest is the pick; a ceiling only flags.
+    if args.max_price is not None and args.max_price <= 0:
         sys.exit("error: --max-price must be > 0")
+    args.max_price = args.max_price if args.max_price is not None else math.inf
     if not 0.1 <= args.utilization <= 1.0:
         sys.exit("error: --utilization must be in [0.1, 1.0]")
     if args.target_tok_s is not None and args.target_tok_s < 0:
@@ -661,7 +663,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.deploy:
         if best is None:
             sys.stderr.write("\ncannot --deploy: no instance fits the model within "
-                             "the given constraints (raise --max-price or adjust flags).\n")
+                             "the given constraints (adjust the flags"
+                             + (", e.g. raise --max-price" if not math.isinf(args.max_price) else "") + ").\n")
             return 2
         from .gitops import deploy_model
         from .render import build_endpoint_yaml, pick_tier, resolve_kind

@@ -233,8 +233,7 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     print(ruler)
     warn: list[str] = []
     if opt.price_usd_h > args.max_price:
-        default = "" if getattr(args, "max_price_given", True) else " (the default; set --max-price to change it)"
-        warn.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr{default}: no group of "
+        warn.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: no group of "
                     f"nodes holds the model for less.")
     if inst.needs_capacity_block:
         warn.append(f"{inst.name} usually comes through a Capacity Block: ./platformctl capacity {inst.name} "
