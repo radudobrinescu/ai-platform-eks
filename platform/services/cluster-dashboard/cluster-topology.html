@@ -349,10 +349,13 @@ details.argo-more summary{cursor:pointer;font-size:11.5px;color:var(--text-muted
 .mchip.t-llm-d,.mchip.t-llm-d-disagg{border-left-color:var(--purple)}
 .mchip.t-bedrock{border-left-color:var(--orange)}
 .mchip.free{border-style:dashed;border-left-width:1px;color:var(--text-muted);background:none}
-.ggroup{margin:8px 10px;border:1px solid var(--border-light);border-left:3px solid var(--green);border-radius:8px;overflow:hidden}
-.ggroup .gg-h{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;background:var(--bg);font-size:12px}
-.ggroup .gg-h b{font-size:12.5px}
-.ggroup .gnode{padding-left:22px}
+/* A multi-node group: its nodes are ordinary node rows; a bracket on the left
+   groups them and one model chip on the right spans them. */
+.ggroup{display:grid;grid-template-columns:minmax(0,1fr) auto;border-bottom:1px solid var(--border);box-shadow:inset 3px 0 0 var(--green)}
+.ggroup .gg-rows .gnode:last-child{border-bottom:none}
+.ggroup .gg-model{align-self:center;padding:9px 12px}
+.ggroup .gg-model .mchip{flex-direction:column;align-items:flex-start;gap:2px;white-space:normal}
+.gn-role{font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);border:1px solid var(--border);border-radius:4px;padding:0 5px}
 .gn-role{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--text-muted);min-width:56px}
 /* Log viewer */
 .logbox{margin-top:6px}
@@ -1752,13 +1755,14 @@ function gpuNodeRow(n, m, role) {
   const note = gpuNote(n);
   return (
     `<div class="gnode${n.ready === false ? ' down' : ''}">` +
-    `<div class="gn-l1"><span class="dot ${n.ready === false || !n.gpu ? 'bad' : 'ok'}"></span>${role ? `<span class="gn-role">${esc(role)}</span>` : ''}<button class="nlink" data-node="${esc(n.name)}" onclick="openNode(this.dataset.node)">${esc(n.host)}</button>${nodeReadyTag(n)}<span class="gn-hw">${hw.join(' · ')}</span><span class="gn-chips">${gpuChips(n, m, !!role)}</span></div>` +
+    `<div class="gn-l1"><span class="dot ${n.ready === false || !n.gpu ? 'bad' : 'ok'}"></span><button class="nlink" data-node="${esc(n.name)}" onclick="openNode(this.dataset.node)">${esc(n.host)}</button>${role ? `<span class="gn-role">${esc(role)}</span>` : ''}${nodeReadyTag(n)}<span class="gn-hw">${hw.join(' · ')}</span>${role ? '' : `<span class="gn-chips">${gpuChips(n, m, false)}</span>`}</div>` +
     `<div class="gn-l2"><span class="gn-gpu">GPU ${gpuCells(n)} ${gpuUtilMem(n)}</span><span>CPU ${cpuUsed} / ${cpuTot}</span><span>RAM ${gib(n.memUsedMi)} / ${gib(ramTot)} GiB</span><span>${n.pods.length} pod${n.pods.length === 1 ? '' : 's'}</span>${note ? `<span class="gn-note">${note}</span>` : ''}</div>` +
     `</div>`
   );
 }
-// A multi-node model's nodes as one block: header (model, layout, network,
-// nodes, $/hr, state), then one line per member, leader first.
+// A multi-node model's nodes: ordinary node rows (node first, leader first,
+// its role as a tag), bracketed together, with one model chip on the right
+// for the whole group (model, tier, layout, network, nodes, $/hr, state).
 function gpuGroupBlock(id, members, m) {
   const mod = m.byModel[id] || { name: id, tier: 'multi-node' };
   const g = mod.group || {},
@@ -1766,7 +1770,7 @@ function gpuGroupBlock(id, members, m) {
   const tp = g.tp != null ? g.tp : ep.tp,
     pp = g.pp != null ? g.pp : ep.pp;
   const efa = g.efa != null ? g.efa : (g.efaPerNode || ep.efaPerNode || 0) > 0;
-  const cost = isNum(g.costHr) ? g.costHr : members.reduce((a, n) => a + (n.hourly || 0), 0);
+  const cost = isNum(g.costHr) ? g.costHr : null;   // unknown (a node without a price): a dash
   const order = (n) => (n.roleWord === 'leader' ? -1 : parseInt(String(n.roleWord || '').replace(/\D/g, ''), 10) || 0);
   const rows = members
     .slice()
@@ -1774,9 +1778,12 @@ function gpuGroupBlock(id, members, m) {
     .map((n) => gpuNodeRow(n, m, n.roleWord || 'member'))
     .join('');
   const layout = pp != null || tp != null ? `PP${pp != null ? pp : '?'} × TP${tp != null ? tp : '?'}` : 'multi-node';
+  const tier = TIERS[mod.tier] ? TIERS[mod.tier][0] : 'multi-node';
   return (
-    `<div class="ggroup"><div class="gg-h"><b>${esc(id)}</b>${tierBadge(mod.tier)}<span>${layout}</span>·<span>${efa ? 'over EFA' : 'NCCL over TCP'}</span>·<span>${num(g.nodes || members.length)} nodes</span>·<span class="m-id">${usd(cost)}/hr</span>${mstatePill(mod)}</div>` +
-    rows +
+    `<div class="ggroup" data-group="${esc(id)}"><div class="gg-rows">${rows}</div>` +
+    `<div class="gg-model"><span class="mchip t-${esc(mod.tier || 'multi-node')}" title="one model across ${num(g.nodes || members.length)} nodes">` +
+    `<span><b>${esc(id)}</b> · ${esc(tier)} ${mstatePill(mod)}</span>` +
+    `<span class="m-id">${layout} · ${efa ? 'over EFA' : 'NCCL over TCP'} · ${num(g.nodes || members.length)} nodes · ${usd(cost)}/hr</span></span></div>` +
     `</div>`
   );
 }
