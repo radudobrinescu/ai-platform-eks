@@ -47,12 +47,16 @@ class TestTerraform:
 
 
 def _run(script: str, env: dict, tty: bool = False) -> subprocess.CompletedProcess:
-    pre = ('set -uo pipefail\nlog(){ echo "LOG $*"; }\nwarn(){ echo "WARN $*"; }\nok(){ echo "OK $*"; }\n'
-           'cluster_of(){ echo ai-platform-dev; }\n'
-           # Fake Terraform: `state show` prints the bucket while it is in the state.
-           '_cluster_tf(){ shift; case "$1" in show) [ -n "${IN_STATE:-}" ] && printf "  bucket = \\"%s\\"\\n" '
-           '"$IN_STATE"; return 0 ;; state) if [ "$2" = show ]; then [ -n "${IN_STATE:-}" ] && printf '
-           '"  bucket = \\"%s\\"\\n" "$IN_STATE"; return 0; fi; echo "STATE $*" >> "$CALLS" ;; esac; }\n'
+    # As platformctl runs: set -euo pipefail.
+    pre = ('set -euo pipefail\nlog(){ echo "LOG $*"; }\nwarn(){ echo "WARN $*"; }\nok(){ echo "OK $*"; }\n'
+           'die(){ echo "DIE $*"; exit 1; }\ncluster_of(){ echo ai-platform-dev; }\n'
+           # Fake Terraform, as the real one behaves: UNREADABLE fails everything
+           # (no credentials); `state list` lists the bucket while it is in the
+           # state; `state show` of an address not in the state exits 1.
+           '_cluster_tf(){ shift; [ -z "${UNREADABLE:-}" ] || return 1; [ "$1" = state ] || return 0; case "$2" in '
+           'list) [ -z "${IN_STATE:-}" ] || echo "aws_s3_bucket.model_cache[0]"; echo "module.eks.aws_eks_cluster.this[0]" ;; '
+           'show) [ -n "${IN_STATE:-}" ] || return 1; printf "  bucket = \\"%s\\"\\n" "$IN_STATE" ;; '
+           '*) echo "STATE $*" >> "$CALLS" ;; esac; }\n'
            'aws(){ case "$*" in "sts get-caller-identity"*) echo 123456789012 ;; "s3 ls"*) '
            'printf "Total Objects: 79\\nTotal Size: 1126100593396\\n" ;; "s3api head-bucket"*) '
            '[ -n "${EXISTS:-}" ] ;; esac; }\n')
@@ -84,8 +88,17 @@ class TestDown:
         assert ("STATE state rm" in r.stdout) is kept, r.stdout
 
     def test_no_bucket_in_the_state_nothing_to_decide(self):
-        r = _run('_down_model_cache dev\n', {})
-        assert r.stdout.strip() == ""
+        # e.g. a second `down` after a partial teardown: `state show` exits 1,
+        # which under pipefail used to end `down` there, silently, before the drain.
+        r = _run('_down_model_cache dev; echo CONTINUES\n', {})
+        assert r.returncode == 0 and r.stdout.strip() == "CONTINUES", r.stdout + r.stderr
+
+    def test_a_state_that_cannot_be_read_stops_down_before_anything_changes(self):
+        """Not knowing whether the cache is in the state is not "no cache": the
+        destroy would then delete it with the cluster (force_destroy)."""
+        r = _run('_down_model_cache dev; echo CONTINUES\n', {"UNREADABLE": "1"})
+        assert r.returncode != 0 and "DIE Could not read" in r.stdout, r.stdout + r.stderr
+        assert "CONTINUES" not in r.stdout and "STATE state rm" not in r.stdout
 
 
 class TestUp:
@@ -97,6 +110,11 @@ class TestUp:
         r = _run('_up_adopt_model_cache dev; echo "VAR=${TF_VAR_adopt_model_cache_bucket:-}"\n',
                  {"EXISTS": "1", "IN_STATE": "ai-platform-dev-123456789012-model-cache"})
         assert "VAR=\n" in r.stdout or r.stdout.rstrip().endswith("VAR=")
+
+    def test_a_state_that_cannot_be_read_adopts_nothing(self):
+        r = _run('_up_adopt_model_cache dev; echo "VAR=${TF_VAR_adopt_model_cache_bucket:-}"\n',
+                 {"EXISTS": "1", "UNREADABLE": "1"})
+        assert r.returncode == 0 and r.stdout.rstrip().endswith("VAR="), r.stdout + r.stderr
 
     def test_no_bucket_nothing_to_adopt(self):
         r = _run('_up_adopt_model_cache dev; echo "VAR=${TF_VAR_adopt_model_cache_bucket:-}"\n', {})

@@ -238,10 +238,15 @@ _cluster_tf() {
   terraform -chdir="${TF_DIR}/${CLUSTER_STAGE}" "$@"
 }
 
-# The model cache bucket the env's state manages, or nothing.
+# The model cache bucket the env's state manages: prints its name, or nothing
+# when the state has no cache. Fails (1) when the state cannot be read (no
+# credentials, no backend), which is not the same as "no cache".
 _state_model_cache_bucket() {
-  _cluster_tf "$1" state show -no-color 'aws_s3_bucket.model_cache[0]' 2>/dev/null \
-    | sed -nE 's/^[[:space:]]*bucket[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1
+  local listed shown
+  listed="$(_cluster_tf "$1" state list 2>/dev/null)" || return 1
+  grep -qxF 'aws_s3_bucket.model_cache[0]' <<<"$listed" || return 0
+  shown="$(_cluster_tf "$1" state show -no-color 'aws_s3_bucket.model_cache[0]' 2>/dev/null)" || return 1
+  sed -nE 's/^[[:space:]]*bucket[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' <<<"$shown" | head -1
 }
 
 # Before a teardown: keep the model cache (default) or delete it with the
@@ -249,7 +254,9 @@ _state_model_cache_bucket() {
 # without it a terminal is asked, and anything else keeps the cache.
 _down_model_cache() {
   local env="$1" bucket summary answer
-  bucket="$(_state_model_cache_bucket "$env")"
+  # Unknown is not "no cache": the destroy would delete a cache it still holds.
+  bucket="$(_state_model_cache_bucket "$env")" \
+    || die "Could not read the Terraform state of '${env}' to find its S3 model cache, so nothing was changed. Check the AWS credentials and run './platformctl down ${env}' again."
   [ -n "$bucket" ] || return 0
   summary="$(aws s3 ls "s3://${bucket}" --recursive --summarize 2>/dev/null \
     | awk '/Total Objects/{o=$3} /Total Size/{s=$3} END{printf "%d objects, %.1f GB", o, s/1e9}')"
@@ -281,7 +288,9 @@ _up_adopt_model_cache() {
   account="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" || return 0
   bucket="$(cluster_of "$env")-${account}-model-cache"
   aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 || return 0
-  if [ -z "$(_state_model_cache_bucket "$env")" ]; then
+  local in_state
+  in_state="$(_state_model_cache_bucket "$env")" || return 0   # state unreadable: adopt nothing
+  if [ -z "$in_state" ]; then
     log "Adopting the model cache s3://${bucket}, kept by an earlier teardown."
     export TF_VAR_adopt_model_cache_bucket=true
   fi
