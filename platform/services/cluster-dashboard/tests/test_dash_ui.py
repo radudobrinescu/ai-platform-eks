@@ -124,7 +124,7 @@ def test_hostile_values_are_always_escaped():
     written = out["written"]
     assert_escaped(written)
     last = {w["id"]: w["html"] for w in written}
-    assert "unavailable since" in last["teams-grid"] and "as of" in last["gpu-bars"]
+    assert "unavailable since" in last["teams-grid"] and "as of" in last["infra-gpu"]
 
 
 def test_hostile_values_are_escaped_in_the_scale_to_zero_states():
@@ -156,7 +156,7 @@ def test_hostile_values_are_escaped_in_the_scale_to_zero_states():
             p.update(node=node["name"], phase="Running")
     out = render(bad)
     assert_escaped(out["written"])
-    assert "<small>waking from zero · " in {w["id"]: w["html"] for w in out["written"]}["infra-gpu"]
+    assert " · waking from zero · " in {w["id"]: w["html"] for w in out["written"]}["infra-gpu"]
 
 
 def test_plain_values_render_unchanged():
@@ -225,11 +225,11 @@ def test_scaled_to_zero_and_waking_are_not_alerts():
     for panel in ("health-alerts", "ov-health"):
         assert "phi-4-mini" not in last[panel] and "mistral-7b" not in last[panel]
     assert "gemma-12b · deploying" in last["health-alerts"] and "broken · error" in last["health-alerts"]
-    count = int(re.search(r"⚠ (\d+)</span> alerts", last["top-health"]).group(1))
+    count = int(re.search(r"⚠ (\d+)</span> needs attention", last["top-health"]).group(1))
 
     # The backend turns "waking" into "deploying" once the router's hold has passed.
     late, _ = panels(with_model(sections, "mistral-7b", status="deploying"))
-    assert "mistral-7b · deploying" in late["health-alerts"] and f"⚠ {count + 1}</span> alerts" in late["top-health"]
+    assert "mistral-7b · deploying" in late["health-alerts"] and f"⚠ {count + 1}</span> needs attention" in late["top-health"]
     assert '<span class="st warn">deploying</span>' in row(late["models-body"], "mistral-7b")
 
     # A stored LiteLLM health check of a model with no replica says nothing.
@@ -279,7 +279,7 @@ def test_infra_draws_a_waking_model_as_in_progress_and_names_the_models_at_zero(
                   pods=[dict(p, node=node["name"], phase="Running") if p["name"].startswith("mistral-7b-llmd-") else p
                         for p in sections["pods"]])
     gpu = panels(placed)[0]["infra-gpu"]
-    assert '<b>mistral-7b</b><small>waking from zero · ' in gpu and gpu.count('class="gs used"') == 2
+    assert '<b>mistral-7b</b> · llm-d · waking from zero · ' in gpu and gpu.count('class="mchip t-') == 2
 
     late = with_model(sections, "mistral-7b", status="deploying")
     assert '<span class="m-id">mistral-7b-llmd-5b7c9d6f4-k8x2p</span> has waited' in panels(late)[0]["infra-attn"]
@@ -300,17 +300,17 @@ def infra_panels(sections):
 
 
 def test_infra_shows_who_holds_each_gpu_slot_and_what_is_free():
-    """The old view drew one bar per slot with the node's utilisation, so one
-    model on a shared GPU looked like four idle GPUs."""
+    """One model chip per GPU pod (model, load, $/hr), free slots as one chip;
+    an old backend's DCGM arrays still draw the per-GPU cells."""
     _, sections = store_sections()
     gpu = infra_panels(sections)["infra-gpu"]
     assert '<b class="m-id" style="color:var(--text)">gpu-inference</b> · 1 node · 1 of 1 GPUs in use · none free' in gpu
-    assert 'class="gs used"' in gpu and "<b>qwen2-5-3b-instruct</b>" in gpu and "/hr</small>" in gpu
-    assert "1 of 1 GPUs in use. Full." in gpu
+    assert '<span class="mchip t-vllm"' in gpu and "<b>qwen2-5-3b-instruct</b> · vLLM · 12 req/min" in gpu and "/hr</span>" in gpu
+    assert 'class="mchip free"' not in gpu and "util 37% · mem 92%" in gpu and 'class="gcell u2"' in gpu
 
     shared = dict(sections, nodes=[dict(n, pool="gpu-shared", gpu=4) if n["gpu"] else n for n in sections["nodes"]])
     gpu = infra_panels(shared)["infra-gpu"]
-    assert gpu.count('class="gs free"') == 3 and gpu.count('class="gs used"') == 1
+    assert '<span class="mchip free">3 slices free</span>' in gpu and gpu.count('class="mchip t-') == 1
     assert "1 of 4 slices in use" in gpu and "<b>3 more small models fit</b> here at no extra cost" in gpu
 
 
@@ -411,7 +411,7 @@ def test_models_show_first_token_latency_and_generated_tokens():
     last, drawers = panels(s)
     r = row(last["models-body"], name)
     assert "410 / 980ms" in r and "28636" not in r and ">31.5<" in r
-    assert ">first token p50 / p95</th>" in page() and ">out tok/s</th>" in page()
+    assert "first token p50 / p95" in last["models-head"] and ">out tok/s<" in last["models-head"]
     d = drawer_of(drawers, name)
     assert "first token p95" in d and "Output tokens/s" in d and "Input tokens/s" in d
     assert "Whole request p50 / p95" in d and "output tok/$" in d
@@ -424,3 +424,248 @@ def test_infra_marks_an_estimated_spot_price_and_a_missing_price():
     assert 'title="estimate: no Spot price for this zone yet' in infra_panels(est)["infra-gpu"]
     none = dict(sections, nodes=[dict(n, priceBasis="none", hourly=0.0) if n is gpu_node else n for n in sections["nodes"]])
     assert ">no price</span>" in infra_panels(none)["infra-gpu"]
+
+
+# ---------------------------------------------------------------------------
+# Overhaul (dashboard-overhaul-contract.md section 6): the new snapshot fields.
+# fixtures/ui_overhaul_sections.json.in: qwen3-8b serving on a g7.2xlarge Spot
+# node, qwen3-14b loading on two g6.8xlarge nodes, nova-pro on Bedrock,
+# gpt-oss-20b waiting for capacity, one node NotReady (crit), one node at 85%
+# memory (warn).
+# ---------------------------------------------------------------------------
+
+from ui_fixture import new_sections  # noqa: E402
+
+
+def scenario(sections, js):
+    """Run `js` in the page after the first render; returns (written, out)."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    res = subprocess.run([node, os.path.join(HERE, "ui_render.js"), HTML], check=True, capture_output=True,
+                         text=True, timeout=60,
+                         input=json.dumps({"sections": sections, "script": js}, default=str))
+    out = json.loads(res.stdout)
+    return out["written"], out["out"]
+
+
+def test_new_fields_are_escaped_too():
+    bad = hostile(new_sections())
+    good = new_sections()
+    bad["status"]["sources"] = [dict(x, name=y["name"], state=y["state"])
+                                for x, y in zip(bad["status"]["sources"], good["status"]["sources"])]
+    for k in ("states", "attention"):
+        for x, y in zip(bad[k], good[k]):
+            x.update({f: y[f] for f in ("kind", "sev", "since", "budget", "phase", "progress") if f in y})
+    for m, y in zip(bad["models"], good["models"]):
+        m.update(state=y["state"], status=y["status"], tier=y["tier"])
+    bad["healthAgent"].update(state="off")
+    out = render(bad, [hostile(INVESTIGATION)], search="x-pwn")
+    assert_escaped(out["written"])
+
+
+def test_top_bar_cost_includes_bedrock_and_never_says_zero_approvals():
+    last, _ = panels(new_sections())
+    assert '<b class="cg">$5.36</b>/hr nodes · +$0.31 Bedrock' in last["top-cost"]
+    assert "⏳ 1 loading" in last["top-loading"]
+    assert '<span class="cw">⚠ 2</span> needs attention' in last["top-health"]
+    assert "approval" not in last["top-health"] and "approval" not in last["top-agent"]
+
+
+@pytest.mark.parametrize("agent,text", [
+    ({"state": "off", "reason": "no Kiro key: create the platform-health-agent-secrets Secret", "pending": 0},
+     "health agent: off"),
+    ({"state": "stale", "reason": "", "pending": 0}, "health agent: stale"),
+    ({"state": "unknown", "reason": "", "pending": 0}, "health agent: unknown"),
+    ({"state": "on", "reason": "", "pending": 2}, "2 fixes to approve"),
+    ({"state": "on", "reason": "", "pending": 1}, "1 fix to approve"),
+    ({"state": "on", "reason": "", "pending": 0}, ""),
+])
+def test_health_agent_chip_states(agent, text):
+    s = dict(new_sections(), healthAgent=dict(agent, updatedAt=0))
+    _, out = scenario(s, "__out.html = $('top-agent').innerHTML; __out.display = $('top-agent').style.display;"
+                         "__out.title = $('top-agent').title || '';")
+    if text:
+        assert text in out["html"] and out["display"] != "none"
+    else:
+        assert out["display"] == "none"
+    if agent["state"] == "off":
+        assert "platform-health-agent-secrets" in out["title"]
+
+
+def test_health_agent_chip_without_the_new_field():
+    """An old backend: no healthAgent. Pending fixes still show; zero says nothing."""
+    s = new_sections()
+    del s["healthAgent"]
+    _, out = scenario(s, "__out.d = $('top-agent').style.display;")
+    assert out["d"] == "none"
+    s["approvals"] = {"available": True, "pending": 3}
+    _, out = scenario(s, "__out.h = $('top-agent').innerHTML;")
+    assert "3 fixes to approve" in out["h"]
+
+
+def test_alerts_come_only_from_attention():
+    last, _ = panels(new_sections())
+    alerts = last["health-alerts"]
+    assert "Node ip-10-10-50-9 NotReady for 12 min" in alerts and "is at 85% memory" in alerts
+    # A loading model, a model waiting for capacity, Karpenter's ICE event and a
+    # Progressing Argo CD app are states, not alerts.
+    for word in ("qwen3-14b", "gpt-oss-20b", "GPU capacity", "ArgoCD", "Unhealthy"):
+        assert word not in alerts, word
+    assert "Node ip-10-10-50-9" in last["ov-health"]
+    calm = dict(new_sections(), attention=[])
+    last, _ = panels(calm)
+    assert "✓ healthy" in last["top-health"] and "qwen3-14b" not in last["health-alerts"]
+
+
+def test_states_are_pills_with_elapsed_budget_and_phase():
+    last, _ = panels(new_sections())
+    st = last["health-states"]
+    assert "loading 4m / 10m · weights 60%" in st
+    assert "waiting for capacity 4m / 10m" in st and "syncing 4m / 15m" in st
+    row_ = row(last["models-body"], "qwen3-14b")
+    assert '<span class="st info">loading</span>' in row_ and "4m / 10m · weights 60%" in row_
+    assert '<span class="st info">waiting for capacity</span>' in row(last["models-body"], "gpt-oss-20b")
+    assert '<span class="st ok">serving</span>' in row(last["models-body"], "qwen3-8b")
+
+
+def test_models_table_placement_latency_source_and_dash_for_unknown():
+    last, _ = panels(new_sections())
+    body = last["models-body"]
+    r8 = row(body, "qwen3-8b")
+    assert "g7.2xlarge · RTX PRO 4500 · Spot" in r8 and "59 / 78ms" in r8 and ">vLLM<" in r8
+    assert "2× g6.8xlarge · L4 · on-demand" in row(body, "qwen3-14b")
+    assert ">LiteLLM<" in row(body, "nova-pro") and "Bedrock" in row(body, "nova-pro")
+    r14 = row(body, "qwen3-14b")
+    assert '<td class="num">0%</td>' not in r14 and '<td class="num">—</td>' in r14
+    tabs = last["model-tabs"]
+    # every serving tier keeps its tab (vLLM vs llm-d stays visible); an empty one is dimmed
+    assert "Fine-tuned" not in tabs and ">Multi-node<" in tabs and ">Bedrock<" in tabs
+    assert 'class="tab  empty" data-tab="llm-d"' in tabs and 'data-tab="vllm"' in tabs and 'empty" data-tab="vllm"' not in tabs
+    assert "Fine-tuned" not in page()
+
+
+def test_null_numbers_render_as_a_dash():
+    s = new_sections()
+    for m in s["models"]:
+        if m["name"] == "qwen3-8b":
+            m.update(rpm=None, rpmNow=None, tps=None, errPct=None, ttftP50=None, ttftP95=None, costHr=None)
+    s["cost"] = {}
+    last, _ = panels(s)
+    r = row(last["models-body"], "qwen3-8b")
+    assert '<td class="num">0</td>' not in r and '<td class="num">0%</td>' not in r and "$0.00" not in r
+    assert "$0.00" not in last["top-cost"]
+
+
+def test_infra_gpu_rows_are_compact_with_cpu_ram_and_per_gpu_cells():
+    gpu = infra_panels(new_sections())["infra-gpu"]
+    assert 'class="gs used"' not in gpu and "min-height:50px" not in page()
+    assert "CPU 0.2 / 8 vCPU" in gpu and "RAM 9.8 / 30.7 GiB" in gpu and "mem 27.3 / 31.4 GiB" in gpu
+    assert 'class="gcell' in gpu and "util 97%" in gpu
+    assert "<b>qwen3-8b</b> · vLLM · 119 req/min" in gpu
+    # The NotReady node stays in the list (and in cost).
+    assert "ip-10-10-50-9" in gpu and "NotReady" in gpu
+
+
+def test_infra_draws_a_multi_node_group_as_one_block():
+    gpu = infra_panels(new_sections())["infra-gpu"]
+    block = gpu[gpu.index('class="ggroup"'):]
+    head = block[:block.index("</div>")]
+    for part in ("qwen3-14b", "PP2 × TP1", "EFA", "2 nodes", "$4.03/hr", "loading"):
+        assert part in head, part
+    assert "leader" in block and "worker 1" in block
+    assert block.index("ip-10-10-10-125") < block.index("ip-10-10-11-77"), "leader first"
+
+
+def test_overview_kpis_and_server_activity():
+    last, _ = panels(new_sections())
+    k = last["kpis"]
+    assert "Traffic" in k and "now" in k and "5-min avg" in k
+    assert ">1 / 4<" in k and "avg 32% · max 97%" in k
+    assert "$5.67" in k
+    assert "qwen3-8b loading → serving (7m04s)" in last["ov-feed"] and "UTC" in last["ov-feed"]
+    assert "GPU utilization" not in page(), "the Overview GPU card repeats Infrastructure"
+
+
+def test_teams_empty_state_points_at_platformctl():
+    last, _ = panels(new_sections())
+    assert "./platformctl onboard-team" in last["teams-grid"] and "create an AITeam" not in last["teams-grid"]
+
+
+def test_health_view_agent_card_and_compact_argo_grid():
+    last, _ = panels(new_sections())
+    assert "off" in last["health-agent"] and "platform-health-agent-secrets" in last["health-agent"]
+    argo = last["argo-sync"]
+    assert "14 healthy" in argo and "models-inference" in argo and argo.count("argo-chip") >= 1
+
+
+def test_cost_headline_includes_bedrock():
+    last, _ = panels(new_sections())
+    k = last["cost-kpis"]
+    assert "$5.67" in k and "Bedrock $0.31" in k
+
+
+# ---------------------------------------------------------------------------
+# Log viewer and drawer patching
+# ---------------------------------------------------------------------------
+
+def test_log_lines_are_appended_by_seq():
+    _, out = scenario(new_sections(), """
+      const e = (seq, lines) => ({seq, lines});
+      __out.first = logNew(null, e(5, ['a', 'b', 'c']));
+      __out.same = logNew(5, e(5, ['a', 'b', 'c']));
+      __out.two = logNew(5, e(7, ['b', 'c', 'd', 'e']));
+      __out.gap = logNew(5, e(50, ['x', 'y']));
+      __out.restart = logNew(50, e(3, ['p', 'q', 'r']));
+      __out.cr = logText('Loading  10%\\rLoading  60%\\rLoading 100%');
+      __out.obj = logText({text: 'long', full: true});
+    """)
+    assert out["first"] == {"reset": True, "lines": ["a", "b", "c"]}
+    assert out["same"] == {"reset": False, "lines": []}
+    assert out["two"] == {"reset": False, "lines": ["d", "e"]}
+    assert out["gap"]["reset"] is True and out["restart"]["reset"] is True
+    assert out["cr"] == "Loading 100%" and out["obj"] == "long"
+
+
+def test_drawer_is_patched_and_the_log_follows_the_bottom():
+    s = new_sections()
+    lines = s["logs"]["qwen3-14b-mn-0"]["lines"]
+    js = """
+      openModel('qwen3-14b');
+      const body = $('dm-log-body');
+      __out.opened = written.some((w) => w.id === 'drawer');
+      body.scrollHeight = 500; body.clientHeight = 180; body.scrollTop = 320;
+      written.length = 0;
+      __step({logs: {'qwen3-14b-mn-0': {seq: 214, phase: 'weights', lines: LINES.concat(['L213', 'L214'])}}});
+      __out.follow = {top: body.scrollTop, writes: written.map((w) => [w.id, w.op || 'set'])};
+      body.scrollHeight = 600; body.scrollTop = 0;
+      written.length = 0;
+      __step({logs: {'qwen3-14b-mn-0': {seq: 217, phase: 'compile', lines: LINES.concat(['L213', 'L214', 'L215', 'L216', 'L217'])}}});
+      __out.frozen = {top: body.scrollTop, btn: $('dm-log-new').innerHTML, hidden: $('dm-log-new').hidden,
+                      phase: $('dm-log-phase').innerHTML, writes: written.map((w) => [w.id, w.op || 'set'])};
+      written.length = 0;
+      __step({teams: []});
+      __out.quiet = written.map((w) => w.id);
+    """.replace("LINES", json.dumps(lines))
+    written, out = scenario(s, js)
+    assert out["opened"]
+    assert ["drawer", "set"] not in out["follow"]["writes"], "the drawer is not rebuilt"
+    assert ["dm-log-body", "append"] in out["follow"]["writes"]
+    assert ["dm-log-body", "set"] not in out["follow"]["writes"], "the log element is kept"
+    assert out["follow"]["top"] == 500, "at the bottom: follows"
+    assert out["frozen"]["top"] == 0, "scrolled up: stays"
+    assert "▼ 3 new lines" in out["frozen"]["btn"] and out["frozen"]["hidden"] is False
+    assert "compil" in out["frozen"]["phase"].lower()
+    assert ["drawer", "set"] not in out["frozen"]["writes"]
+    for panel in ("drawer", "dm-log-body", "dm-config", "dm-deploy", "health-alerts", "health-states"):
+        assert panel not in out["quiet"], f"{panel} rewritten although nothing changed"
+
+
+def test_loading_model_drawer_mutes_probe_failures_and_shows_group_members():
+    _, drawers = panels(new_sections())
+    d = drawer_of(drawers, "qwen3-14b")
+    assert "leader" in d and "worker 1" in d and "ip-10-10-10-125" in d
+    assert 'class="ev muted"' in d and "Unhealthy" in d, "probe failures while loading are muted"
+    assert "GPU capacity" not in d
+    assert "last load took 7m04s" in drawer_of(drawers, "qwen3-8b")
+    assert "GPU capacity" in drawer_of(drawers, "gpt-oss-20b"), "waiting for capacity: the box shows"
