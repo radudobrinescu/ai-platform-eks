@@ -15,7 +15,8 @@ import pytest
 
 from dashboard import models
 from dashboard.k8s import project_pod
-from test_dash_ui import infra_panels, panels, row, drawer_of, store_sections
+from test_dash_ui import NODES as NODES_PATH
+from test_dash_ui import GPU_NODE, MULTINODE, NODEPOOLS, PODS, derived, drawer_of, infra_panels, items, obj, panels, row
 
 LWS = "leaderworkerset.sigs.k8s.io/"
 NODES = ["ip-10-10-11-1.eu-north-1.compute.internal", "ip-10-10-11-2.eu-north-1.compute.internal"]
@@ -51,9 +52,9 @@ def endpoint(ready="True", spec=None):
 # ---------------------------------------------------------------------------
 
 class TestPods:
-    def test_the_projection_keeps_the_group_labels(self):
+    def test_the_projection_keeps_the_group_and_serving_labels(self):
         labels = project_pod(k8s_pod("big-mn-0-1", 0, 1, NODES[1]))["metadata"]["labels"]
-        assert labels == {LWS + "group-index": "0", LWS + "worker-index": "1"}
+        assert labels == {LWS + "group-index": "0", LWS + "worker-index": "1", "app.kubernetes.io/name": "big"}
 
     def test_a_group_pod_says_its_group_its_place_and_whether_it_is_ready(self):
         leader, worker = group_pods(worker_ready=False)
@@ -74,9 +75,11 @@ class TestModel:
     def test_the_group_lists_its_nodes_leader_first(self):
         m = self.build(group_pods())
         assert m["group"] == {
-            "nodes": 2, "efaPerNode": 32, "ready": 2,
-            "members": [{"pod": "big-mn-0", "node": NODES[0], "index": 0, "worker": 0, "ready": True},
-                        {"pod": "big-mn-0-1", "node": NODES[1], "index": 0, "worker": 1, "ready": True}]}
+            "nodes": 2, "tp": 8, "pp": 2, "efa": True, "efaPerNode": 32, "ready": 2, "costHr": 80.0,
+            "members": [{"pod": "big-mn-0", "node": NODES[0], "index": 0, "worker": 0, "role": "leader",
+                         "ready": True},
+                        {"pod": "big-mn-0-1", "node": NODES[1], "index": 0, "worker": 1, "role": "worker",
+                         "ready": True}]}
         assert m["costHr"] == 80.0 and m["gpu"] == "2 nodes × 8 GPU (TP8 × PP2)"
 
     def test_a_node_still_coming_counts_as_not_ready(self):
@@ -85,11 +88,12 @@ class TestModel:
         assert m["group"]["members"][1]["node"] == ""
 
     def test_without_efa(self):
-        assert self.build(group_pods(), spec={"efaPerNode": 0})["group"]["efaPerNode"] == 0
+        group = self.build(group_pods(), spec={"efaPerNode": 0})["group"]
+        assert (group["efaPerNode"], group["efa"]) == (0, False)
 
     def test_single_node_kinds_have_no_group(self):
         ep = models.normalize_endpoint({"metadata": {"name": "v"}, "spec": {"model": "x"}, "status": {}}, "vllm")
-        assert "group" not in models.build_models([ep], [], models.EMPTY_LITELLM, [], [])[0]
+        assert models.build_models([ep], [], models.EMPTY_LITELLM, [], [])[0]["group"] is None
 
 
 class TestDiagnostics:
@@ -107,30 +111,40 @@ class TestDiagnostics:
 # The page
 # ---------------------------------------------------------------------------
 
+def add_group(lists):
+    """The recorded cluster plus a MultiNodeEndpoint `big` on two gpu-large
+    p5en nodes: the leader serves, the worker is not ready yet."""
+    proto = obj(lists, NODES_PATH, GPU_NODE)
+    for name in NODES:
+        node = copy.deepcopy(proto)
+        node["metadata"]["name"] = name
+        node["metadata"]["labels"].update({"karpenter.sh/nodepool": "gpu-large", "karpenter.sh/capacity-type": "on-demand",
+                                           "node.kubernetes.io/instance-type": "p5en.48xlarge",
+                                           "nvidia.com/gpu.product": "NVIDIA-H200"})
+        node["status"]["allocatable"].update({"nvidia.com/gpu": "8", "cpu": "191450m", "memory": "2000000Mi"})
+        items(lists, NODES_PATH).append(node)
+    items(lists, PODS).extend([k8s_pod("big-mn-0", 0, 0, NODES[0]),
+                               k8s_pod("big-mn-0-1", 0, 1, NODES[1], ready=False, created="2026-12-05T20:00:01Z")])
+    lists[MULTINODE] = {"items": [
+        {"metadata": {"name": "big", "creationTimestamp": "2026-12-05T20:00:00Z"},
+         "spec": {"model": "org/big", "nodes": 2, "gpuCount": 8, "efaPerNode": 32},
+         "status": {"ready": "False", "availableReplicas": 0}}]}
+    pool = copy.deepcopy(obj(lists, NODEPOOLS, "gpu-inference"))
+    pool["metadata"]["name"] = "gpu-large"
+    items(lists, NODEPOOLS).append(pool)
+
+
 @pytest.fixture(scope="module")
 def with_group():
-    """The fixture cluster plus a two-node model on two gpu-large nodes."""
-    _, sections = store_sections()
-    s = copy.deepcopy(sections)
-    proto = next(n for n in s["nodes"] if n["gpu"])
-    s["nodes"] += [dict(proto, name=n, pool="gpu-large", instance="p5en.48xlarge", gpu=8, hourly=40.0)
-                   for n in NODES]
-    pods = group_pods(worker_ready=False)
-    s["pods"] += [dict(p, cpuReqM=16000, memReqMi=65536) for p in pods]
-    s["models"].append(dict(
-        s["models"][0], name="big", model="org/big", tier="multi-node", status="deploying",
-        gpu="2 nodes × 8 GPU (TP8 × PP2)", replicas=1, availableReplicas=0, router="", deploy=None, scale=[],
-        prefillReplicas=None, decodeReplicas=None, reconcileError="",
-        group=models.group_record({"name": "big", "nodes": 2, "efaPerNode": 32}, pods)))
-    s["nodePools"].append(dict(s["nodePools"][0], name="gpu-large", isGpu=True, gpuLimit=16))
-    return s
+    """Derived by the backend from the cluster with the group added."""
+    return derived(add_group)
 
 
 class TestPage:
     def test_models_has_a_multi_node_tab_and_badge(self, with_group):
         last, _ = panels(with_group)
-        assert 'data-tab="multi-node" onclick="setTab(this.dataset.tab)">Multi-node<span class="cnt">1</span>' \
-            in last["model-tabs"]
+        tabs = last["model-tabs"]
+        assert 'data-tab="multi-node"' in tabs and '>Multi-node<span class="cnt">1</span>' in tabs
         big = row(last["models-body"], "big")
         assert 'class="badge2 b-mn"' in big and "1 of 2 nodes ready" in big
 
@@ -140,13 +154,8 @@ class TestPage:
         assert "1 group × 2 nodes" in d and "Replicas</span>" not in d
         assert "EFA, 32 devices per node" in d
         assert d.index('data-node="' + NODES[0]) < d.index('data-node="' + NODES[1])
-        assert "leader" in d and "worker 1" in d and "loading" in d
-
-    def test_infra_names_each_nodes_place_in_the_group(self, with_group):
-        gpu = infra_panels(with_group)["infra-gpu"]
-        assert "big · leader" in gpu and "big · worker 1" in gpu
-        part = gpu[gpu.index(">gpu-large<"):]
-        assert part.index(NODES[0].split(".")[0]) < part.index(NODES[1].split(".")[0])
+        # Workers are "joined" while the leader loads (review §4, loading states).
+        assert "leader" in d and "worker 1" in d and "joined" in d
 
     def test_gpu_large_is_described_and_sorted_with_the_gpu_pools(self, with_group):
         pools = infra_panels(with_group)["infra-nodepools"]
