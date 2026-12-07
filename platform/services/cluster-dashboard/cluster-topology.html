@@ -932,14 +932,17 @@ function srcOf(name) {
 // True when the source has delivered data at least once (shown, maybe old).
 function srcHasData(name) {
   const x = srcOf(name);
-  return !!x && (x.state === 'ok' || x.state === 'stale' || !!x.lastSuccess);
+  return !!x && (x.state === 'ok' || !!x.lastSuccess);
 }
 // '' when the source is ok; otherwise a note for the panel that uses it.
 function srcNote(name) {
   const x = srcOf(name);
   if (!x || x.state === 'ok') return '';
   if (x.state === 'stale')
-    return `<div class="src-note">as of ${esc(x.lastSuccess ? hhmm(x.lastSuccess) : '—')}</div>`;
+    // Stale without a success yet: the source has not answered since the backend started.
+    return x.lastSuccess
+      ? `<div class="src-note">as of ${esc(hhmm(x.lastSuccess))}</div>`
+      : `<div class="src-note">no data yet: ${esc(short(x.detail || 'waiting for the first answer'))}</div>`;
   const why = short(x.lastError || x.detail || x.state);
   return x.lastSuccess
     ? `<div class="src-note bad">unavailable since ${esc(hhmm(x.lastSuccess))}: ${esc(why)}</div>`
@@ -1266,6 +1269,8 @@ function kpis() {
       ];
   const sub = parts.filter((x, i) => i === 0 || x[0]).map((x) => `${x[0]} ${x[1]}`).join(' · ');
   const hasNow = m.some((x) => isNum(x.rpmNow));
+  // Traffic is known when LiteLLM answers and the backend gave a number (null: not read yet).
+  const traffic = !!s.litellm && m.some((x) => isNum(x.rpm) || isNum(x.rpmNow));
   const rpm5 = m.reduce((a, x) => a + (x.rpm || 0), 0),
     rpmNow = m.reduce((a, x) => a + (x.rpmNow || 0), 0),
     tok = Math.round(m.reduce((a, x) => a + (x.tps || 0), 0) * 60);
@@ -1275,13 +1280,13 @@ function kpis() {
     { l: 'Models', v: m.length, s: sub, c: 'var(--accent)' },
     {
       l: hasNow ? `Traffic · req/min now` : `Traffic · req/min`,
-      v: s.litellm ? num(hasNow ? Math.round(rpmNow * 10) / 10 : rpm5) : '—',
-      s: s.litellm
+      v: traffic ? num(hasNow ? Math.round(rpmNow * 10) / 10 : rpm5) : '—',
+      s: traffic
         ? hasNow
           ? `<span title="${esc(winWords('now'))}">now (${esc(win('now'))})</span> · ${esc(winWords('traffic'))} ${num(rpm5)} · ${num(tok)} tok/min`
           : `${esc(winWords('traffic'))} · ${num(tok)} output tok/min`
         : 'metrics unavailable',
-      sp: s.litellm ? hist.rpm : null,
+      sp: traffic ? hist.rpm : null,
       c: 'var(--green)',
     },
     {
@@ -1541,7 +1546,7 @@ function costViews() {
       },
       {
         l: 'LiteLLM spend today',
-        v: '$' + (ce.byTeam || []).reduce((a, x) => a + x[1], 0).toFixed(2),
+        v: apiOk ? '$' + (ce.byTeam || []).reduce((a, x) => a + x[1], 0).toFixed(2) : '—',
         s: 'across teams · self-hosted models cost $0 in LiteLLM',
       },
     ]
@@ -2386,7 +2391,7 @@ function groupKV(m) {
   return (
     `<span class="k">Groups</span><span class="v">${n} group${n === 1 ? '' : 's'} × ${g.nodes} nodes · ${m.availableReplicas || 0} of ${n} serving</span>` +
     (g.tp != null || g.pp != null ? `<span class="k">Layout</span><span class="v">PP${esc(g.pp)} × TP${esc(g.tp)}</span>` : '') +
-    `<span class="k">Between nodes</span><span class="v">${efa ? `EFA${g.efaPerNode ? `, ${g.efaPerNode} devices per node` : ''}` : 'TCP (no EFA devices requested)'}</span>`
+    `<span class="k">Between nodes</span><span class="v">${efa ? `EFA${g.efaPerNode ? `, ${g.efaPerNode} device${g.efaPerNode === 1 ? '' : 's'} per node` : ''}` : 'TCP (no EFA devices requested)'}</span>`
   );
 }
 const findNode = (name) =>

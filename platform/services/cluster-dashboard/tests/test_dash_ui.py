@@ -822,3 +822,32 @@ def test_loading_model_drawer_mutes_probe_failures_and_shows_group_members():
     assert "GPU capacity" not in d
     assert "last load took 7m04s" in drawer_of(drawers, "qwen3-8b")
     assert "GPU capacity" in drawer_of(drawers, "gpt-oss-20b"), "waiting for capacity: the box shows"
+
+
+def test_unknown_traffic_and_spend_are_a_dash_not_zero():
+    """Found on bench (2026-12-07): before LiteLLM's first answer the
+    backend reports it stale with no lastSuccess and every model's rpm as
+    null; the page read Traffic "0", spend today "$0.00" and "as of —"."""
+    s = new_sections()
+    for x in s["status"]["sources"]:
+        if x["name"] in ("litellm-api", "litellm-metrics"):
+            x.update(state="stale", lastSuccess=None, detail="waiting for the first successful run")
+    for m in s["models"]:
+        m.update(rpm=None, rpmNow=None, tps=None)
+    last, drawers = panels(s)
+    traffic = last["kpis"][last["kpis"].index("Traffic"):]
+    assert '<div class="kpi-val">—</div>' in traffic[:300] and "metrics unavailable" in traffic[:400]
+    spend = last["cost-kpis"][last["cost-kpis"].index("LiteLLM spend today"):]
+    assert "$0.00" not in spend[:200] and "—" in spend[:200]
+    assert "as of —" not in last["teams-grid"] and "no data yet: waiting for the first successful run" in last["teams-grid"]
+
+
+def test_a_single_efa_device_is_singular():
+    _, drawers = panels(derived(add_one_efa_group))
+    assert "EFA, 1 device per node" in drawer_of(drawers, "big")
+
+
+def add_one_efa_group(lists):
+    from test_dash_multinode import add_group
+    add_group(lists)
+    lists[MULTINODE]["items"][0]["spec"]["efaPerNode"] = 1
