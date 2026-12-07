@@ -1,6 +1,7 @@
 """Nodes, Karpenter NodePools and NodeClaims, and per-node GPU records."""
 from __future__ import annotations
 
+from dashboard.pods import owned_by
 from dashboard.quantities import _int_or, cpu_m, mem_mi
 
 
@@ -145,7 +146,7 @@ def gpu_records(nodes: list[dict], pods: list[dict], endpoints: list[dict], util
         e = util.get(host) or util.get(n["name"]) or {}
         model = next((ep["name"] for ep in endpoints for p in pods
                       if p.get("node") == n["name"] and p.get("gpu", 0) > 0
-                      and p["name"].startswith(ep["name"] + "-")), None)
+                      and owned_by(ep["name"], p)), None)
         out.append({"node": host, "instance": n["instance"],
                     "util": e.get("util") or [0] * n["gpu"],
                     "mem": e.get("mem") or [None] * n["gpu"], "model": model})

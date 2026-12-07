@@ -51,9 +51,9 @@ def endpoint(ready="True", spec=None):
 # ---------------------------------------------------------------------------
 
 class TestPods:
-    def test_the_projection_keeps_the_group_labels(self):
+    def test_the_projection_keeps_the_group_and_serving_labels(self):
         labels = project_pod(k8s_pod("big-mn-0-1", 0, 1, NODES[1]))["metadata"]["labels"]
-        assert labels == {LWS + "group-index": "0", LWS + "worker-index": "1"}
+        assert labels == {LWS + "group-index": "0", LWS + "worker-index": "1", "app.kubernetes.io/name": "big"}
 
     def test_a_group_pod_says_its_group_its_place_and_whether_it_is_ready(self):
         leader, worker = group_pods(worker_ready=False)

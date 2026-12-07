@@ -17,7 +17,7 @@ from dashboard.endpoints import (SERVING_KINDS, SETTLED, WAKE_MARGIN_SEC, endpoi
                                  model_status, normalize_endpoint, waking_from_zero)
 from dashboard.nodes import (CAPACITY_TYPE_KEY, GPU_RESOURCE, INSTANCE_FAMILY_KEY, LAUNCH_STAGES,  # noqa: F401
                              POOL_LABEL, apply_usage, gpu_records, node_records, nodeclaim_records, nodepool_records)
-from dashboard.pods import deploy_pod, pod_records  # noqa: F401
+from dashboard.pods import deploy_pod, owned_by, owning_model, pod_records  # noqa: F401
 from dashboard.quantities import _int_or, cpu_m, mem_mi, quantity  # noqa: F401
 
 
@@ -62,7 +62,7 @@ def group_record(ep: dict, pods: list[dict]) -> dict:
         ({"pod": p["name"], "node": p.get("node", ""), "index": p["group"]["index"],
           "worker": p["group"]["worker"], "ready": p.get("ready", False)}
          for p in pods if p.get("group") and p.get("namespace") == "inference"
-         and p["name"].startswith(ep["name"] + "-mn-")),
+         and owned_by(ep["name"], p)),
         key=lambda m: (m["index"], m["worker"]))
     return {"nodes": ep["nodes"], "efaPerNode": ep.get("efaPerNode") or 0,
             "ready": sum(1 for m in members if m["ready"]), "members": members}

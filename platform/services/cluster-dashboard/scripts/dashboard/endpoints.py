@@ -139,7 +139,7 @@ def waking_from_zero(ep: dict, pods: list[dict], now: float | None) -> bool:
     hold = ep.get("coldStartSec")
     if now is None or hold is None or ep.get("ready") == "True":
         return False
-    pod = deploy_pod(f'{ep["name"]}-llmd', pods)
+    pod = deploy_pod(ep["name"], [p for p in pods if p["name"].startswith(f'{ep["name"]}-llmd-')])
     started = _epoch(pod.get("created")) if pod else None
     return started is not None and now - started < hold + WAKE_MARGIN_SEC
 

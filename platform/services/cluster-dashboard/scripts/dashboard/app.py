@@ -255,7 +255,7 @@ class App:
         raw = {p["metadata"]["name"]: p for p in self.caches["pods"].items()
                if p["metadata"].get("namespace") == "inference"}
         endpoints = endpoint_records({mode: self.caches[mode].items() for _p, mode in SERVING_KINDS})
-        targets = log_tail_targets(endpoints, pod_records(list(raw.values())),
+        targets = log_tail_targets(endpoints, pod_records(list(raw.values()), [ep["name"] for ep in endpoints]),
                                    lambda name: (raw.get(name) or {}).get("status"))
         start = self._log_turn % len(targets) if targets else 0
         chosen = (targets[start:] + targets[:start])[:LOG_TAILS_PER_RUN]

@@ -26,8 +26,8 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     notes = []
     nodes, alerts = m.node_records(view.get("nodes", []))
     m.apply_usage(nodes, inputs.get("usage"))
-    pods = m.pod_records(view.get("pods", []))
     endpoints = m.endpoint_records({mode: view.get(mode, []) for _p, mode in m.SERVING_KINDS})
+    pods = m.pod_records(view.get("pods", []), [ep["name"] for ep in endpoints])
 
     try:
         tables = dcost.merge_prices((_first(view, "cm-node-prices").get("data") or {}).get("prices.json"))
