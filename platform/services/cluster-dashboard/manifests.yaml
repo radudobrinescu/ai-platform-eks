@@ -353,6 +353,21 @@ spec:
               - { key: dashboard__prom.py, path: dashboard/prom.py }
               - { key: dashboard__snapshot.py, path: dashboard/snapshot.py }
               - { key: dashboard__sources.py, path: dashboard/sources.py }
+              - { key: dashboard__log_tails.py, path: dashboard/log_tails.py }
+              - { key: dashboard__activity.py, path: dashboard/activity.py }
+              - { key: dashboard__vllm.py, path: dashboard/vllm.py }
+              - { key: dashboard__model_fields.py, path: dashboard/model_fields.py }
+              - { key: dashboard__states_infra.py, path: dashboard/states_infra.py }
+              - { key: dashboard__states.py, path: dashboard/states.py }
+              - { key: dashboard__memory.py, path: dashboard/memory.py }
+              - { key: dashboard__classify_common.py, path: dashboard/classify_common.py }
+              - { key: dashboard__logs.py, path: dashboard/logs.py }
+              - { key: dashboard__quantities.py, path: dashboard/quantities.py }
+              - { key: dashboard__pods.py, path: dashboard/pods.py }
+              - { key: dashboard__nodes.py, path: dashboard/nodes.py }
+              - { key: dashboard__endpoints.py, path: dashboard/endpoints.py }
+              - { key: dashboard__diagnostics.py, path: dashboard/diagnostics.py }
+              - { key: dashboard__autoscaling.py, path: dashboard/autoscaling.py }
         - name: html
           configMap:
             name: cluster-dashboard-html
@@ -371,6 +386,7 @@ spec:
               - { key: pha____init__.py, path: pha/__init__.py }
               - { key: pha__db.py, path: pha/db.py }
               - { key: pha__jobs.py, path: pha/jobs.py }
+              - { key: pha__loading.py, path: pha/loading.py }
               - { key: pha__log.py, path: pha/log.py }
         - name: tmp
           emptyDir: {}

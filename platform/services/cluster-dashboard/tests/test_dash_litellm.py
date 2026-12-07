@@ -140,7 +140,7 @@ def test_figures_from_two_pods_with_a_restart_and_new_series():
     # tps counts generated tokens only (520 of the 1300); a client that re-sends its context
     # (OpenCode: 22.8 M input vs 0.1 M output tokens on 2026-12-05) made the total look like 51,141 tok/s
     assert f[QWEN] == {"rpm": 13.0, "p50": 1300, "p95": 4350, "ttftP50": 75, "ttftP95": 98,
-                       "tps": 8.7, "inTps": 13.0, "errPct": 0, "spendHr": 0.0}
+                       "tps": 8.7, "inTps": 13.0, "errPct": 0.0, "spendHr": 0.0, "rpmNow": 13.0, "tpsNow": 8.7}
     # nova: new on pod b, counted from 0
     assert f[NOVA]["rpm"] == 4.0 and f[NOVA]["errPct"] == 25.0 and f[NOVA]["tps"] == 4.0
     assert (f[NOVA]["p50"], f[NOVA]["p95"]) == (750, 975)
@@ -184,12 +184,33 @@ def test_rate_uses_elapsed_time_while_the_window_fills():
     assert t.figures()["m"]["rpm"] == 60.0
 
 
-def test_no_requests_gives_zero_error_and_no_latency():
+def test_no_requests_gives_no_error_rate_and_no_latency():
+    """An error rate of a model without traffic is unknown (shown "—"), not 0 %."""
     t = ll.Traffic()
     t.add("a", 0, _counters(5))
     t.add("a", 15, _counters(5))
     assert t.figures()["m"] == {"rpm": 0.0, "p50": None, "p95": None, "ttftP50": None, "ttftP95": None,
-                                "tps": 0.0, "inTps": 0.0, "errPct": 0, "spendHr": 0.0}
+                                "tps": 0.0, "inTps": 0.0, "errPct": None, "spendHr": 0.0, "rpmNow": 0.0,
+                                "tpsNow": 0.0}
+
+
+def test_now_rate_follows_the_last_minute():
+    """The review saw 46.7 req/min 4 min after traffic stopped: the 5-min
+    average lags; rpmNow (last 60 s) reads 0 at once."""
+    t = ll.Traffic()
+    for i in range(21):                            # 5 min at 1 request/s
+        t.add("a", i * 15, _counters(i * 15))
+    for i in range(21, 29):                        # then 2 min without a request
+        t.add("a", i * 15, _counters(300))
+    f = t.figures()["m"]
+    assert f["rpm"] > 30 and f["rpmNow"] == 0.0
+
+
+def test_now_rate_while_traffic_runs():
+    t = ll.Traffic()
+    for i in range(9):
+        t.add("a", i * 15, _counters(i * 30))      # 2 requests/s
+    assert t.figures()["m"]["rpmNow"] == 120.0
 
 
 # ---------------------------------------------------------------------------

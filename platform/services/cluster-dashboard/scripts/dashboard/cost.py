@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import math
 
+from dashboard.pods import owned_by
+
 # On-demand $/hr (Linux, shared tenancy) by region and instance type. Ships with
 # eu-central-1 (the reference deployment). Other regions come from the optional
 # `cluster-dashboard-node-prices` ConfigMap or the live Price List, so the
@@ -155,7 +157,7 @@ def model_cost(name: str, pods: list[dict], nodes_by_name: dict[str, dict]) -> f
     the node's rate times the pod's share of the node's GPUs."""
     c = 0.0
     for p in pods:
-        if p.get("namespace") == "inference" and p["name"].startswith(name + "-") and p.get("gpu", 0) > 0:
+        if owned_by(name, p) and p.get("gpu", 0) > 0:
             nd = nodes_by_name.get(p.get("node"))
             if nd and nd.get("gpu"):
                 c += nd.get("hourly", 0) * p["gpu"] / nd["gpu"]
