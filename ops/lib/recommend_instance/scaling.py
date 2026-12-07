@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 from .recommend import Option
-from .throughput import max_num_seqs, per_user_tok_s
+from .throughput import per_user_tok_s
 from .vram import VramEstimate
 
 
@@ -150,21 +150,25 @@ def _max_concurrency_for_option(
     L40S held 64 concurrent users at maxModelLen=4096 even though pre-fix v2
     would have predicted a hard cap of 16.
     """
+    from .layout import weights_per_gpu_gb
     OVERHEAD_PAD = 0.15
-    total_sharding = opt.total_gpus
+    lay = opt.layout
+    model = getattr(vram, "model", None)
     available_per_gpu = opt.instance.vram_gb * (1.0 - safety_margin)
-    weights_per_gpu = vram.weights_gb / total_sharding
-    activations_per_gpu = vram.activations_gb / total_sharding
+    # One engine's GPUs (tp x pp): its share of the weights (data-parallel
+    # engines hold their own copy, routed experts split under expert
+    # parallelism) and of the activations.
+    weights_per_gpu = weights_per_gpu_gb(vram.weights_gb, model, lay, opt.expert_parallel)
+    activations_per_gpu = vram.activations_gb / (lay.tp * lay.pp)
     # Use the working-context KV (PagedAttention-realistic), not the
     # max-model-len worst case. Split across the pipeline stages, and across
     # the tensor-parallel GPUs only as far as there are KV heads (vLLM copies
     # them beyond that); an MLA latent sits whole on every tensor-parallel GPU.
     per_seq_kv = vram.kv_per_active_seq_gb if vram.kv_per_active_seq_gb > 0 else vram.kv_per_seq_gb
-    model = getattr(vram, "model", None)
     attn = getattr(model, "attn", None) if model is not None else None
-    kv_heads = getattr(model, "num_kv_heads", 0) or opt.tp_degree
-    tp_split = 1 if (attn is not None and attn.latent) else min(opt.tp_degree, kv_heads)
-    kv_per_seq_per_gpu = per_seq_kv / (tp_split * opt.pp_degree)
+    kv_heads = getattr(model, "num_kv_heads", 0) or lay.tp
+    tp_split = 1 if (attn is not None and attn.latent) else min(lay.tp, kv_heads)
+    kv_per_seq_per_gpu = per_seq_kv / (tp_split * lay.pp)
 
     kv_budget = (
         available_per_gpu / (1.0 + OVERHEAD_PAD)
@@ -173,11 +177,45 @@ def _max_concurrency_for_option(
     )
     if kv_budget <= 0 or kv_per_seq_per_gpu <= 0:
         return 0
-    by_memory = max(1, int(kv_budget / kv_per_seq_per_gpu))
-    # vLLM runs at most max_num_seqs sequences per engine and queues the rest.
-    engines = max(1, opt.dp_degree)
-    limit = (opt.step.max_seqs if opt.step is not None else max_num_seqs(opt.instance)) * engines
+    engines = max(1, lay.dp)
+    by_memory = max(1, int(kv_budget / kv_per_seq_per_gpu)) * engines
+    # vLLM runs at most max_num_seqs sequences per engine (--max-num-seqs:
+    # the manifest's, else vLLM's default) and queues the rest.
+    limit = (opt.step.max_seqs if opt.step is not None else lay.max_seqs) * engines
     return min(by_memory, limit)
+
+
+@dataclass(frozen=True)
+class UsersAtOnce:
+    """What one replica serves at the same time."""
+    users:    int       # users it serves at once with at least the speed floor each
+    speed:    float     # per-user tok/s at that many users
+    one_user: float     # tok/s for one user
+    at_cap:   bool      # `users` is the most it runs at once (--max-num-seqs x engines, or the KV cache)
+
+
+def users_at_once(opt: Option, vram: VramEstimate, safety_margin: float, floor: float) -> UsersAtOnce:
+    """The most users one replica runs at once while each gets `floor` tok/s:
+    at most what vLLM runs together (_max_concurrency_for_option: the
+    running-sequence limit of every engine, or what the KV cache holds); more
+    wait in the queue. No utilization headroom: this is what it can do."""
+    cap = _max_concurrency_for_option(opt, vram, safety_margin)
+    return users_for(lambda n: per_user_tok_s(opt.single_stream_tok_s, n, opt.step or opt.moe), cap, floor)
+
+
+def users_for(speed, cap: int, floor: float) -> UsersAtOnce:
+    """users_at_once for a speed curve `speed(users)` and at most `cap` at once."""
+    cap = max(1, cap)
+    one = speed(1)
+    if floor <= 0 or speed(cap) >= floor:
+        return UsersAtOnce(cap, speed(cap), one, True)
+    if one < floor:
+        return UsersAtOnce(1, one, one, False)
+    lo, hi = 1, cap          # speed(lo) >= floor > speed(hi); speed falls with users
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if speed(mid) >= floor else (lo, mid)
+    return UsersAtOnce(lo, speed(lo), one, False)
 
 
 def _slo_capacity(single_stream_tok_s: float, target_tok_s: float,

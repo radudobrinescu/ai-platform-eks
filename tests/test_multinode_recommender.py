@@ -83,7 +83,7 @@ class TestAutomatic:
         inst = next(i for i in catalog.INSTANCES if i.name == spec["instanceType"])
         assert 2 <= spec["nodes"] <= 4 and spec["gpuCount"] == inst.num_gpus
         assert spec["efaPerNode"] == catalog.efa_interfaces(inst) > 0
-        assert "No catalog instance fits" not in out
+        assert "Fits no node" not in out
         assert re.search(rf"{spec['nodes']}× {re.escape(inst.name)}", out)
 
     def test_the_cheapest_fitting_group_is_chosen(self, new_model):
@@ -102,7 +102,8 @@ class TestAutomatic:
         huge = bf16_ergo()
         huge.params = int(20e12)
         code, out, _ = new_model([], huge)
-        assert "No catalog instance fits" in out and "4 nodes" in out
+        from recommend_instance.multinode import MAX_NODES
+        assert "Fits no node" in out and f"up to {MAX_NODES} nodes" in out
 
 
 class TestForced:

@@ -98,7 +98,7 @@ class TestMultiNodeFlags:
 
     def test_over_max_price_is_flagged(self, new_model):
         _, out, _ = new_model(["--max-price", "5"], bf16_ergo())
-        assert _manifest(out)["kind"] == "MultiNodeEndpoint" and "exceeds --max-price" in out
+        assert _manifest(out)["kind"] == "MultiNodeEndpoint" and "exceeds --max-price" in " ".join(out.split())
 
     def test_json_names_the_kind(self, new_model):
         _, out, _ = new_model(["--json"], bf16_ergo())

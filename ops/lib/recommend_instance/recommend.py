@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .catalog import (
     CATALOG_PRICING_REGION,
@@ -20,6 +21,9 @@ from .precision import weight_bytes
 from .throughput import (MoeProfile, StepProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s,
                          step_profile)
 
+
+if TYPE_CHECKING:
+    from .layout import Deployed
 
 # --------------------------------------------------------------------------- #
 # Recommendation                                                              #
@@ -55,20 +59,29 @@ class Option:
     # The cost of one decode step (throughput.step_profile): per-user speed at
     # any load comes from it.
     step:               "StepProfile | None" = None
+    # Served with expert parallelism (the recipe's), and the layout the
+    # manifest carries (layout.deployed_layout; None: the fields above as is).
+    expert_parallel:    bool = False
+    deployed:           "Deployed | None" = None
 
     @property
     def total_gpus(self) -> int:
-        return self.tp_degree * self.pp_degree
+        return self.tp_degree * self.pp_degree * max(1, self.dp_degree)
+
+    @property
+    def layout(self) -> "Deployed":
+        """The deployed layout (layout.Deployed): what the manifest serves."""
+        if self.deployed is not None:
+            return self.deployed
+        from .layout import Deployed
+        from .throughput import max_num_seqs
+        seqs = self.step.max_seqs if self.step is not None else max_num_seqs(self.instance)
+        return Deployed(tp=self.tp_degree, dp=max(1, self.dp_degree), pp=self.pp_degree, max_seqs=seqs)
 
     @property
     def parallelism_label(self) -> str:
-        if self.tp_degree > 1 and self.pp_degree > 1:
-            return f"TP={self.tp_degree} × PP={self.pp_degree}"
-        if self.pp_degree > 1:
-            return f"PP={self.pp_degree}"
-        if self.tp_degree > 1:
-            return f"TP={self.tp_degree}"
-        return ""
+        """The deployed layout ("TP4 × DP2", "TP8"); "" on one GPU."""
+        return "" if self.total_gpus == 1 else self.layout.label
 
     @property
     def in_cluster(self) -> bool:
@@ -383,30 +396,50 @@ def find_options(
     return options
 
 
+def apply_deployed_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
+                           users: int, tp_pin: int | None = None, *, user_args: tuple[str, ...] = (),
+                           vram=None) -> list[Option]:
+    """Options as the manifest serves them (layout.deployed_layout): the
+    recipe's layout for their GPU type when it applies, one engine of `tp`
+    GPUs per data-parallel rank, and every engine's running-sequence limit
+    (--max-num-seqs). A single stream runs on one engine, so it gets that
+    engine's bandwidth, not the node's (Ergo on 8x H200, TP4 x DP2: TP8
+    overstated it about 1.7x); the users beyond the limit queue."""
+    from .layout import deployed_layout, kv_field_is_set
+    kv_set = kv_field_is_set(model, weight_q, kv_q, user_args)
+    return [_deployed(o, deployed_layout(o, recipe, tp_pin, user_args, kv_q, kv_set), recipe, model, weight_q,
+                      users, vram) for o in opts]
+
+
 def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
                          users: int, tp_pin: int | None = None) -> list[Option]:
-    """Options as the manifest serves them when the model's recipe gives their
-    GPU type a layout: one engine of `tp` GPUs per data-parallel rank. A single
-    stream runs on one engine, so it gets that engine's bandwidth, not the
-    node's (Ergo on 8x H200, TP4 x DP2: TP8 overstated it about 1.7x)."""
+    """apply_deployed_layouts without --extra-arg (kept for callers)."""
+    return apply_deployed_layouts(opts, recipe, model, weight_q, kv_q, users, tp_pin)
+
+
+def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram) -> Option:
+    """One option on its deployed layout: speed, memory per GPU, sequence limit."""
     from dataclasses import replace
 
-    from .recipes import layout_for
-    out = []
-    for o in opts:
-        layout = (layout_for(recipe, o.instance.gpu, o.total_gpus, tp_pin)
-                  if recipe and o.pp_degree == 1 else None)
-        if layout is None:   # a layout of the same shape still brings its expert parallelism
-            out.append(o)
-            continue
-        ep = bool(getattr(recipe, "expert_parallel", False))
-        ss = single_stream_decode_tok_s(o.instance, model, weight_q, layout.tp, shared_mode=False, kv_q=kv_q,
-                                        tp_degree=layout.tp, pp_degree=1, expert_parallel=ep)
-        base = o.step
-        step = step_profile(o.instance, model, weight_q, kv_q, tp=layout.tp, pp=1, dp=layout.dp,
+    from .layout import per_gpu_need_gb
+    # The manifest sets expertParallel from the recipe on more than one GPU,
+    # with or without a documented layout (render.build_endpoint_yaml).
+    ep = bool(getattr(recipe, "expert_parallel", False)) and lay.gpus > 1
+    base = o.step
+    ss, step, moe, per_gpu = o.single_stream_tok_s, base, o.moe, o.per_gpu_need_gb
+    if (lay.recipe_layout is not None or ep != o.expert_parallel) and model is not None:
+        ss = single_stream_decode_tok_s(o.instance, model, weight_q, lay.tp, shared_mode=False, kv_q=lay.kv_quant,
+                                        tp_degree=lay.tp, pp_degree=lay.pp, expert_parallel=ep)
+        step = step_profile(o.instance, model, weight_q, lay.kv_quant, tp=lay.tp, pp=lay.pp, dp=lay.dp,
                             context=base.context if base else 1024, expert_parallel=ep,
                             input_tokens=base.input_tokens if base else 0,
                             output_tokens=base.output_tokens if base else 0)
-        out.append(replace(o, single_stream_tok_s=ss, moe=moe_profile(model, dp=layout.dp), step=step,
-                           dp_degree=layout.dp, per_user_tok_s_at_users=per_user_tok_s(ss, max(1, users), step)))
-    return out
+        moe = moe_profile(model, dp=lay.dp)
+        if vram is not None:
+            per_gpu = per_gpu_need_gb(vram.total_gb, vram.weights_gb, model, lay, ep)
+    if step is not None:
+        step = replace(step, max_seqs=lay.max_seqs)
+    speed = per_user_tok_s(ss, max(1, users), step or moe) if model is not None else o.per_user_tok_s_at_users
+    return replace(o, tp_degree=lay.tp, dp_degree=lay.dp, pp_degree=lay.pp, single_stream_tok_s=ss, step=step,
+                   moe=moe, expert_parallel=ep, deployed=lay, per_gpu_need_gb=per_gpu,
+                   headroom_gb=o.instance.vram_gb - per_gpu, per_user_tok_s_at_users=speed)

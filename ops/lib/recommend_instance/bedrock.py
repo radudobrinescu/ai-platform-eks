@@ -444,6 +444,12 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
     if in_cost is None and out_cost is None:
         in_cost, out_cost = token_prices(region, fm)
 
+    name, yaml_path, yaml_body, commit_msg = build_yaml(
+        alias, invocation_id, partition, region, in_cost, out_cost)
+    if not args.deploy and not getattr(args, "verbose", False):
+        _print_summary(fm, invocation_id, used_profile, alias, (in_cost, out_cost), (yaml_path, yaml_body),
+                       region, partition, args)
+        return 0
     prof_note = "cross-region inference profile" if used_profile else "base foundation-model id"
     print(f"\n{C.BOLD}Bedrock model:{C.RESET} {fm.get('modelId')} "
           f"{C.DIM}({fm.get('providerName','')}){C.RESET}")
@@ -460,9 +466,6 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
     print(f"  {C.DIM}Requires Bedrock model access enabled for this model in the "
           f"console; ./platformctl status --check validates the live call.{C.RESET}")
 
-    name, yaml_path, yaml_body, commit_msg = build_yaml(
-        alias, invocation_id, partition, region, in_cost, out_cost)
-
     if not args.deploy:
         print(f"\n{C.BOLD}You'll enroll this{C.RESET} {C.DIM}→ {yaml_path}{C.RESET}")
         for ln in yaml_body.rstrip().splitlines():
@@ -478,6 +481,34 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
     args.hf_token = None
     from .gitops import deploy_model
     return deploy_model(name, yaml_path, yaml_body, commit_msg, args)
+
+
+def _per_million(cost: float | None) -> str:
+    return "not resolved" if cost is None else f"${cost * 1e6:,.2f}"
+
+
+def _print_summary(fm: dict, invocation_id: str, used_profile: bool, alias: str,
+                   costs: tuple[float | None, float | None], manifest: tuple[str, str], region: str,
+                   partition: str, args: argparse.Namespace) -> None:
+    """The default output (summary_parts.py's shape) for a Bedrock model."""
+    from . import summary_parts as sp
+    C = _palette(_should_use_colour(args))
+    in_cost, out_cost = costs
+    where = "cross-region inference profile" if used_profile else "foundation model"
+    out = ["", f"{fm.get('modelId')} · {fm.get('providerName') or 'Amazon Bedrock'} · Amazon Bedrock, {region}", "",
+           f"{C.GREEN}→{C.RESET} {C.BOLD}{alias}{C.RESET} · {invocation_id} ({where}) · no GPUs"]
+    price = (f"{_per_million(in_cost)} per 1M input tokens · {_per_million(out_cost)} per 1M output tokens "
+             f"({'--input-cost/--output-cost' if args.input_cost is not None else 'AWS price list'})"
+             if in_cost is not None and out_cost is not None
+             else "not resolved: LiteLLM uses its own price map (--input-cost/--output-cost to set it)")
+    out += sp.detail("Price", price, C)
+    out += sp.detail("Serving", "Amazon Bedrock through LiteLLM (litellm-sync registers it)"
+                     + (f" · endpoint {runtime_endpoint(region, partition)}" if partition != "aws" else ""), C)
+    out += sp.warning_lines(["Bedrock model access must be enabled for it in this account "
+                             "(./platformctl status --check tests a live call)."], C)
+    out += [""] + sp.manifest_lines(*manifest, C)
+    out += ["", sp.deploy_line(f"--source bedrock {args.model}", C)]
+    sp.print_lines(out)
 
 
 def run_bedrock(args: argparse.Namespace) -> int:

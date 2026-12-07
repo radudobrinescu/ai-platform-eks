@@ -104,7 +104,7 @@ class TestRecommendations:
         huge = ergo()
         huge.checkpoint_bytes = 40_000 * 10 ** 9
         _, out, _ = new_model([], huge, FRANKFURT)
-        line = next(ln for ln in out.splitlines() if "Largest node:" in ln)
+        line = next(ln for ln in out.splitlines() if "the largest node" in ln)
         assert "p6-b300" not in line
 
 
