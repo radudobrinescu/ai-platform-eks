@@ -33,9 +33,12 @@ from .vram import VramEstimate, estimate_vram
 # --------------------------------------------------------------------------- #
 
 def _fmt_params(p: int) -> str:
-    if p >= 1e12: return f"{p/1e12:.2f}T"
-    if p >= 1e9:  return f"{p/1e9:.2f}B"
-    if p >= 1e6:  return f"{p/1e6:.1f}M"
+    if p >= 1e12:
+        return f"{p/1e12:.2f}T"
+    if p >= 1e9:
+        return f"{p/1e9:.2f}B"
+    if p >= 1e6:
+        return f"{p/1e6:.1f}M"
     return str(p)
 
 
