@@ -61,6 +61,7 @@ configMapGenerator:
       - pha____init__.py=scripts/pha/__init__.py
       - pha__db.py=scripts/pha/db.py
       - pha__jobs.py=scripts/pha/jobs.py
+      - pha__loading.py=scripts/pha/loading.py
       - pha__log.py=scripts/pha/log.py
   # UI fonts (SIL Open Font License, see fonts/README.md), served by the
   # backend at /fonts/ so the page makes no request outside the dashboard.
@@ -107,6 +108,7 @@ configMapGenerator:
       - pha__db.py=scripts/pha/db.py
       - pha__health.py=scripts/pha/health.py
       - pha__jobs.py=scripts/pha/jobs.py
+      - pha__loading.py=scripts/pha/loading.py
       - pha__log.py=scripts/pha/log.py
       - pha__rbac.py=scripts/pha/rbac.py
       - pha__triggers.py=scripts/pha/triggers.py
