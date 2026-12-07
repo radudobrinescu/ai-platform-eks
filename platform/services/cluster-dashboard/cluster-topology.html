@@ -717,6 +717,11 @@ const PHASE_LONG = {
   'cuda-graphs': 'Capturing CUDA graphs',
   starting: 'Starting the API server',
 };
+// The object a state is about, short: a node's host name, an app's name.
+const stateObjName = (s) => {
+  const o = String(s.obj || '');
+  return o.startsWith('node/') ? o.slice(5).split('.')[0] : o.split('/').pop();
+};
 const stateWord = (s) => STATE_WORD[s.kind] || String(s.kind || 'in progress');
 const stateOver = (s) => isNum(s.since) && isNum(s.budget) && nowS() - s.since > s.budget;
 function stateTiming(s) {
@@ -1756,6 +1761,9 @@ function infraModel() {
 function infraIssues(m) {
   const out = [];
   const shared = Array.isArray(D.attention);
+  // A node that is still starting is NotReady for a minute or two; its claim
+  // below already says "on its way".
+  const arriving = new Set(m.claims.filter((c) => !c.ready && !c.deleting && c.node).map((c) => c.node));
   if (shared) {
     for (const a of D.attention)
       out.push({
@@ -1763,11 +1771,12 @@ function infraIssues(m) {
         what: esc(a.message || a.kind),
         why: esc([a.detail, isNum(a.since) ? 'for ' + dur(nowS() - a.since) : ''].filter(Boolean).join(' · ')),
       });
+    const joiningByClaim = (st) => st.kind === 'node-joining' && arriving.has(String(st.obj || '').replace(/^node\//, ''));
     for (const st of D.states || [])
-      if (['waiting-for-capacity', 'node-joining', 'model-waking'].includes(st.kind))
+      if (['waiting-for-capacity', 'node-joining', 'model-waking'].includes(st.kind) && !joiningByClaim(st))
         out.push({
           lvl: 'info',
-          what: `${esc(st.model || String(st.obj || '').split('/').pop())}: ${esc(stateWord(st))} ${esc(stateTiming(st))}`,
+          what: `${esc(st.model || stateObjName(st))}: ${esc(stateWord(st))} ${esc(stateTiming(st))}`,
           why: esc(st.message || ''),
           todo:
             st.kind === 'waiting-for-capacity'
@@ -1799,6 +1808,13 @@ function infraIssues(m) {
       });
     }
   }
+  for (const c of m.claims)
+    if (c.ready && c.drifted && !c.deleting)
+      out.push({
+        lvl: 'info',
+        what: `${esc(c.pool)}: <span class="m-id">${esc((c.node || c.name).split('.')[0])}</span> will be replaced`,
+        why: "Its pool's settings changed since it started. Karpenter starts a replacement first, then drains it.",
+      });
   const rank = { crit: 0, warn: 1, info: 2 };
   if (shared) return out.sort((a, b) => rank[a.lvl] - rank[b.lvl]);
   for (const e of D.provisioning || [])
@@ -1808,16 +1824,6 @@ function infraIssues(m) {
       why: `${esc(e.message)}${e.ts ? ' · ' + relTime(e.ts) + ' ago' : ''}${e.count > 1 ? ' · ' + num(e.count) + ' times' : ''}`,
       todo: 'Nothing to do yet: Karpenter tries other instance types and zones. If it stays, the pool allows too few instance types.',
     });
-  for (const c of m.claims)
-    if (c.ready && c.drifted && !c.deleting)
-      out.push({
-        lvl: 'info',
-        what: `${esc(c.pool)}: <span class="m-id">${esc((c.node || c.name).split('.')[0])}</span> will be replaced`,
-        why: "Its pool's settings changed since it started. Karpenter starts a replacement first, then drains it.",
-      });
-  // A node that is still starting is NotReady for a minute or two; its claim
-  // above already says "on its way".
-  const arriving = new Set(m.claims.filter((c) => !c.ready && !c.deleting && c.node).map((c) => c.node));
   for (const a of D.nodeAlerts || []) {
     if (a.issue === 'NotReady' && arriving.has(a.node)) continue;
     out.push({
@@ -2197,7 +2203,7 @@ const stateTarget = (st) => {
 };
 const KEYS_CLICK = `role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}"`;
 function stateRow(st) {
-  const name = st.model || String(st.obj || '').split('/').pop();
+  const name = st.model || stateObjName(st);
   const [k, arg] = stateTarget(st);
   return `<div class="state-row alert clickable" data-kind="${esc(k)}" data-arg="${esc(arg)}" onclick="alertOpen(this.dataset.kind,this.dataset.arg)" ${KEYS_CLICK}><span class="ai">⏳</span><div class="sr-w"><div class="at"><b>${esc(name)}</b> · ${esc(stateWord(st))} ${esc(stateTiming(st))}</div><div class="ad">${esc(st.message || '')}${stateOver(st) ? ' · over its budget' : ''}</div></div>${stateBar(st)}</div>`;
 }
