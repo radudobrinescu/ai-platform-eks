@@ -652,13 +652,21 @@ def test_infra_gpu_rows_are_compact_with_cpu_ram_and_per_gpu_cells():
 
 
 def test_infra_draws_a_multi_node_group_as_one_block():
+    """Infrastructure lists nodes: a group's rows start with the node like every
+    other row (role as a tag after it), and the model is one chip on the right
+    for the whole group (Radu, 2026-12-07: the model led the group's rows)."""
     gpu = infra_panels(new_sections())["infra-gpu"]
     block = gpu[gpu.index('class="ggroup"'):]
-    head = block[:block.index("</div>")]
-    for part in ("qwen3-14b", "PP2 × TP1", "EFA", "2 nodes", "$4.03/hr", "loading"):
-        assert part in head, part
-    assert "leader" in block and "worker 1" in block
-    assert block.index("ip-10-10-10-125") < block.index("ip-10-10-11-77"), "leader first"
+    rows = block[:block.index('class="gg-model"')]
+    chip = block[block.index('class="gg-model"'):]
+    chip = chip[:chip.index("</span></span></div>")]
+    assert rows.index('class="nlink"') < rows.index("leader"), "the node leads, its role follows"
+    assert "leader" in rows and "worker 1" in rows
+    assert rows.index("ip-10-10-10-125") < rows.index("ip-10-10-11-77"), "leader first"
+    assert 'class="gn-chips"' not in rows, "no per-row model chip inside a group"
+    for part in ("qwen3-14b", "vLLM multi-node", "PP2 × TP1", "EFA", "2 nodes", "$4.03/hr", "loading"):
+        assert part in chip, part
+    assert block.count('class="gg-model"') == 1
 
 
 def test_overview_kpis_and_server_activity():
