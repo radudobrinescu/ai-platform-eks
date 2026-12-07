@@ -100,7 +100,7 @@ def test_new_model_is_told_the_clusters_kubernetes_version(tmp_path: Path) -> No
     fake = tmp_path / "recommend-instance.py"
     fake.write_text('import os\nprint("K8S=" + os.environ.get("PLATFORM_KUBERNETES_VERSION", ""))\n')
     text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    helpers = _function("resolve_env") + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
+    helpers = _function("resolve_env") + _function("env_source") + 'warn(){ echo "WARN $*" >&2; }\n' + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
               f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
               'model_cache_bucket(){ :; }\npin_region(){ :; }\n'   # tested on their own
@@ -125,7 +125,7 @@ def test_new_model_runs_when_the_env_has_no_kubernetes_version(tmp_path: Path, t
     fake = tmp_path / "recommend-instance.py"
     fake.write_text('import os\nprint("RAN K8S=" + os.environ.get("PLATFORM_KUBERNETES_VERSION", ""))\n')
     text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    helpers = _function("resolve_env") + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
+    helpers = _function("resolve_env") + _function("env_source") + 'warn(){ echo "WARN $*" >&2; }\n' + "\n".join(line for line in text.splitlines() if line.startswith("tfvar_kubernetes_version()")) + "\n"
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
               f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
               'model_cache_bucket(){ :; }\npin_region(){ :; }\n'
