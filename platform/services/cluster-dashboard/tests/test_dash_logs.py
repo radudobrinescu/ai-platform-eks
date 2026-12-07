@@ -24,7 +24,7 @@ def bench_log_lines():
 def test_progress_bars_collapse_to_their_last_state():
     buf = logs.LogBuffer()
     buf.append(stamped(["\rFetching 10 files:   0%|  | 0/10\rFetching 10 files: 100%|##| 10/10\r"]))
-    assert [ln["text"] for ln in buf.snapshot()["lines"]] == ["Fetching 10 files: 100%|##| 10/10"]
+    assert buf.snapshot()["lines"] == ["Fetching 10 files: 100%|##| 10/10"]
 
 
 def test_long_lines_are_truncated_with_the_full_text_kept():
@@ -33,7 +33,8 @@ def test_long_lines_are_truncated_with_the_full_text_kept():
     buf.append(stamped([long, "short"]))
     first, second = buf.snapshot()["lines"]
     assert len(first["text"]) == logs.MAX_CHARS + 1 and first["text"].endswith("…") and first["full"] == long
-    assert second == {"seq": 2, "text": "short", "full": None}
+    assert set(first) == {"text", "full"}
+    assert second == "short", "a line that was not cut is a plain string"
 
 
 def test_seq_grows_and_the_ring_keeps_the_last_400_lines():
@@ -41,7 +42,7 @@ def test_seq_grows_and_the_ring_keeps_the_last_400_lines():
     buf.append(stamped([f"line {i}" for i in range(450)]))
     snap = buf.snapshot()
     assert len(snap["lines"]) == logs.MAX_LINES and snap["seq"] == 450
-    assert snap["lines"][0] == {"seq": 51, "text": "line 50", "full": None}
+    assert snap["lines"][0] == "line 50"
 
 
 def test_an_overlapping_fetch_appends_only_new_lines():
@@ -52,20 +53,20 @@ def test_an_overlapping_fetch_appends_only_new_lines():
     # The next fetch from sinceTime (whole seconds) returns the same second again.
     added = buf.append(first + stamped(["d"], start=3))
     assert added == 1
-    assert [ln["text"] for ln in buf.snapshot()["lines"]] == ["a", "b", "c", "d"]
+    assert buf.snapshot()["lines"] == ["a", "b", "c", "d"]
     assert buf.snapshot()["seq"] == 4
 
 
 def test_blank_lines_are_dropped():
     buf = logs.LogBuffer()
     buf.append(stamped(["", "   ", "\r", "kept"]))
-    assert [ln["text"] for ln in buf.snapshot()["lines"]] == ["kept"]
+    assert buf.snapshot()["lines"] == ["kept"]
 
 
 def test_unstamped_text_is_still_appended():
     buf = logs.LogBuffer()
     buf.append("no timestamp here\nsecond\n")
-    assert [ln["text"] for ln in buf.snapshot()["lines"]] == ["no timestamp here", "second"]
+    assert buf.snapshot()["lines"] == ["no timestamp here", "second"]
 
 
 @pytest.mark.parametrize("upto,phase,progress", [
@@ -88,7 +89,7 @@ def test_phase_follows_the_real_vllm_load(upto, phase, progress):
 def test_the_real_load_log_reads_cleanly():
     buf = logs.LogBuffer()
     buf.append(stamped(bench_log_lines()))
-    texts = [ln["text"] for ln in buf.snapshot()["lines"]]
+    texts = [logs.line_text(ln) for ln in buf.snapshot()["lines"]]
     assert not any("\r" in t for t in texts)
     assert max(len(t) for t in texts) <= logs.MAX_CHARS + 1
     assert any(t.startswith("Loading safetensors checkpoint shards: 100%") for t in texts)

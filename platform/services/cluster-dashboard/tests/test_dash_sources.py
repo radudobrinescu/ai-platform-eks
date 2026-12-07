@@ -233,7 +233,7 @@ def loading(name, created="2026-11-20T09:00:00Z", gpu=1):
 
 def log_texts(app):
     """{pod: its buffered log text} of the diagnostics source's input."""
-    return {pod: "\n".join(ln["text"] for ln in snap["lines"]) for pod, snap in app.inputs()["logs"].items()}
+    return {pod: "\n".join(snap["lines"]) for pod, snap in app.inputs()["logs"].items()}
 
 
 def shown_log(app, model):
@@ -356,7 +356,7 @@ def test_log_tails_append_from_the_newest_timestamp():
     run(app, "diagnostics")
     assert kube.queries[1] == {"container": "vllm", "timestamps": "true", "sinceTime": "2026-11-20T09:59:00Z"}
     snap = app.inputs()["logs"]["a-vllm-1"]
-    assert [ln["text"] for ln in snap["lines"]] == ["one", "two", "three"] and snap["seq"] == 3
+    assert snap["lines"] == ["one", "two", "three"] and snap["seq"] == 3
     app.derive_once()
     assert app.store.section("logs")["a-vllm-1"]["seq"] == 3
 

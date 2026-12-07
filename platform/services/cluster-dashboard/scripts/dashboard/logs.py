@@ -4,8 +4,9 @@ The backend fetches a loading pod's log with timestamps (the first time its
 last FIRST_TAIL lines, then from the newest timestamp seen) and appends the
 new lines. tqdm progress bars, which vLLM redraws with \\r, collapse to their
 last state; lines longer than MAX_CHARS are cut with the full text kept.
-Every line gets a `seq` that only grows, so the UI appends only lines it has
-not shown. The load phase is read from vLLM's own lines.
+`seq` counts every line ever appended (it only grows), so the UI appends the
+last (seq - its last seq) lines. A line is a plain string, or {text, full}
+when it was cut. The load phase is read from vLLM's own lines.
 """
 from __future__ import annotations
 
@@ -98,18 +99,22 @@ class LogBuffer:
         shards = _SHARDS.search(line)
         if shards and int(shards.group(2)) > 0:
             self.progress = round(int(shards.group(1)) / int(shards.group(2)), 2)
-        cut = len(line) > MAX_CHARS
-        self._lines.append({"seq": self._seq, "text": line[:MAX_CHARS] + "…" if cut else line,
-                            "full": line if cut else None})
+        self._lines.append({"text": line[:MAX_CHARS] + "…", "full": line} if len(line) > MAX_CHARS else line)
         return 1
 
     def snapshot(self) -> dict:
         """{lines, seq, phase, progress}; `progress` (weights shards n/N) only
         while the phase is weights."""
-        return {"lines": [dict(ln) for ln in self._lines], "seq": self._seq, "phase": self.phase,
+        return {"lines": [dict(ln) if isinstance(ln, dict) else ln for ln in self._lines], "seq": self._seq,
+                "phase": self.phase,
                 "progress": self.progress if self.phase == "weights" else None}
 
 
 def tail_text(snapshot: dict | None, n: int = SHOWN_IN_DEPLOY) -> list[str]:
     """The last `n` line texts of a buffer snapshot."""
-    return [ln["text"] for ln in (snapshot or {}).get("lines", [])[-n:]]
+    return [line_text(ln) for ln in (snapshot or {}).get("lines", [])[-n:]]
+
+
+def line_text(line) -> str:
+    """The shown text of a buffered line (a string, or {text, full})."""
+    return line["text"] if isinstance(line, dict) else line
