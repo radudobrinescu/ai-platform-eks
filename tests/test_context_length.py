@@ -67,6 +67,9 @@ class TestDefault:
     def test_the_output_says_what_the_model_gets(self, new_model):
         _, out, _ = new_model([], qwen())
         assert "131,072" in out                       # the model's window
+        context = next(ln for ln in out.splitlines() if ln.lstrip().startswith("Context"))
+        assert "tokens per request" in context        # what one request gets
+        _, out, _ = new_model(["--verbose"], qwen())
         assert "sized for an 8,192-token" in " ".join(out.split())      # what the instance was chosen for
 
     def test_sizing_is_unchanged_so_no_recommendation_gets_more_expensive(self, new_model):
@@ -80,6 +83,7 @@ class TestDefault:
         code, out, err = new_model([], qwen(window=4096))
         assert code == 0, out + err
         assert _spec(out)["maxModelLen"] == -1        # not 8192: vLLM would refuse it
+        _, out, _ = new_model(["--verbose"], qwen(window=4096))
         assert "sized for a 4,096-token" in " ".join(out.split())
 
     def test_multinode_too(self, new_model):

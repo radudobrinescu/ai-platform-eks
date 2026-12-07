@@ -1,0 +1,134 @@
+"""new-model's default output for a model served across several nodes
+(a MultiNodeEndpoint): the shape of summary_parts.py, the numbers of
+multinode.py's layout (pipeline parallel over the nodes, tensor parallel over
+each node's GPUs)."""
+
+from __future__ import annotations
+
+import argparse
+
+from . import summary_parts as sp
+from .catalog import dedicated_nodepool, efa_interfaces
+from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
+from .model import ModelSpec
+from .multinode import LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label
+from .recipes import recipe_for
+from .scaling import MIN_USABLE_TOK_S, users_for
+from .throughput import per_user_tok_s
+from .vram import VramEstimate
+
+
+def _floor(args) -> float:
+    return getattr(args, "speed_floor", 0.0) or MIN_USABLE_TOK_S
+
+
+def held_tokens(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> int:
+    """Tokens of KV cache the group holds for one request."""
+    return kv_capacity_tokens(model, deployed(opt, model, args).kv_quant, opt.nodes * opt.instance.total_vram_gb,
+                              weights_gb=vram.weights_gb)
+
+
+def speed_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:
+    from .render_summary import users_words
+    step = group_step(opt, model, args)
+    context = getattr(args, "avg_context", None) or min(1024, args.seq)
+    by_memory = max(1, held_tokens(model, vram, opt, args) // max(1, context))
+    u = users_for(lambda n: per_user_tok_s(0.0, n, step), min(deployed(opt, model, args).max_concurrent, by_memory),
+                  _floor(args))
+    asked = [f"~{per_user_tok_s(0.0, args.users, step):.0f} tok/s each at {args.users:,} users"] \
+        if 1 < args.users != u.users else []
+    return users_words(u, _floor(args), asked)
+
+
+def context_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:
+    if getattr(args, "max_model_len", None) != AUTO_MAX_MODEL_LEN:
+        return f"{args.seq:,} tokens per request (--seq)"
+    held = held_tokens(model, vram, opt, args)
+    if held >= model.max_position:
+        return f"the model's full window, {model.max_position:,} tokens per request"
+    return f"up to ~{round(held, -2):,} tokens per request"
+
+
+def serving_text(model: ModelSpec, opt: MultiNodeOption, forced: bool) -> str:
+    why = "as asked with --nodes" if forced else "no single node holds it"
+    parts = [f"vLLM multi-node over {opt.nodes} nodes ({why}; one pod per node, "
+             f"{efa_interfaces(opt.instance)} EFA per node)"]
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    if recipe is not None:
+        parts.append(sp.recipe_words(recipe, model.model_id))
+    return " · ".join(parts)
+
+
+def weights_text(vram: VramEstimate, opt: MultiNodeOption, args) -> str:
+    pool = dedicated_nodepool(opt.instance)
+    if getattr(args, "stream_from_cache", False):
+        where = "streamed from the S3 model cache, each node its own stages"
+    else:
+        where = (f"{vram.weights_gb:,.0f} GiB, downloaded from Hugging Face by every node"
+                 + (" to its local NVMe" if pool == "gpu-large" else ""))
+    return where + (f" · {pool} pool" if pool != "gpu-inference" else "")
+
+
+def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, price_src: str) -> list[str]:
+    from .precision import deploy_problem
+    from .render_summary import weights_warnings
+    inst, recipe = opt.instance, recipe_for(model.architecture or "", model.model_id)
+    out = [deploy_problem(model, args.quant, args.kv_quant, short=True) or ""]
+    if opt.price_usd_h > args.max_price:
+        out.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: no group of nodes "
+                   f"holds the model for less.")
+    if inst.needs_capacity_block:
+        out.append(f"{inst.name} needs a Capacity Block: ./platformctl capacity {inst.name} --count {opt.nodes}.")
+    if recipe is not None:
+        out.append(f"{sp.recipe_words(recipe, model.model_id)} documents no multi-node layout: "
+                   f"{label(deployed(opt, model, args))} across nodes is untested for this model.")
+    out.append(getattr(args, "gpu_note", ""))
+    if "⚠" in price_src:
+        out.append(f"Prices are a static list, not {args.region}'s: --refresh-prices with AWS credentials.")
+    if not getattr(args, "stream_from_cache", False) and dedicated_nodepool(inst) != "gpu-large" \
+            and vram.weights_gb * 1.15 > LARGE_CHECKPOINT_GIB:
+        out.append(f"Each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint: tfvar "
+                   f"gpu_node_volume_size_gib must hold it (default 200), or ./platformctl cache-model "
+                   f"{model.model_id} to stream it.")
+    else:
+        out += weights_warnings(model, vram, args)
+    return out + [w for w in model.warnings if "multi-modal" not in w]
+
+
+def cheaper_line(model: ModelSpec, opt: MultiNodeOption, args, prices, C: type) -> str:
+    """One node for less (a smaller precision or context): one this
+    checkpoint deploys first."""
+    from .render import single_node_alternatives
+    found = sorted(((not ok, o.price_usd_h), flags, o, ok) for flags, o, _gb, ok
+                   in single_node_alternatives(model, args, prices) if o.price_usd_h < opt.price_usd_h)
+    if not found:
+        return ""
+    _key, flags, o, ok = found[0]
+    note = "" if ok else " (needs an int4 checkpoint of this model, AWQ/GPTQ)"
+    return f"{C.BOLD}Cheaper:{C.RESET} with {flags} it fits one {o.instance.name} at {sp.money(o.price_usd_h)}{note}."
+
+
+def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args: argparse.Namespace,
+                  forced: bool, prices: dict | None, price_src: str) -> None:
+    """The default output for a group of nodes."""
+    from .render import _deploy_command
+    from .ux import _palette, _should_use_colour
+    C = _palette(_should_use_colour(args))
+    inst = opt.instance
+    origin = f", {sp.price_origin(price_src, args.region)}" if price_src else ""
+    out = ["", sp.headline(model, args.quant), "",
+           f"{C.GREEN}→{C.RESET} {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} · {sp.gpus_text(inst, inst.num_gpus)} "
+           f"per node · {label(deployed(opt, model, args))} · {sp.money(opt.price_usd_h)} "
+           f"({sp.monthly(opt.price_usd_h)}{origin})"]
+    out += sp.detail("Speed", speed_text(model, vram, opt, args), C)
+    out += sp.detail("Context", context_text(model, vram, opt, args), C)
+    out += sp.detail("Serving", serving_text(model, opt, forced), C)
+    out += sp.detail("Weights", weights_text(vram, opt, args), C)
+    out += sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
+    cheaper = "" if forced else cheaper_line(model, opt, args, prices, C)
+    if cheaper:
+        out += ["", cheaper]
+    _name, path, body, _ = build_yaml(model, vram, opt, args)
+    out += [""] + sp.manifest_lines(path, body, C)
+    out += ["", sp.deploy_line(_deploy_command(args, model.model_id), C)]
+    sp.print_lines(out)

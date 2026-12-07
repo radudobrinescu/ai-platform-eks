@@ -209,6 +209,8 @@ class TestRecipes:
         assert (spec["gpuCount"], spec["tensorParallelSize"], spec["dataParallelSize"]) == (8, 4, 2)
         assert spec["expertParallel"] is True
         assert (spec["toolCallParser"], spec["reasoningParser"]) == ("ergo", "ergo")
+        assert "Ergo's recipe" in out
+        out = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())[1]
         assert "recipes.vllm.ai" in out and recipes.RECIPES["ErgoForCausalLM"].checked in out
 
     def test_ergo_on_b300_runs_tp8(self, new_model):
@@ -221,7 +223,7 @@ class TestRecipes:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert spec["image"] == "vllm/vllm-openai:amazon-fmr-ergo" and spec["expertParallel"] is True
-        assert "no documented layout" in out
+        assert "no documented layout" in " ".join(out.split())
 
     def test_an_explicit_image_beats_the_recipe(self, new_model):
         spec = _manifest(new_model(["--vllm-image", "example.com/my/vllm:1"], ergo())[1])["spec"]

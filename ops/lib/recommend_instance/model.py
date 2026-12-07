@@ -72,6 +72,8 @@ class ModelSpec:
     attn:                    "arch.Attention | None" = None
     active_params:           int = 0
     expert_params:           int = 0
+    # Hugging Face gates the model (terms to accept): the pod needs a token.
+    gated:                   bool = False
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -216,8 +218,10 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
 
     # 2. Parameter count — try HF's reported safetensors total first.
     params: int | None = None
+    gated = False
     try:
         info = _http_get_json(HF_API.format(model_id), token)
+        gated = info.get("gated") not in (None, False, "false", "")
         st = info.get("safetensors") or {}
         # Prefer the per-dtype parameter sum when present — it's typically
         # more reliable than `total`. Some models (e.g. Qwen/WebWorld-32B
@@ -288,4 +292,5 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         active_params=int(arch.reconcile_active(moe_facts.active_params, arch.named_active_params(model_id)))
         if is_moe else 0,
         expert_params=moe_facts.expert_params if is_moe else 0,
+        gated=gated,
     )

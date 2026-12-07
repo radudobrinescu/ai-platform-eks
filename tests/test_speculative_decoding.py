@@ -149,6 +149,8 @@ class TestManifest:
         code, out, err = new_model(["--instance-type", "p5en.48xlarge", "--users", str(users)], ergo())
         assert code == 0, out + err
         flags = "--speculative-config" in _manifest(out)["spec"].get("extraArgs", [])
+        assert flags == ("speculative decoding" in " ".join(out.split("workloads/")[0].split()))
+        _, out, _ = new_model(["--instance-type", "p5en.48xlarge", "--users", str(users), "--verbose"], ergo())
         text = " ".join(out.split())
         assert flags == ("drafted tokens per step" in text) and flags != ("expects no gain" in text)
 
@@ -164,6 +166,8 @@ class TestManifest:
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
         _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
         assert speed(on) / speed(off) > 1.5          # the box and the table carry the same speed
+        assert "speculative decoding with Amazon-FMR/Ergo-dspark" in " ".join(on.split())
+        _, on, _ = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())
         assert "drafted tokens per step" in " ".join(on.split())
 
     def test_a_model_without_a_draft_is_unchanged(self, new_model):

@@ -16,8 +16,8 @@ from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quan
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .decision import print_decision
 from . import cpu, speculative
-from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens, summary as context_summary
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, layout_for, recipe_env,
+from .context import AUTO_MAX_MODEL_LEN
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args,
                       recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
@@ -251,6 +251,26 @@ def print_alternatives(shown: list[tuple[str, "Option", float, bool]], model: Mo
               f"and run new-model on it.")
 
 
+def int4_alternative(model: ModelSpec, best: "Option", args: argparse.Namespace,
+                     prices: dict[str, float | None] | None) -> "Option | None":
+    """The cheapest type an int4 checkpoint of the model fits, when it costs
+    less than `best`; None when the weights are already int4-class or int4
+    would not change the price, so no saving is claimed that does not exist."""
+    if args.quant not in ("bf16", "fp16", "fp32") or model.checkpoint_quant_method:
+        return None
+    v = estimate_vram(model, "int4", args.kv_quant, args.seq, args.batch, 1,
+                      avg_context_len=args.avg_context)
+    opts = find_options(
+        total_need_gb=v.total_gb, num_heads=model.num_heads, tp_pin=None,
+        require_in_cluster=args.in_cluster_only, safety_margin=args.safety_margin,
+        prices=prices or {}, max_price=1e12, model=model, weight_q="int4",
+        kv_q=args.kv_quant, users=1,
+    )
+    if not opts or opts[0].price_usd_h >= best.price_usd_h - 1e-6:
+        return None   # int4 lands on the same/pricier GPU — no real saving
+    return opts[0]
+
+
 def _int4_savings_hint(
     model: ModelSpec,
     best:  "Option",
@@ -262,22 +282,9 @@ def _int4_savings_hint(
     a concrete one-liner (instance + price + % saved). Returns None when the user
     is already on int4-class weights or int4 wouldn't change the instance — so we
     never claim savings that don't exist."""
-    if args.quant not in ("bf16", "fp16", "fp32") or model.checkpoint_quant_method:
+    alt = int4_alternative(model, best, args, prices)
+    if alt is None:
         return None
-    prices = prices or {}
-    v = estimate_vram(model, "int4", args.kv_quant, args.seq, args.batch, 1,
-                      avg_context_len=args.avg_context)
-    opts = find_options(
-        total_need_gb=v.total_gb, num_heads=model.num_heads, tp_pin=None,
-        require_in_cluster=args.in_cluster_only, safety_margin=args.safety_margin,
-        prices=prices, max_price=1e12, model=model, weight_q="int4",
-        kv_q=args.kv_quant, users=1,
-    )
-    if not opts:
-        return None
-    alt = opts[0]
-    if alt.price_usd_h >= best.price_usd_h - 1e-6:
-        return None   # int4 lands on the same/pricier GPU — no real saving
     save_pct = (best.price_usd_h - alt.price_usd_h) / best.price_usd_h * 100
     saved_mo = _fmt_monthly(best.price_usd_h - alt.price_usd_h)
     same_gpu = alt.instance.name == best.instance.name
@@ -321,6 +328,10 @@ def print_human(
     scaling:     list[ScalingRecommendation] | None = None,
     prices:      dict[str, float | None] | None = None,
 ) -> None:
+    if not getattr(args, "verbose", False):
+        from .render_summary import print_summary
+        print_summary(model, vram, opts, best, args, price_src, scaling, prices)
+        return
     C      = _palette(_should_use_colour(args))
 
     # -------- 1. Recommendation banner ----------------------------------- #
@@ -392,47 +403,10 @@ def print_human(
               f"{total:>6.2f} GB{C.RESET}")
 
     # -------- 5. Alternatives table -------------------------------------- #
-    # Dedupe: same GPU + strategy → only show cheapest variant.
-    def _dedupe_key(o: Option) -> tuple:
-        return (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.pp_degree)
-
-    seen_keys: set[tuple] = set()
-    deduped_opts: list[Option] = []
-    for o in opts:
-        k = _dedupe_key(o)
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
-        deduped_opts.append(o)
-
     # In fleet mode, skip the single-instance table (fleet alternatives
     # are shown below and the single-instance table sends mixed signals).
     if not is_fleet_mode:
-        within_budget = [o for o in deduped_opts if not o.over_price_ceiling
-                         and o.quant_warning is None]
-        over_budget   = [o for o in deduped_opts if o.over_price_ceiling
-                         or o.quant_warning is not None]
-
-        # In default (non-verbose) mode, hide options that are more expensive
-        # but no faster than a cheaper option — they only add VRAM headroom,
-        # which isn't useful unless you need it (higher concurrency / longer
-        # context). The user can see them with --verbose.
-        if not args.verbose and best is not None:
-            useful: list[Option] = []
-            best_tok_s_so_far = 0.0
-            for o in within_budget:
-                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
-                if o_tok_s > best_tok_s_so_far or o is best:
-                    useful.append(o)
-                    best_tok_s_so_far = max(best_tok_s_so_far, o_tok_s)
-            within_budget = useful
-
-        # Default: show top 4. With --verbose, show the full table.
-        display_limit = args.limit if args.verbose else min(4, args.limit)
-
-        rows = [(o, False) for o in within_budget[:display_limit]]
-        if args.verbose:
-            rows += [(o, True) for o in over_budget[:display_limit - len(rows)]]
+        rows = table_options(opts, best, args, verbose=args.verbose)
         # A table only with an alternative: one row would repeat the
         # recommendation (e.g. the region offers one fitting type).
         if any(o is not best for o, _ in rows):
@@ -465,6 +439,38 @@ def print_human(
     # -------- 8. Footnotes (one line) ------------------------------------ #
     print(f"\n{C.DIM}Throughput estimates ±{SPEED_UNCERTAINTY:.0%} — validate with `vllm bench serve`. "
           f"Monthly = hourly × 730h. Prices: {price_src}{C.RESET}")
+
+
+def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
+                  verbose: bool) -> list[tuple[Option, bool]]:
+    """The options a table lists, as (option, over the price ceiling or with a
+    quant warning). One per GPU type and layout (the cheapest). Without
+    --verbose: at most four, and none that costs more than a cheaper one but
+    is no faster (only more memory headroom); over-ceiling ones only when a
+    --max-price is set, flagged."""
+    seen: set[tuple] = set()
+    deduped: list[Option] = []
+    for o in opts:
+        k = (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.dp_degree, o.pp_degree)
+        if k not in seen:
+            seen.add(k)
+            deduped.append(o)
+    within = [o for o in deduped if not o.over_price_ceiling and o.quant_warning is None]
+    over = [o for o in deduped if o.over_price_ceiling or o.quant_warning is not None]
+    if not verbose:
+        useful: list[Option] = []
+        fastest = 0.0
+        for o in within:
+            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
+            if speed > fastest or o is best:
+                useful.append(o)
+                fastest = max(fastest, speed)
+        within = useful
+    limit = args.limit if verbose else min(4, args.limit)
+    rows = [(o, False) for o in within[:limit]]
+    if verbose or not math.isinf(getattr(args, "max_price", math.inf)):
+        rows += [(o, True) for o in over[:max(0, limit - len(rows))]]
+    return rows
 
 
 def _price_words(src: str) -> str:
@@ -813,6 +819,24 @@ def llmd_replicas(min_replicas: int, profile: str) -> int:
     return max(2, math.ceil(min_replicas * ROUTING_EFFICIENCY.get(profile, 0.85)))
 
 
+def llmd_replica_range(args, scaling) -> tuple[int, int]:
+    """(minReplicas, maxReplicas) of an LLMDEndpoint: the peak sized for the
+    target load (with the routing efficiency), the floor 1 or --min-replicas."""
+    base = scaling[0].replicas if scaling else 1
+    peak = llmd_replicas(base, pick_routing_profile(args)) if scaling else max(2, base)
+    floor = getattr(args, "min_replicas", None)
+    floor = 1 if floor is None else floor
+    return floor, max(peak, floor, 1)
+
+
+def disagg_maxima(args, scaling) -> tuple[int, int]:
+    """(prefillMaxReplicas, decodeMaxReplicas) of an LLMDDisaggEndpoint: decode
+    holds the sessions, so it gets about two thirds."""
+    total = llmd_replicas(scaling[0].replicas, pick_routing_profile(args)) if scaling else 3
+    decode_max = max(1, math.ceil(total * 0.66))
+    return max(1, total - decode_max), decode_max
+
+
 # Long prompts make prefill (compute-bound) contend with decode (bandwidth-bound)
 # on the same replicas, hurting TTFT. Prefill/decode disaggregation splits them
 # into separate pools. We recommend it above this typical-context threshold.
@@ -991,6 +1015,16 @@ def _expand_extra_args(raw: list) -> list[str]:
     return out
 
 
+def _deployed_for(best, recipe, model, args, user_args: list[str]):
+    """layout.deployed_layout for the manifest's option (a bare option without
+    an instance: its own fields)."""
+    from .layout import Deployed, deployed_layout, kv_field_is_set
+    if getattr(best, "instance", None) is None:
+        return Deployed(tp=best.tp_degree, dp=max(1, getattr(best, "dp_degree", 1)), pp=best.pp_degree)
+    kv_set = kv_field_is_set(model, args.quant, args.kv_quant, user_args)
+    return deployed_layout(best, recipe, getattr(args, "tp", None), user_args, args.kv_quant, kv_set)
+
+
 def build_endpoint_yaml(
     kind: str,
     model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1045,13 +1079,7 @@ def build_endpoint_yaml(
     worker_mem_gib = max(8, math.ceil(vram.weights_gb + 4))
 
     # Replica sizing — same math for every kind.
-    if scaling:
-        best_scaling = scaling[0]
-        min_replicas = best_scaling.replicas
-        max_num_seqs = max(64, math.ceil(best_scaling.effective_capacity * 1.5))
-    else:
-        min_replicas = 1
-        max_num_seqs = max(64, args.users * 2)
+    min_replicas = scaling[0].replicas if scaling else 1
 
     lines: list[str] = [
         "apiVersion: kro.run/v1alpha1",
@@ -1068,19 +1096,19 @@ def build_endpoint_yaml(
         origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
         lines.append(f'  image: "{image}"   # {origin}')
     lines.append(f"  gpuCount: {best.total_gpus}")
-    # A recipe's documented layout for this GPU type, when it fills the node
-    # the recommender picked (and needs no pipeline parallelism).
-    inst = getattr(best, "instance", None)
-    layout = (layout_for(recipe, inst.gpu, best.total_gpus, getattr(args, "tp", None))
-              if recipe and inst is not None and best.pp_degree == 1 else None)
-    tp = layout.tp if layout else best.tp_degree
-    if tp > 1:
-        lines.append(f"  tensorParallelSize: {tp}")
-    if layout and layout.dp > 1:
-        lines.append(f"  dataParallelSize: {layout.dp}   # from the model's recipe")
     # Flags the user passes raw win over the fields that would emit them.
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     user_flags = flag_names(extra)
+    # The layout the table and the speed were computed on (layout.py): a
+    # recipe's documented layout for this GPU type when it fills the node the
+    # recommender picked (and needs no pipeline parallelism).
+    inst = getattr(best, "instance", None)
+    deployed = _deployed_for(best, recipe, model, args, extra)
+    layout = deployed.recipe_layout
+    if deployed.tp > 1:
+        lines.append(f"  tensorParallelSize: {deployed.tp}")
+    if deployed.dp > 1:
+        lines.append(f"  dataParallelSize: {deployed.dp}" + ("   # from the model's recipe" if layout else ""))
     # Expert parallelism spreads experts over GPUs: meaningless on one GPU.
     if (recipe and recipe.expert_parallel and best.total_gpus > 1
             and EXPERT_PARALLEL_FLAG not in user_flags):
@@ -1088,8 +1116,8 @@ def build_endpoint_yaml(
     if getattr(args, "stream_from_cache", False):
         lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
     # Pipeline parallelism: IE/vLLM only (the llm-d RGD is single-node TP).
-    if best.pp_degree > 1 and not is_llmd_family:
-        lines.append(f"  pipelineParallelSize: {best.pp_degree}")
+    if deployed.pp > 1 and not is_llmd_family:
+        lines.append(f"  pipelineParallelSize: {deployed.pp}")
     if shared:
         lines.append("  shared: true          # fits with headroom — up to 4 models share the GPU")
 
@@ -1106,7 +1134,7 @@ def build_endpoint_yaml(
     else:
         lines.append(f'  workerMemory: "{worker_mem_gib}Gi"')
     streams_large = bool(getattr(args, "stream_from_cache", False)) and vram.weights_gb >= STREAM_ADVICE_MIN_GIB
-    cpu_line = worker_cpu_line(kind, best.total_gpus, layout.dp if layout else 1,
+    cpu_line = worker_cpu_line(kind, best.total_gpus, deployed.dp,
                                inst.vcpu if inst is not None else None, args, streams_large=streams_large,
                                whole_node=inst is not None and best.total_gpus == inst.num_gpus)
     if cpu_line:
@@ -1119,9 +1147,7 @@ def build_endpoint_yaml(
         # gets the majority (~1/3 prefill : 2/3 decode); min stays 1 (elastic;
         # scale to zero exists on LLMDEndpoint only).
         profile = pick_routing_profile(args)
-        total = llmd_replicas(min_replicas, profile) if scaling else 3
-        decode_max = max(1, math.ceil(total * 0.66))
-        prefill_max = max(1, total - decode_max)
+        prefill_max, decode_max = disagg_maxima(args, scaling)
         lines.append("  prefillMinReplicas: 1")
         lines.append(f"  prefillMaxReplicas: {prefill_max}")
         lines.append("  prefillTargetQueueDepth: 20   # scale prefill on vLLM queue depth (compute-bound)")
@@ -1145,10 +1171,7 @@ def build_endpoint_yaml(
         # warm baseline, or --min-replicas 0 to scale to zero when idle).
         # targetInflight is the per-replica scale target (the RGD default).
         profile = pick_routing_profile(args)
-        peak = llmd_replicas(min_replicas, profile) if scaling else max(2, min_replicas)
-        floor = getattr(args, "min_replicas", None)
-        floor = 1 if floor is None else floor
-        peak = max(peak, floor, 1)
+        floor, peak = llmd_replica_range(args, scaling)
         if floor == 0:
             lines.append("  minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start")
             streamed = bool(getattr(args, "stream_from_cache", False))
@@ -1177,7 +1200,6 @@ def build_endpoint_yaml(
         # if the type is unavailable instead of upsizing to a bigger box.
         if getattr(args, "instance_type", None):
             lines.append(f"  instanceType: {args.instance_type}   # pinned via --instance-type")
-        lines.append(f"  # maxNumSeqs: {max_num_seqs}")
         lines.append(f"  replicas: {min_replicas}")
         # One replica holding a whole large GPU node, or large weights: on an
         # update, stop the old pod before starting the new one, so a second node
@@ -1278,11 +1300,10 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
     if getattr(args, "speculative_note", ""):
         for line in textwrap.wrap(args.speculative_note, width=94):
             print(f"{C.DIM}    {line}{C.RESET}")
-    layout = (layout_for(recipe, chosen.instance.gpu, chosen.total_gpus, getattr(args, "tp", None))
-              if chosen.pp_degree == 1 else None)
+    deployed = _deployed_for(chosen, recipe, model, args, _expand_extra_args(list(getattr(args, "extra_arg", None) or [])))
+    layout = deployed.recipe_layout
     if layout is not None:
-        dp = f" x DP{layout.dp}" if layout.dp > 1 else ""
-        print(f"{C.DIM}    layout for {chosen.instance.gpu}: TP{layout.tp}{dp}.{C.RESET}")
+        print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}.{C.RESET}")
     elif not recipe.layouts:
         print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
     else:
@@ -1302,15 +1323,6 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
 
 
 _AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)"
-
-
-def _print_context(model: ModelSpec, vram: VramEstimate, chosen: Option, args: argparse.Namespace, C: type) -> None:
-    """What context the deployment gets, when vLLM fits it (maxModelLen: -1)."""
-    if getattr(args, "max_model_len", None) != AUTO_MAX_MODEL_LEN:
-        return
-    capacity = kv_capacity_tokens(model, args.kv_quant, chosen.total_gpus * chosen.instance.vram_gb,
-                                  weights_gb=vram.weights_gb, engines=chosen.dp_degree)
-    print(f"{C.DIM}  {context_summary(model.max_position, capacity, args.seq)}{C.RESET}")
 
 
 def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1344,7 +1356,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     chosen = scaling[0].option if scaling else best
     if dedicated_nodepool(chosen.instance) == "gpu-large":
         print(f"{C.DIM}  node pool: gpu-large ({chosen.instance.name}) — local NVMe as scratch for the weights; "
-              f"usually procured through a Capacity Block (./platformctl capacity {chosen.instance.name}).{C.RESET}")
+              f"capacity is scarce; a Capacity Block reserves it (./platformctl capacity {chosen.instance.name}).{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"{C.DIM}  weights: streamed from the S3 model cache (streamFromCache), not downloaded.{C.RESET}")
     elif getattr(args, "cache_note", ""):
@@ -1407,6 +1419,13 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         print(f"kubectl get {plural} -n inference -w   {C.DIM}# watch it come up{C.RESET}")
 
 
+def _layout_fields(o: Option) -> dict:
+    """The deployed layout (layout.py) of an option, for --json."""
+    lay = o.layout
+    return {"dp_degree": lay.dp, "layout": lay.label, "max_num_seqs": lay.max_seqs,
+            "max_concurrent_seqs": lay.max_concurrent}
+
+
 def print_json(
     model:     ModelSpec,
     vram:      VramEstimate,
@@ -1463,6 +1482,7 @@ def print_json(
                 "arch_family":          o.instance.arch_family,
                 "tp_degree":            o.tp_degree,
                 "pp_degree":            o.pp_degree,
+                **_layout_fields(o),
                 "per_gpu_need_gb":      round(o.per_gpu_need_gb, 3),
                 "headroom_gb":          round(o.headroom_gb, 3),
                 "single_stream_tok_s":  round(o.single_stream_tok_s, 1),
@@ -1483,6 +1503,7 @@ def print_json(
             "instance":             best.instance.name,
             "tp_degree":            best.tp_degree,
             "pp_degree":            best.pp_degree,
+            **_layout_fields(best),
             "total_gpus":           best.total_gpus,
             "nodepool":             best.nodepool,
             "shared_eligible":      best.shared_eligible,
@@ -1515,6 +1536,7 @@ def print_json(
             "recommended": {
                 "instance":                    best_s.option.instance.name,
                 "tp_degree":                   best_s.option.tp_degree,
+                **_layout_fields(best_s.option),
                 "replicas":                    best_s.replicas,
                 "max_concurrency_per_instance": best_s.max_concurrency_per_inst,
                 "effective_capacity_per_inst":  best_s.effective_capacity,
@@ -1531,6 +1553,7 @@ def print_json(
                 {
                     "instance":                    s.option.instance.name,
                     "tp_degree":                   s.option.tp_degree,
+                    **_layout_fields(s.option),
                     "replicas":                    s.replicas,
                     "max_concurrency_per_instance": s.max_concurrency_per_inst,
                     "effective_capacity_per_inst":  s.effective_capacity,
