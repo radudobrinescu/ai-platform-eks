@@ -1079,13 +1079,7 @@ def build_endpoint_yaml(
     worker_mem_gib = max(8, math.ceil(vram.weights_gb + 4))
 
     # Replica sizing — same math for every kind.
-    if scaling:
-        best_scaling = scaling[0]
-        min_replicas = best_scaling.replicas
-        max_num_seqs = max(64, math.ceil(best_scaling.effective_capacity * 1.5))
-    else:
-        min_replicas = 1
-        max_num_seqs = max(64, args.users * 2)
+    min_replicas = scaling[0].replicas if scaling else 1
 
     lines: list[str] = [
         "apiVersion: kro.run/v1alpha1",
@@ -1206,7 +1200,6 @@ def build_endpoint_yaml(
         # if the type is unavailable instead of upsizing to a bigger box.
         if getattr(args, "instance_type", None):
             lines.append(f"  instanceType: {args.instance_type}   # pinned via --instance-type")
-        lines.append(f"  # maxNumSeqs: {max_num_seqs}")
         lines.append(f"  replicas: {min_replicas}")
         # One replica holding a whole large GPU node, or large weights: on an
         # update, stop the old pod before starting the new one, so a second node
@@ -1363,7 +1356,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
     chosen = scaling[0].option if scaling else best
     if dedicated_nodepool(chosen.instance) == "gpu-large":
         print(f"{C.DIM}  node pool: gpu-large ({chosen.instance.name}) — local NVMe as scratch for the weights; "
-              f"usually procured through a Capacity Block (./platformctl capacity {chosen.instance.name}).{C.RESET}")
+              f"capacity is scarce; a Capacity Block reserves it (./platformctl capacity {chosen.instance.name}).{C.RESET}")
     if getattr(args, "stream_from_cache", False):
         print(f"{C.DIM}  weights: streamed from the S3 model cache (streamFromCache), not downloaded.{C.RESET}")
     elif getattr(args, "cache_note", ""):

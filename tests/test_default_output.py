@@ -175,7 +175,7 @@ class TestWarnings:
 
     def test_a_capacity_block(self, new_model):
         out = " ".join(new_model(["--instance-type", "p6-b300.48xlarge"], ergo()).split())
-        assert "needs a Capacity Block: ./platformctl capacity p6-b300.48xlarge" in out
+        assert "often available only through a Capacity Block. If the node does not launch: ./platformctl capacity p6-b300.48xlarge" in out
 
     def test_a_large_model_not_cached(self, new_model):
         out = " ".join(new_model([], ergo()).split())

@@ -176,8 +176,10 @@ def warnings(model, vram, best: Option, o: Option, args, price_src: str, kind: s
     if o.over_price_ceiling:
         out.append(f"{sp.money(o.price_usd_h)} exceeds --max-price ${args.max_price:,.2f}/hr: nothing cheaper fits.")
     if inst.needs_capacity_block:
-        out.append(f"{inst.name} needs a Capacity Block: ./platformctl capacity {inst.name}, then "
-                   f"gpu_capacity_reservation_ids in the env's tfvars.")
+        # Scarce, not impossible: B300 launched as Spot in us-west-2 (2026-12-06),
+        # B200 did not launch there at all (Spot or On-Demand).
+        out.append(f"{inst.name} is often available only through a Capacity Block. If the node does not "
+                   f"launch: ./platformctl capacity {inst.name}, then gpu_capacity_reservation_ids in the env's tfvars.")
     if o.no_regional_price:
         out.append(f"{inst.name}: {_no_price_flag(args.region)} (the price shown is {CATALOG_PRICING_REGION}'s).")
     if not o.in_cluster:
@@ -276,14 +278,14 @@ def _row_note(o: Option, over: bool, args) -> str:
 
 def _place_note(o: Option, args) -> str:
     """Whether the type can be had: priced in the region, launched by the
-    NodePools, without a Capacity Block."""
+    NodePools, often only through a Capacity Block."""
     notes = []
     if o.no_regional_price:
         notes.append(_no_price_flag(args.region))
     if not o.in_cluster:
         notes.append("this cluster's NodePools cannot launch it")
     if o.instance.needs_capacity_block:
-        notes.append("Capacity Block")
+        notes.append("often Capacity Block only")
     return " · ".join(notes)
 
 
