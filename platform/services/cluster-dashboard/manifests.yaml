@@ -353,6 +353,8 @@ spec:
               - { key: dashboard__prom.py, path: dashboard/prom.py }
               - { key: dashboard__snapshot.py, path: dashboard/snapshot.py }
               - { key: dashboard__sources.py, path: dashboard/sources.py }
+              - { key: dashboard__vllm.py, path: dashboard/vllm.py }
+              - { key: dashboard__model_fields.py, path: dashboard/model_fields.py }
               - { key: dashboard__states_infra.py, path: dashboard/states_infra.py }
               - { key: dashboard__states.py, path: dashboard/states.py }
               - { key: dashboard__memory.py, path: dashboard/memory.py }

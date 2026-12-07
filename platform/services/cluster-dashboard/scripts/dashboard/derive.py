@@ -14,8 +14,13 @@ from dashboard.approvals import health_agent
 from dashboard.classify_common import Context
 from dashboard.logs import tail_text
 from dashboard.memory import Memory
+from dashboard.model_fields import last_loads
 from dashboard.states import classify
 from pha import loading
+
+
+# The window behind every number, so the UI can label it ("5 min avg", "now").
+WINDOWS = {"traffic": "5m", "now": "60s", "latency": "5m", "gpu": "now"}
 
 
 def _first(view: dict, name: str) -> dict:
@@ -27,6 +32,13 @@ def _budgets(view: dict) -> dict[str, int]:
     """Engine budget of every serving CR (pha.loading.engine_budget of its extraEnv)."""
     return {cr["metadata"]["name"]: loading.engine_budget((cr.get("spec") or {}).get("extraEnv"))
             for _p, mode in m.SERVING_KINDS for cr in view.get(mode, [])}
+
+
+def _bedrock_hourly(models: list[dict], inputs: dict) -> float | None:
+    """Bedrock spend per hour (LiteLLM's spend rate), None while LiteLLM's metrics are not read."""
+    if inputs.get("litellm_traffic") is None:
+        return None
+    return round(sum(md["costHr"] or 0 for md in models if md["tier"] == "bedrock"), 4)
 
 
 def _loading_pods(ctx: Context) -> set[str]:
@@ -71,7 +83,9 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     bedrock = m.merge_bedrock(static, m.bedrock_from_crs(view.get("bedrockmodels", [])))
 
     met = dict(m.EMPTY_LITELLM, **(inputs.get("litellm_api") or {}), perModel=inputs.get("litellm_traffic") or {})
-    models = m.build_models(endpoints, bedrock, met, pods, nodes, now)
+    models = m.build_models(endpoints, bedrock, met, pods, nodes, now, vllm_latency=inputs.get("vllm_latency"),
+                            traffic_known=inputs.get("litellm_traffic") is not None)
+    cost = dict(cost, bedrockHourly=_bedrock_hourly(models, inputs))
     dcgm = inputs.get("dcgm")
     gpu = m.gpu_records(nodes, pods, endpoints, dcgm) if dcgm is not None else []
     nodes = m.enrich_nodes(nodes, pods, dcgm)
@@ -90,8 +104,10 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
                   argocd=argocd, health=met.get("health") or {}, logs=logs, first_seen=memory.first_seen)
     states, attention, model_states = classify(ctx)
     memory.first_seen.sweep()
+    memory.last_loads = last_loads(ctx.pods, ctx.owner, memory.last_loads)
     for model in models:
         model["state"] = model_states.get(model["name"], "serving")
+        model["lastLoad"] = memory.last_loads.get(model["name"]) if model["tier"] != "bedrock" else None
     m.deploy_diagnostics(
         models, pods, m.events_of_kind(events, "Pod"), provisioning,
         pod_status=lambda name: (pods_by_name.get(("inference", name)) or {}).get("status"),
@@ -113,7 +129,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
         "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints,
         "nodeAlerts": alerts, "cost": cost, "models": models, "teams": met.get("teams", []), "gpu": gpu,
         "argocd": argocd, "autoscaling": autoscaling, "costExt": ext, "provisioning": provisioning,
-        "states": states, "attention": attention,
+        "states": states, "attention": attention, "windows": WINDOWS,
         "nodePools": m.nodepool_records(view.get("nodepools", [])), "nodeClaims": claims,
         "approvals": {"available": available, "pending": pending},
         "logs": logs,

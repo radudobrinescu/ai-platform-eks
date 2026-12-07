@@ -74,9 +74,11 @@ class TestModel:
     def test_the_group_lists_its_nodes_leader_first(self):
         m = self.build(group_pods())
         assert m["group"] == {
-            "nodes": 2, "efaPerNode": 32, "ready": 2,
-            "members": [{"pod": "big-mn-0", "node": NODES[0], "index": 0, "worker": 0, "ready": True},
-                        {"pod": "big-mn-0-1", "node": NODES[1], "index": 0, "worker": 1, "ready": True}]}
+            "nodes": 2, "tp": 8, "pp": 2, "efa": True, "efaPerNode": 32, "ready": 2, "costHr": 80.0,
+            "members": [{"pod": "big-mn-0", "node": NODES[0], "index": 0, "worker": 0, "role": "leader",
+                         "ready": True},
+                        {"pod": "big-mn-0-1", "node": NODES[1], "index": 0, "worker": 1, "role": "worker",
+                         "ready": True}]}
         assert m["costHr"] == 80.0 and m["gpu"] == "2 nodes × 8 GPU (TP8 × PP2)"
 
     def test_a_node_still_coming_counts_as_not_ready(self):
@@ -85,11 +87,12 @@ class TestModel:
         assert m["group"]["members"][1]["node"] == ""
 
     def test_without_efa(self):
-        assert self.build(group_pods(), spec={"efaPerNode": 0})["group"]["efaPerNode"] == 0
+        group = self.build(group_pods(), spec={"efaPerNode": 0})["group"]
+        assert (group["efaPerNode"], group["efa"]) == (0, False)
 
     def test_single_node_kinds_have_no_group(self):
         ep = models.normalize_endpoint({"metadata": {"name": "v"}, "spec": {"model": "x"}, "status": {}}, "vllm")
-        assert "group" not in models.build_models([ep], [], models.EMPTY_LITELLM, [], [])[0]
+        assert models.build_models([ep], [], models.EMPTY_LITELLM, [], [])[0]["group"] is None
 
 
 class TestDiagnostics:

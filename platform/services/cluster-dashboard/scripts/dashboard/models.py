@@ -9,19 +9,53 @@ same on a live list and on a recorded fixture.
 """
 from __future__ import annotations
 
-from dashboard.autoscaling import attach_scale, autoscaling_status, quantile_map  # noqa: F401
-from dashboard.cost import model_cost, tok_per_dollar
-from dashboard.diagnostics import (PROVISION_HINTS, active_provisioning, claim_pool, deploy_diagnostics, event_record, events_of_kind,  # noqa: F401
-                                   log_container, log_tail_targets, provisioning_warnings)
-from dashboard.endpoints import (SERVING_KINDS, SETTLED, WAKE_MARGIN_SEC, endpoint_records, gpu_label,  # noqa: F401
-                                 model_status, normalize_endpoint, waking_from_zero)
-from dashboard.nodes import (CAPACITY_TYPE_KEY, GPU_RESOURCE, INSTANCE_FAMILY_KEY, LAUNCH_STAGES,  # noqa: F401
-                             POOL_LABEL, apply_usage, enrich_nodes, gpu_records, gpu_summary, node_records,
-                             nodeclaim_records, nodepool_records)
-from dashboard.pods import deploy_pod, owned_by, owning_model, pod_records  # noqa: F401
-from dashboard.quantities import _int_or, cpu_m, mem_mi, quantity  # noqa: F401
 from pha.loading import epoch
 
+from dashboard.autoscaling import (  # noqa: F401
+    attach_scale,
+    autoscaling_status,
+    quantile_map,
+)
+from dashboard.cost import model_cost, tok_per_dollar
+from dashboard.diagnostics import (  # noqa: F401
+    PROVISION_HINTS,
+    active_provisioning,
+    claim_pool,
+    deploy_diagnostics,
+    event_record,
+    events_of_kind,
+    log_container,
+    log_tail_targets,
+    provisioning_warnings,
+)
+from dashboard.endpoints import (  # noqa: F401
+    SERVING_KINDS,
+    SETTLED,
+    WAKE_MARGIN_SEC,
+    endpoint_records,
+    gpu_label,
+    model_status,
+    normalize_endpoint,
+    waking_from_zero,
+)
+from dashboard.model_fields import placement, traffic
+from dashboard.nodes import (  # noqa: F401
+    CAPACITY_TYPE_KEY,
+    GPU_RESOURCE,
+    INSTANCE_FAMILY_KEY,
+    LAUNCH_STAGES,
+    POOL_LABEL,
+    apply_usage,
+    enrich_nodes,
+    gpu_records,
+    gpu_summary,
+    node_records,
+    nodeclaim_records,
+    nodepool_records,
+)
+from dashboard.pods import deploy_pod, owned_by, owning_model, pod_records  # noqa: F401
+from dashboard.quantities import _int_or, cpu_m, mem_mi, quantity  # noqa: F401
+from dashboard.vllm import model_latency
 
 EMPTY_LITELLM = {"perModel": {}, "teams": [], "trend": [], "health": {}, "byTeam": [], "byUser": []}
 
@@ -56,54 +90,55 @@ def merge_bedrock(static: list[dict], crs: list[dict]) -> list[dict]:
 
 
 def group_record(ep: dict, pods: list[dict]) -> dict:
-    """A multi-node model's group as the UI shows it: nodes per group, EFA
-    devices per node (0 = NCCL over TCP), how many of its pods are ready, and
-    its pods (`members`) in group order, leader first; `node` is "" for a pod
-    still waiting for its node."""
+    """A multi-node model's group as the UI shows it: nodes per group,
+    tensor and pipeline parallel sizes, EFA (devices per node, 0 = NCCL over
+    TCP), how many of its pods are ready, and its pods (`members`) in group
+    order, leader first, each with its `role` and `worker` index (0 = the
+    leader); `node` is "" for a pod still waiting for its node. `costHr` is
+    set by build_models."""
     members = sorted(
         ({"pod": p["name"], "node": p.get("node", ""), "index": p["group"]["index"],
-          "worker": p["group"]["worker"], "ready": p.get("ready", False)}
+          "worker": p["group"]["worker"], "role": "leader" if p["group"]["worker"] == 0 else "worker",
+          "ready": p.get("ready", False)}
          for p in pods if p.get("group") and p.get("namespace") == "inference"
          and owned_by(ep["name"], p)),
         key=lambda m: (m["index"], m["worker"]))
-    return {"nodes": ep["nodes"], "efaPerNode": ep.get("efaPerNode") or 0,
+    efa = ep.get("efaPerNode") or 0
+    return {"nodes": ep["nodes"], "tp": ep.get("tp"), "pp": ep.get("pp"), "efa": efa > 0, "efaPerNode": efa,
             "ready": sum(1 for m in members if m["ready"]), "members": members}
 
 
-def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
-                 pods: list[dict], nodes: list[dict], now: float | None = None) -> list[dict]:
-    """One record per served model (self-hosted and Bedrock) with traffic,
-    cost and tokens per dollar, busiest first. `now` (seconds since the epoch)
-    tells a model waking from zero from one that is stuck."""
-    by_node = {n["name"]: n for n in nodes}
-    models = []
-    for ep in endpoints:
-        models.append({
-            "name": ep["name"], "model": ep["model"], "tier": ep["mode"],
-            "status": model_status(ep, pods, now),
-            "gpu": gpu_label(ep),
-            "replicas": ep.get("replicas"), "availableReplicas": ep.get("availableReplicas"),
-            "router": ep.get("routerHealth", ""), "costHr": model_cost(ep["name"], pods, by_node),
-            "reconcileError": ep.get("reconcileError", ""),
+def _endpoint_model(ep: dict, pods: list[dict], by_node: dict, now: float | None) -> dict:
+    cost_hr = model_cost(ep["name"], pods, by_node)
+    group = dict(group_record(ep, pods), costHr=cost_hr) if ep.get("nodes") else None
+    return {"name": ep["name"], "model": ep["model"], "tier": ep["mode"], "status": model_status(ep, pods, now),
+            "gpu": gpu_label(ep), "replicas": ep.get("replicas"), "availableReplicas": ep.get("availableReplicas"),
+            "router": ep.get("routerHealth", ""), "costHr": cost_hr, "reconcileError": ep.get("reconcileError", ""),
             "prefillReplicas": ep.get("prefillReplicas"), "decodeReplicas": ep.get("decodeReplicas"),
-            "created": ep.get("created"),
-            **({"group": group_record(ep, pods)} if ep.get("nodes") else {})})
+            "created": ep.get("created"), "group": group, "placement": placement(ep["name"], pods, by_node)}
+
+
+def build_models(endpoints: list[dict], bedrock: list[dict], litellm: dict,
+                 pods: list[dict], nodes: list[dict], now: float | None = None,
+                 vllm_latency: dict | None = None, traffic_known: bool = True) -> list[dict]:
+    """One record per served model (self-hosted and Bedrock) with placement,
+    traffic (5-min window and now), latency (vLLM's for self-hosted models
+    `vllm_latency` has, else LiteLLM's: `latencySource`), cost and tokens per
+    dollar, busiest first. `now` (seconds since the epoch) tells a model
+    waking from zero from one that is stuck; `traffic_known` is False while
+    LiteLLM's metrics are not read (traffic None, not 0)."""
+    by_node = {n["name"]: n for n in nodes}
+    models = [_endpoint_model(ep, pods, by_node, now) for ep in endpoints]
     for b in bedrock:
         models.append({"name": b["name"], "model": b["model"], "tier": "bedrock",
                        "status": "running", "gpu": "—", "replicas": None, "availableReplicas": None,
-                       "router": "", "costHr": 0.0, "created": None})
+                       "router": "", "costHr": 0.0, "created": None, "group": None, "placement": None})
     per_model = litellm.get("perModel", {})
     health = litellm.get("health", {})
     for m in models:
         pm = per_model.get(m["name"])
-        m["rpm"] = pm["rpm"] if pm else 0
-        m["p50"] = pm["p50"] if pm else None
-        m["p95"] = pm["p95"] if pm else None
-        m["tps"] = pm["tps"] if pm else 0            # generated tokens/s
-        m["inTps"] = pm.get("inTps", 0) if pm else 0  # input tokens/s
-        m["ttftP50"] = pm.get("ttftP50") if pm else None
-        m["ttftP95"] = pm.get("ttftP95") if pm else None
-        m["errPct"] = pm["errPct"] if pm else 0
+        m.update(traffic(pm, traffic_known))
+        m.update(model_latency(m["tier"], (vllm_latency or {}).get(m["name"]), pm))
         if pm and m["tier"] == "bedrock":
             m["costHr"] = round(pm["spendHr"], 2)
         h = health.get(m["name"])

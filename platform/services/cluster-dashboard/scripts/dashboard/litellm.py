@@ -33,6 +33,7 @@ from dashboard.sources import SourceUnavailable
 TIMEOUT = 5                       # every LiteLLM call (s)
 MAX_BYTES = 16 * 1024 * 1024      # response size cap
 WINDOW = 300                      # traffic window (s)
+NOW_WINDOW = 60                   # the "now" rates (s)
 KEY_REFRESH = 30                  # re-read the key Secret at most this often (s)
 
 REQUESTS = "litellm_proxy_total_requests_metric"
@@ -363,30 +364,23 @@ class Traffic:
 
     def figures(self) -> dict[str, dict] | None:
         """{model: {rpm, p50, p95, ttftP50, ttftP95, tps, inTps, errPct,
-        spendHr}}, or None while no pod has two samples yet (warming up).
-        p50/p95: whole request, ms; ttft*: first token, ms; tps: generated
-        tokens/s; inTps: input tokens/s."""
+        spendHr, rpmNow, tpsNow}}, or None while no pod has two samples yet
+        (warming up). The window is the last `window` s (5 min); rpmNow and
+        tpsNow the last NOW_WINDOW s. p50/p95: whole request, ms; ttft*:
+        first token, ms; tps: generated tokens/s; inTps: input tokens/s;
+        errPct: None without requests."""
         with self._lock:
             pods = {p: list(s) for p, s in self._pods.items() if len(s) >= 2}
         if not pods:
             return None
-        elapsed = max(s[-1][0] - s[0][0] for s in pods.values())
+        inc, elapsed = _accumulate(pods, None)
         if elapsed <= 0:
             return None
-        inc: dict[str, dict] = {}
-        for samples in pods.values():
-            for (_, prev), (_, cur) in zip(samples, samples[1:]):
-                for model, c in cur.items():
-                    p = prev.get(model) or {}          # new model on a known pod counts from 0
-                    acc = inc.setdefault(model, {f: 0.0 for f in FIELDS} | {h: {} for h in _HISTOGRAMS.values()})
-                    for f in FIELDS:
-                        acc[f] += _increase(p.get(f, 0.0), c.get(f, 0.0))
-                    for h in _HISTOGRAMS.values():
-                        prev_h = p.get(h) or {}
-                        for le, v in (c.get(h) or {}).items():
-                            acc[h][le] = acc[h].get(le, 0.0) + _increase(prev_h.get(le, 0.0), v)
+        newest = max(s[-1][0] for s in pods.values())
+        now_inc, now_elapsed = _accumulate(pods, newest - NOW_WINDOW)
         out = {}
         for model, a in inc.items():
+            now = now_inc.get(model)
             out[model] = {
                 "rpm": round(a["requests"] / elapsed * 60, 1),
                 # the whole request (a long streamed answer is one slow request)
@@ -396,10 +390,34 @@ class Traffic:
                 # generated tokens; input (prompts, re-sent context) apart
                 "tps": round(a["output"] / elapsed, 1),
                 "inTps": round(max(0.0, a["tokens"] - a["output"]) / elapsed, 1),
-                "errPct": round(a["failed"] / a["requests"] * 100, 1) if a["requests"] > 0 else 0,
+                "errPct": round(a["failed"] / a["requests"] * 100, 1) if a["requests"] > 0 else None,
                 "spendHr": a["spend"] / elapsed * 3600,
+                "rpmNow": round(now["requests"] / now_elapsed * 60, 1) if now and now_elapsed > 0 else 0.0,
+                "tpsNow": round(now["output"] / now_elapsed, 1) if now and now_elapsed > 0 else 0.0,
             }
         return out
+
+
+def _accumulate(pods: dict[str, list[tuple[float, dict]]], since: float | None) -> tuple[dict, float]:
+    """Per-model increases over the sample pairs ending after `since` (all
+    when None), and the longest time those pairs span on one pod."""
+    inc: dict[str, dict] = {}
+    elapsed = 0.0
+    for samples in pods.values():
+        pairs = [(a, b) for a, b in zip(samples, samples[1:]) if since is None or b[0] > since]
+        if pairs:
+            elapsed = max(elapsed, pairs[-1][1][0] - pairs[0][0][0])
+        for (_, prev), (_, cur) in pairs:
+            for model, c in cur.items():
+                p = prev.get(model) or {}          # new model on a known pod counts from 0
+                acc = inc.setdefault(model, {f: 0.0 for f in FIELDS} | {h: {} for h in _HISTOGRAMS.values()})
+                for f in FIELDS:
+                    acc[f] += _increase(p.get(f, 0.0), c.get(f, 0.0))
+                for h in _HISTOGRAMS.values():
+                    prev_h = p.get(h) or {}
+                    for le, v in (c.get(h) or {}).items():
+                        acc[h][le] = acc[h].get(le, 0.0) + _increase(prev_h.get(le, 0.0), v)
+    return inc, elapsed
 
 
 def litellm_pods(pods: list[dict], namespace: str, selector: str) -> list[tuple[str, str]]:
