@@ -1500,7 +1500,7 @@ const minsSince = (iso) => {
   const t = new Date(iso).getTime();
   return isNaN(t) ? 0 : Math.max(0, (Date.now() - t) / 60000);
 };
-const usd = (v) => '$' + (Number(v) || 0).toFixed(2);
+const usd = (v) => (isNum(v) ? '$' + v.toFixed(2) : '—');   // unknown is a dash, never $0.00
 // A node's $/hr; a Spot node without its zone's Spot price is an estimate, and says so.
 const nodeUsd = (n) =>
   n.priceBasis === 'spot-estimate'
@@ -1698,7 +1698,7 @@ function gpuUtilMem(n) {
 }
 // One GPU node, two lines: identity, price and its models; GPU, CPU, RAM, pods.
 function gpuChips(n, m, inGroup) {
-  const share = n.gpu ? (n.hourly || 0) / n.gpu : 0;
+  const share = n.gpu && isNum(n.hourly) ? n.hourly / n.gpu : null;
   const chips = n.gpuPods.map((p) => {
     const mod = p.model ? m.byModel[p.model] : null;
     const st = p.model ? modelStates(p.model)[0] : null;
@@ -1717,7 +1717,7 @@ function gpuChips(n, m, inGroup) {
                 ? num(Math.round(rate)) + ' req/min'
                 : 'idle';
     const label = inGroup ? p.model : podLabel(p);
-    return `<span class="mchip t-${esc((mod && mod.tier) || 'none')}" title="${esc(p.name)}"><b>${esc(label)}</b>${mod && TIERS[mod.tier] ? ' · ' + esc(TIERS[mod.tier][0]) : ''} · ${esc(load)}${p.gpu > 1 ? ' · ' + num(p.gpu) + ' GPUs' : ''} · ${usd(share * p.gpu)}/hr</span>`;
+    return `<span class="mchip t-${esc((mod && mod.tier) || 'none')}" title="${esc(p.name)}"><b>${esc(label)}</b>${mod && TIERS[mod.tier] ? ' · ' + esc(TIERS[mod.tier][0]) : ''} · ${esc(load)}${p.gpu > 1 ? ' · ' + num(p.gpu) + ' GPUs' : ''} · ${usd(share == null ? null : share * p.gpu)}/hr</span>`;
   });
   const unit = n.pool === 'gpu-shared' ? (n.free === 1 ? 'slice' : 'slices') : n.free === 1 ? 'GPU' : 'GPUs';
   if (n.free) chips.push(`<span class="mchip free">${n.free} ${unit} free</span>`);
@@ -1725,12 +1725,12 @@ function gpuChips(n, m, inGroup) {
 }
 function gpuNote(n) {
   const shared = n.pool === 'gpu-shared',
-    share = n.gpu ? (n.hourly || 0) / n.gpu : 0;
+    share = n.gpu && isNum(n.hourly) ? n.hourly / n.gpu : null;
   if (!n.gpu) return 'no GPU reported by this node';
   if (n.ready === false) return '';
   if (n.taken === 0) return 'Nothing runs here. Karpenter removes an empty GPU node after a few minutes.';
   if (n.free && shared) return `<b>${n.free} more small model${n.free === 1 ? ' fits' : 's fit'}</b> here at no extra cost.`;
-  if (n.free) return `${usd(share * n.free)}/hr unused`;
+  if (n.free) return `${usd(share == null ? null : share * n.free)}/hr unused`;
   return '';
 }
 function nodeReadyTag(n) {

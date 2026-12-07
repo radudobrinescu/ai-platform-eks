@@ -118,17 +118,19 @@ def compute_cost(nodes: list[dict], region: str, prices: dict[str, float], live:
         rate, n["priceBasis"] = node_rate(n, prices, spot or {})
         if rate is None:
             unpriced += 1
-            n["hourly"] = 0.0
+            n["hourly"] = None          # unknown, not free
             continue
         n["hourly"] = round(rate, 4)
         hourly += rate
         if n["gpu"] > 0:
             gpu_hourly += rate
+    # No nodes: the node list has not loaded yet (a cluster always has some).
+    known = bool(nodes)
     return {
-        "hourly": round(hourly, 4),
-        "monthly": round(hourly * HOURS_PER_MONTH, 2),
-        "gpuHourly": round(gpu_hourly, 4),
-        "platformHourly": round(hourly - gpu_hourly, 4),
+        "hourly": round(hourly, 4) if known else None,
+        "monthly": round(hourly * HOURS_PER_MONTH, 2) if known else None,
+        "gpuHourly": round(gpu_hourly, 4) if known else None,
+        "platformHourly": round(hourly - gpu_hourly, 4) if known else None,
         "unpriced": unpriced,
         "region": region,
         "priceSource": "aws-price-list" if live else ("table" if prices else "none"),
@@ -152,13 +154,16 @@ def tok_per_dollar(tps, cost_hr):
     return round(t * 3600.0 / c)
 
 
-def model_cost(name: str, pods: list[dict], nodes_by_name: dict[str, dict]) -> float:
+def model_cost(name: str, pods: list[dict], nodes_by_name: dict[str, dict]) -> float | None:
     """$/hr of a self-hosted model: for each of its GPU pods in `inference`,
-    the node's rate times the pod's share of the node's GPUs."""
+    the node's rate times the pod's share of the node's GPUs. None when one
+    of its nodes has no price (unknown, not free)."""
     c = 0.0
     for p in pods:
         if owned_by(name, p) and p.get("gpu", 0) > 0:
             nd = nodes_by_name.get(p.get("node"))
             if nd and nd.get("gpu"):
-                c += nd.get("hourly", 0) * p["gpu"] / nd["gpu"]
+                if nd.get("hourly") is None:
+                    return None
+                c += nd["hourly"] * p["gpu"] / nd["gpu"]
     return round(c, 2)

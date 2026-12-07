@@ -33,7 +33,7 @@ def test_on_demand_spot_and_gpu_split():
 def test_unknown_instance_is_counted_not_guessed():
     nodes = [_node("x9.huge")]
     out = _cost(nodes)
-    assert nodes[0]["hourly"] == 0.0
+    assert nodes[0]["hourly"] is None                # unknown, not free
     assert (out["unpriced"], out["hourly"]) == (1, 0.0)
 
 
@@ -306,3 +306,20 @@ def test_the_on_demand_lookup_skips_capacity_block_prices():
     fetch_ondemand(c, "eu-north-1", "p6-b200.48xlarge")
     assert {"Type": "TERM_MATCH", "Field": "marketoption", "Value": "OnDemand"} in c.kw["Filters"]
     assert c.kw["MaxResults"] >= 10
+
+
+def test_before_the_node_list_has_loaded_the_cost_is_unknown_not_zero():
+    """Live on bench (2026-12-07): the first pass after a restart had no nodes
+    yet and the top bar read "$0.00/hr nodes" until the next pass."""
+    out = cost.compute_cost([], "us-west-2", {"m6g.large": 0.077}, False)
+    assert (out["hourly"], out["monthly"], out["gpuHourly"], out["platformHourly"]) == (None, None, None, None)
+
+
+def test_a_node_without_a_price_is_unknown_and_so_is_a_model_on_it():
+    nodes = [_node("x9.huge", gpu=1), _node("m6g.large")]
+    out = _cost(nodes)
+    assert nodes[0]["hourly"] is None and out["unpriced"] == 1
+    assert out["hourly"] == nodes[1]["hourly"]        # the priced nodes still add up
+    by_node = {"n": dict(nodes[0], gpu=1)}
+    pods = [{"name": "m-1", "namespace": "inference", "node": "n", "gpu": 1}]
+    assert cost.model_cost("m", pods, by_node) is None

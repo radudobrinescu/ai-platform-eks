@@ -943,7 +943,7 @@
       "gpuProduct": "",
       "gpus": [],
       "group": null,
-      "hourly": 0.0,
+      "hourly": null,
       "instance": "c5d.large",
       "memAllocMi": 3117,
       "memCapMi": null,
