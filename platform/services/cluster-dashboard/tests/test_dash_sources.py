@@ -374,3 +374,49 @@ def test_a_log_buffer_outlives_its_load_for_a_while():
     clock[0] += 400
     run(app, "diagnostics")
     assert app.inputs()["logs"] == {}
+
+
+# --- vllm-metrics --------------------------------------------------------------
+
+def serving(name, model, ip, ready=True):
+    return pod(name, ip=ip, labels={"app.kubernetes.io/name": model, "ai-platform/serving-mode": "vllm"},
+               containers=[("vllm", ready)], gpu=1)
+
+
+def test_vllm_metrics_scrape_every_ready_model_pod_and_window_the_latency():
+    import os
+
+    from dash_testlib import FIXTURES
+    with open(os.path.join(FIXTURES, "vllm_metrics.txt.in"), encoding="utf-8") as f:
+        recorded = f.read()
+    clock = [1000.0]
+    app, _ = make_app(pods=[serving("m-vllm-1", "m", "10.0.0.7"), serving("n-vllm-1", "n", "10.0.0.8", ready=False)],
+                      lists=endpoints("m", "n"))
+    app._clock = lambda: clock[0]
+    fetched = []
+    app.vllm_fetch = lambda url: fetched.append(url) or recorded
+    st = run(app, "vllm-metrics")
+    assert fetched == ["http://10.0.0.7:8000/metrics"] and st.detail == "warming up"
+    clock[0] += 15
+    run(app, "vllm-metrics")
+    assert app.inputs()["vllm_latency"] == {"m": {"ttftP50": None, "ttftP95": None, "p50": None, "p95": None,
+                                                  "requests": 0}}
+
+
+def test_vllm_metrics_without_a_serving_pod_is_empty_not_an_error():
+    app, _ = make_app(lists=endpoints("m"))
+    st = run(app, "vllm-metrics")
+    assert (st.state, st.detail) == ("ok", "no serving model pod") and app.inputs()["vllm_latency"] == {}
+
+
+def test_vllm_metrics_one_failing_pod_is_reported_the_others_kept():
+    app, _ = make_app(pods=[serving("m-vllm-1", "m", "10.0.0.7"), serving("n-vllm-1", "n", "10.0.0.8")],
+                      lists=endpoints("m", "n"))
+
+    def fetch(url):
+        if "10.0.0.8" in url:
+            raise OSError("connection refused")
+        return ""
+    app.vllm_fetch = fetch
+    st = run(app, "vllm-metrics")
+    assert st.state == "ok" and "n-vllm-1: connection refused" in st.detail

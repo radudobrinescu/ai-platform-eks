@@ -13,7 +13,7 @@ import threading
 import time
 
 from dashboard import dcgm as ddcgm
-from dashboard import derive, litellm, prom
+from dashboard import derive, litellm, prom, vllm
 from dashboard.approvals import Approvals
 from dashboard.config import Settings
 from dashboard.deps import Deps
@@ -102,6 +102,8 @@ class App:
                                               lambda url, key, where: self.litellm_get(url, key, where))
         self.traffic = litellm.Traffic()
         self.dcgm_fetch = prom.fetch_text            # replaced in tests
+        self.vllm_latency = vllm.Latency()
+        self.vllm_fetch = prom.fetch_text            # replaced in tests
         self._live_prices = None
         if boto3_client is not None:
             from dashboard.pricing import LivePrices
@@ -149,6 +151,7 @@ class App:
             ("litellm-api", 30, self._run_litellm_api, 90, no_kube),
             ("litellm-metrics", 15, self._run_litellm_metrics, 45, no_kube),
             ("dcgm", 15, self._run_dcgm, None, no_kube),
+            ("vllm-metrics", 15, self._run_vllm_metrics, 45, no_kube),
             ("autoscaling", 15, self._run_latency, None, None),
             ("pricing", 60, self._run_pricing, 3 * 3600, None),
             ("approvals", 10, self._run_approvals, None, no_db),
@@ -209,6 +212,29 @@ class App:
             raise RuntimeError("; ".join(errors)[:300])
         self.set_input("dcgm", util)
         return ("some exporters failed: " + "; ".join(errors))[:300] if errors else None
+
+    def _run_vllm_metrics(self):
+        """Scrape vLLM's latency histograms from every ready model pod
+        (dashboard.vllm). One pod failing is reported; all failing is an error."""
+        targets = vllm.targets(self.caches["pods"].items())
+        if not targets:
+            self.vllm_latency.retain(set())
+            self.set_input("vllm_latency", {})
+            return "no serving model pod"
+        now, errors = self._clock(), []
+        for pod, _model, url in targets:
+            try:
+                self.vllm_latency.add(pod, now, vllm.parse(self.vllm_fetch(url)))
+            except Exception as e:  # network or HTTP error for one pod
+                errors.append(f"{pod}: {e}")
+        self.vllm_latency.retain({pod for pod, _m, _u in targets})
+        if len(errors) == len(targets):
+            raise RuntimeError("; ".join(errors)[:300])
+        figures = self.vllm_latency.figures({pod: model for pod, model, _u in targets})
+        self.set_input("vllm_latency", figures)
+        if errors:
+            return ("some pods failed: " + "; ".join(errors))[:300]
+        return None if figures else "warming up"
 
     def _run_latency(self):
         from dashboard.models import quantile_map
