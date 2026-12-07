@@ -286,3 +286,16 @@ def test_waking_from_zero_is_a_state(tmp_path):
     waking = [s for s in states if s["kind"] == "model-waking"]
     assert [(s["model"], s["budget"]) for s in waking] == [("mistral-7b", 600 + 120)]
     assert iso(waking[0]["since"]) == "2026-11-20T09:57:00Z"
+
+
+def test_the_app_keeps_its_memory_across_derive_passes():
+    """OutOfSync is timed from when the app first saw it, not from each pass."""
+    from dash_testlib import FIXTURE_NOW, fixture_app
+    clock = [FIXTURE_NOW]
+    app = fixture_app(clock=lambda: clock[0])
+    app.derive_once()
+    clock[0] += 200
+    app.derive_once()
+    out_of_sync = [s for s in app.store.section("states") if s["kind"] == "argo-outofsync"]
+    assert [s["since"] for s in out_of_sync] == [FIXTURE_NOW]
+    assert any(a["kind"] == "argo-outofsync" for a in app.store.section("attention"))

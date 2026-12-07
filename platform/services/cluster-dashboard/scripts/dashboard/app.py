@@ -17,10 +17,28 @@ from dashboard import derive, litellm, prom, vllm
 from dashboard.approvals import Approvals
 from dashboard.config import Settings
 from dashboard.deps import Deps
+from dashboard.k8s import (
+    ApiError,
+    KubeClient,
+    WatchCache,
+    project_argo,
+    project_configmap,
+    project_cr,
+    project_event,
+    project_ingress,
+    project_karpenter,
+    project_node,
+    project_pod,
+)
 from dashboard.logs import FIRST_TAIL, LogBuffer
-from dashboard.k8s import (ApiError, KubeClient, WatchCache, project_argo, project_configmap, project_cr,
-                           project_event, project_ingress, project_karpenter, project_node, project_pod)
-from dashboard.models import SERVING_KINDS, endpoint_records, log_tail_targets, node_records, pod_records
+from dashboard.memory import Memory
+from dashboard.models import (
+    SERVING_KINDS,
+    endpoint_records,
+    log_tail_targets,
+    node_records,
+    pod_records,
+)
 from dashboard.snapshot import Store
 from dashboard.sources import PolledSource, Scheduler, SourceStatus, SourceUnavailable
 
@@ -79,6 +97,7 @@ class App:
         self.kube_error = kube_error or ("dependency missing: kubernetes" if kube is None else None)
         self.started = clock()
         self.store = Store(clock)
+        self.memory = Memory()           # what derive keeps between passes (derive thread only)
         self.dirty = threading.Event()
         self.stop = threading.Event()
         self._inputs: dict = {}
@@ -379,7 +398,8 @@ class App:
     # -- derive -----------------------------------------------------------------------
     def derive_once(self) -> None:
         self._derive_tick = self._clock()
-        sections, notes = derive.compute(self.view(), self.inputs(), self.s, self._yaml_load, now=self._derive_tick)
+        sections, notes = derive.compute(self.view(), self.inputs(), self.s, self._yaml_load, now=self._derive_tick,
+                                         memory=self.memory)
         if notes != self._logged_notes:      # once per change, not on every recompute
             if notes:
                 log.warning("derive.notes", extra={"notes": notes})
