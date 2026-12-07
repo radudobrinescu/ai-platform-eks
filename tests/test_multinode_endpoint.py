@@ -215,7 +215,9 @@ class TestIntegration:
         assert re.search(r"- group: kro\.run\n\s+kind: MultiNodeEndpoint", text)
 
     def test_the_dashboard_and_the_health_agent_know_it(self):
-        models = (ROOT / "platform/services/cluster-dashboard/scripts/dashboard/models.py").read_text(encoding="utf-8")
+        # The serving kinds live in endpoints.py (models.py re-exports them).
+        models = (ROOT / "platform/services/cluster-dashboard/scripts/dashboard/endpoints.py").read_text(
+            encoding="utf-8")
         assert '("multinodeendpoints", "multi-node")' in models
         watch = (ROOT / "platform/services/cluster-dashboard/scripts/pha/watch.py").read_text(encoding="utf-8")
         assert '("multinodeendpoints", "MultiNodeEndpoint", triggers.stuck_vllm)' in watch

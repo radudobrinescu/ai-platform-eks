@@ -30,7 +30,7 @@ from dashboard.k8s import (
     project_node,
     project_pod,
 )
-from dashboard.logs import FIRST_TAIL, LogBuffer
+from dashboard.log_tails import LogTails
 from dashboard.memory import Memory
 from dashboard.models import (
     SERVING_KINDS,
@@ -54,8 +54,6 @@ EVENT_RETENTION = 3600       # s
 EVENT_MAX = 500
 DERIVE_MIN_GAP = 1.0         # s between recomputes
 DERIVE_MAX_GAP = 5.0         # s; recompute anyway (source status ages)
-LOG_TAILS_PER_RUN = 3
-LOG_KEEP_SEC = 600           # s a pod's log buffer is kept after it stops being shown
 LATENCY_Q = "histogram_quantile(0.95, sum by (le,pool,role) (rate({}_bucket[5m])))"
 
 
@@ -105,9 +103,7 @@ class App:
         self._yaml_load = yaml_load
         self._derive_tick = clock()
         self._logged_notes: list[str] = []
-        self._log_turn = 0           # where the next log-tail run starts in the list of shown pods
-        self._log_buffers: dict[str, LogBuffer] = {}   # pod -> its log ring buffer (diagnostics source only)
-        self._log_seen: dict[str, float] = {}          # pod -> when it was last a log-tail target
+        self.log_tails = LogTails(lambda path, query: self.kube.get_text(path, query))
         self.caches = {name: WatchCache(name, path, proj, query=q, on_change=lambda _k: self.dirty.set(),
                                         retention_s=ret, max_items=mx, clock=clock)
                        for name, path, proj, q, ret, mx in cache_specs(settings)}
@@ -298,54 +294,16 @@ class App:
         self.set_input("approvals", (True, pending, heartbeat))
 
     def _run_log_tails(self):
-        """Log ring buffers (dashboard.logs) for the pods the deploy
-        diagnostics show while their model loads (models.log_tail_targets).
-        At most LOG_TAILS_PER_RUN pods are fetched per run, the shown pods
-        taking turns when there are more; each fetch appends to the pod's
-        buffer. A buffer is kept LOG_KEEP_SEC after its pod stops being shown
-        (its last lines, "ready"), and dropped when its log can no longer be read."""
+        """Log buffers (dashboard.log_tails) for the pods the deploy
+        diagnostics show while their model loads (models.log_tail_targets)."""
         raw = {p["metadata"]["name"]: p for p in self.caches["pods"].items()
                if p["metadata"].get("namespace") == "inference"}
         endpoints = endpoint_records({mode: self.caches[mode].items() for _p, mode in SERVING_KINDS})
         targets = log_tail_targets(endpoints, pod_records(list(raw.values()), [ep["name"] for ep in endpoints]),
                                    lambda name: (raw.get(name) or {}).get("status"))
-        start = self._log_turn % len(targets) if targets else 0
-        chosen = (targets[start:] + targets[:start])[:LOG_TAILS_PER_RUN]
-        self._log_turn = start + len(chosen)
-        now = self._clock()
-        for pod, _container in targets:
-            self._log_seen[pod] = now
-        fetched, no_log, errors = self._fetch_log_tails(chosen)
-        for pod in [p for p in self._log_buffers if p in no_log or p not in raw
-                    or now - self._log_seen.get(p, 0) > LOG_KEEP_SEC]:
-            self._log_buffers.pop(pod, None)
-            self._log_seen.pop(pod, None)
-        self.set_input("logs", {pod: buf.snapshot() for pod, buf in self._log_buffers.items()})
-        if errors and not fetched:
-            raise RuntimeError("; ".join(errors)[:300])
-        return ("some log tails failed: " + "; ".join(errors))[:300] if errors else None
-
-    def _fetch_log_tails(self, targets: list[tuple[str, str]]) -> tuple[set[str], set[str], list[str]]:
-        """Append each target's new log lines to its buffer. Returns (pods
-        fetched, pods that have no log to read, errors). One pod's failure
-        never stops the others."""
-        fetched, no_log, errors = set(), set(), []
-        for pod, container in targets:
-            buf = self._log_buffers.get(pod) or LogBuffer()
-            query = {"container": container, "timestamps": "true"}
-            query.update({"sinceTime": buf.since_time()} if buf.since_time() else {"tailLines": str(FIRST_TAIL)})
-            try:
-                buf.append(self.kube.get_text(f"/api/v1/namespaces/inference/pods/{pod}/log", query))
-                self._log_buffers[pod] = buf
-                fetched.add(pod)
-            except ApiError as e:
-                if e.status in (400, 404):       # container still waiting to start, or the pod is gone
-                    no_log.add(pod)
-                else:
-                    errors.append(f"{pod}: {e}")
-            except Exception as e:  # connection error or timeout for this pod; reported in the source status
-                errors.append(f"{pod}: {e}")
-        return fetched, no_log, errors
+        snapshots, detail = self.log_tails.run(targets, set(raw), self._clock())
+        self.set_input("logs", snapshots)
+        return detail
 
     # -- status and health -----------------------------------------------------------
     def kube_status(self) -> SourceStatus:
