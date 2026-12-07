@@ -4,7 +4,8 @@
 reference time (`_ref`). `new_sections()` moves every timestamp by the same
 amount so the scene happens "now": elapsed times in pills and ages stay as
 recorded. Also used to serve the page locally for visual checks
-(`python3 ui_fixture.py --serve 8765`).
+(`python3 ui_fixture.py --serve 8765`, `... --serve 8765 old`, or
+`... --serve 8765 snapshot.json` for a saved `{"sections": ...}` snapshot).
 """
 from __future__ import annotations
 
@@ -73,6 +74,11 @@ def old_sections() -> dict:
     return sec
 
 
+def _snapshot_file(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["sections"]
+
+
 def serve(port: int, which: str) -> None:  # pragma: no cover - manual visual check
     """Serve the page with the fixture at /api/v1/snapshot (no stream: the
     page falls back to polling)."""
@@ -102,7 +108,8 @@ def serve(port: int, which: str) -> None:  # pragma: no cover - manual visual ch
                     with open(p, "rb") as f:
                         return self._send(200, "font/woff2", f.read())
             if path == "/api/v1/snapshot":
-                sec = new_sections() if which == "new" else old_sections()
+                sec = (new_sections() if which == "new" else old_sections() if which == "old"
+                       else _snapshot_file(which))
                 return self._send(200, "application/json", json.dumps({"sections": sec}).encode())
             if path == "/api/v1/investigations":
                 return self._send(200, "application/json", b'{"items": []}')
