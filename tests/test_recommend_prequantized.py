@@ -24,6 +24,7 @@ import re
 import urllib.error
 
 import pytest
+import yaml
 
 from recommend_instance import catalog, cli, model as model_mod
 from recommend_instance.model import ModelSpec, checkpoint_quant_from_config
@@ -66,6 +67,10 @@ def new_model(monkeypatch, capsys):
         return code, out, err
 
     return run
+
+
+def _kind(out: str) -> str:
+    return yaml.safe_load(_manifest(out))["kind"]
 
 
 def _manifest(out: str) -> str:
@@ -156,7 +161,7 @@ class TestAPreQuantizedCheckpointIsSizedAsStored:
     def test_ergo_fits_one_8_gpu_node_without_any_flag(self, new_model):
         code, out, err = new_model([], ergo())
         assert code == 0, out + err
-        assert "No catalog instance fits" not in out
+        assert "Fits no node" not in out
         assert re.search(r"(p5e|p5en|p6-b300)\.48xlarge", out), out
         assert "gpuCount: 8" in out
 
@@ -179,15 +184,15 @@ class TestAPreQuantizedCheckpointIsSizedAsStored:
         huge = ergo()
         huge.checkpoint_bytes = 30_000 * 10 ** 9      # larger than any group of nodes
         code, out, _ = new_model([], huge)
-        assert "No catalog instance fits" in out
-        assert "--quant" not in out.split("No catalog instance fits", 1)[1]
+        assert "Fits no node" in out
+        assert "--quant" not in out.split("Fits no node", 1)[1]
 
     def test_a_group_of_nodes_offers_no_quantization_either(self, new_model):
         large = ergo()
         large.checkpoint_bytes = 3_000 * 10 ** 9      # larger than one node, not than a group
         code, out, err = new_model([], large)
         assert code == 0, out + err
-        assert "MULTI-NODE" in out and "--quant" not in out
+        assert _kind(out) == "MultiNodeEndpoint" and "--quant" not in out
 
     def test_an_unknown_format_needs_a_quant_flag(self, new_model):
         spec = llama()
@@ -221,7 +226,7 @@ class TestTheManifestCarriesWhatWasSized:
     def test_a_precision_vllm_cannot_make_when_loading_is_a_what_if(self, new_model, quant):
         code, out, err = new_model(["--quant", quant], llama())
         assert code == 0, out + err
-        assert "what-if" in out and "pre-quantized checkpoint" in out
+        assert "what-if" in out and "pre-quantized checkpoint" in " ".join(out.split())
 
     @pytest.mark.parametrize("quant", ["int4", "awq4", "gptq4", "nf4", "int8", "mxfp4"])
     def test_and_is_never_deployed(self, new_model, quant, monkeypatch):
@@ -241,6 +246,8 @@ class TestWhatWouldFit:
         # Too large for one node at bf16: a group of nodes is recommended, and
         # the single-node alternatives are listed next to it.
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=1100))
+        assert _kind(out) == "MultiNodeEndpoint"
+        _, out, _ = new_model(["--seq", "8192", "--verbose"], llama(params_b=1100))
         assert "MULTI-NODE" in out
         tail = out.split("Or on one node:", 1)[1]
         first = next(ln for ln in tail.splitlines() if "✓" in ln)
@@ -248,10 +255,11 @@ class TestWhatWouldFit:
 
     def test_int4_is_marked_as_needing_an_int4_checkpoint(self, new_model):
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=3000))
-        tail = out.split("Or on one node:", 1)[1] if "Or on one node:" in out else out.split("No catalog instance fits", 1)[1]
-        for line in tail.splitlines():
-            if "--quant int4" in line and "✓" in line:
-                assert "int4 checkpoint" in line, line
+        # The no-fit table, or the Cheaper line next to a group of nodes.
+        rows = [ln for ln in out.splitlines() if "--quant int4" in ln and "Re-run:" not in ln]
+        assert rows
+        for line in rows:
+            assert "int4 checkpoint" in line, line
 
     def test_the_rerun_line_only_names_a_flag_that_deploys(self, new_model):
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=3000))

@@ -251,6 +251,26 @@ def print_alternatives(shown: list[tuple[str, "Option", float, bool]], model: Mo
               f"and run new-model on it.")
 
 
+def int4_alternative(model: ModelSpec, best: "Option", args: argparse.Namespace,
+                     prices: dict[str, float | None] | None) -> "Option | None":
+    """The cheapest type an int4 checkpoint of the model fits, when it costs
+    less than `best`; None when the weights are already int4-class or int4
+    would not change the price, so no saving is claimed that does not exist."""
+    if args.quant not in ("bf16", "fp16", "fp32") or model.checkpoint_quant_method:
+        return None
+    v = estimate_vram(model, "int4", args.kv_quant, args.seq, args.batch, 1,
+                      avg_context_len=args.avg_context)
+    opts = find_options(
+        total_need_gb=v.total_gb, num_heads=model.num_heads, tp_pin=None,
+        require_in_cluster=args.in_cluster_only, safety_margin=args.safety_margin,
+        prices=prices or {}, max_price=1e12, model=model, weight_q="int4",
+        kv_q=args.kv_quant, users=1,
+    )
+    if not opts or opts[0].price_usd_h >= best.price_usd_h - 1e-6:
+        return None   # int4 lands on the same/pricier GPU — no real saving
+    return opts[0]
+
+
 def _int4_savings_hint(
     model: ModelSpec,
     best:  "Option",
@@ -262,22 +282,9 @@ def _int4_savings_hint(
     a concrete one-liner (instance + price + % saved). Returns None when the user
     is already on int4-class weights or int4 wouldn't change the instance — so we
     never claim savings that don't exist."""
-    if args.quant not in ("bf16", "fp16", "fp32") or model.checkpoint_quant_method:
+    alt = int4_alternative(model, best, args, prices)
+    if alt is None:
         return None
-    prices = prices or {}
-    v = estimate_vram(model, "int4", args.kv_quant, args.seq, args.batch, 1,
-                      avg_context_len=args.avg_context)
-    opts = find_options(
-        total_need_gb=v.total_gb, num_heads=model.num_heads, tp_pin=None,
-        require_in_cluster=args.in_cluster_only, safety_margin=args.safety_margin,
-        prices=prices, max_price=1e12, model=model, weight_q="int4",
-        kv_q=args.kv_quant, users=1,
-    )
-    if not opts:
-        return None
-    alt = opts[0]
-    if alt.price_usd_h >= best.price_usd_h - 1e-6:
-        return None   # int4 lands on the same/pricier GPU — no real saving
     save_pct = (best.price_usd_h - alt.price_usd_h) / best.price_usd_h * 100
     saved_mo = _fmt_monthly(best.price_usd_h - alt.price_usd_h)
     same_gpu = alt.instance.name == best.instance.name
@@ -321,6 +328,10 @@ def print_human(
     scaling:     list[ScalingRecommendation] | None = None,
     prices:      dict[str, float | None] | None = None,
 ) -> None:
+    if not getattr(args, "verbose", False):
+        from .render_summary import print_summary
+        print_summary(model, vram, opts, best, args, price_src, scaling, prices)
+        return
     C      = _palette(_should_use_colour(args))
 
     # -------- 1. Recommendation banner ----------------------------------- #
@@ -392,47 +403,10 @@ def print_human(
               f"{total:>6.2f} GB{C.RESET}")
 
     # -------- 5. Alternatives table -------------------------------------- #
-    # Dedupe: same GPU + strategy → only show cheapest variant.
-    def _dedupe_key(o: Option) -> tuple:
-        return (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.pp_degree)
-
-    seen_keys: set[tuple] = set()
-    deduped_opts: list[Option] = []
-    for o in opts:
-        k = _dedupe_key(o)
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
-        deduped_opts.append(o)
-
     # In fleet mode, skip the single-instance table (fleet alternatives
     # are shown below and the single-instance table sends mixed signals).
     if not is_fleet_mode:
-        within_budget = [o for o in deduped_opts if not o.over_price_ceiling
-                         and o.quant_warning is None]
-        over_budget   = [o for o in deduped_opts if o.over_price_ceiling
-                         or o.quant_warning is not None]
-
-        # In default (non-verbose) mode, hide options that are more expensive
-        # but no faster than a cheaper option — they only add VRAM headroom,
-        # which isn't useful unless you need it (higher concurrency / longer
-        # context). The user can see them with --verbose.
-        if not args.verbose and best is not None:
-            useful: list[Option] = []
-            best_tok_s_so_far = 0.0
-            for o in within_budget:
-                o_tok_s = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
-                if o_tok_s > best_tok_s_so_far or o is best:
-                    useful.append(o)
-                    best_tok_s_so_far = max(best_tok_s_so_far, o_tok_s)
-            within_budget = useful
-
-        # Default: show top 4. With --verbose, show the full table.
-        display_limit = args.limit if args.verbose else min(4, args.limit)
-
-        rows = [(o, False) for o in within_budget[:display_limit]]
-        if args.verbose:
-            rows += [(o, True) for o in over_budget[:display_limit - len(rows)]]
+        rows = table_options(opts, best, args, verbose=args.verbose)
         # A table only with an alternative: one row would repeat the
         # recommendation (e.g. the region offers one fitting type).
         if any(o is not best for o, _ in rows):
@@ -465,6 +439,38 @@ def print_human(
     # -------- 8. Footnotes (one line) ------------------------------------ #
     print(f"\n{C.DIM}Throughput estimates ±{SPEED_UNCERTAINTY:.0%} — validate with `vllm bench serve`. "
           f"Monthly = hourly × 730h. Prices: {price_src}{C.RESET}")
+
+
+def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
+                  verbose: bool) -> list[tuple[Option, bool]]:
+    """The options a table lists, as (option, over the price ceiling or with a
+    quant warning). One per GPU type and layout (the cheapest). Without
+    --verbose: at most four, and none that costs more than a cheaper one but
+    is no faster (only more memory headroom); over-ceiling ones only when a
+    --max-price is set, flagged."""
+    seen: set[tuple] = set()
+    deduped: list[Option] = []
+    for o in opts:
+        k = (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.dp_degree, o.pp_degree)
+        if k not in seen:
+            seen.add(k)
+            deduped.append(o)
+    within = [o for o in deduped if not o.over_price_ceiling and o.quant_warning is None]
+    over = [o for o in deduped if o.over_price_ceiling or o.quant_warning is not None]
+    if not verbose:
+        useful: list[Option] = []
+        fastest = 0.0
+        for o in within:
+            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
+            if speed > fastest or o is best:
+                useful.append(o)
+                fastest = max(fastest, speed)
+        within = useful
+    limit = args.limit if verbose else min(4, args.limit)
+    rows = [(o, False) for o in within[:limit]]
+    if verbose or not math.isinf(getattr(args, "max_price", math.inf)):
+        rows += [(o, True) for o in over[:max(0, limit - len(rows))]]
+    return rows
 
 
 def _price_words(src: str) -> str:
@@ -813,6 +819,24 @@ def llmd_replicas(min_replicas: int, profile: str) -> int:
     return max(2, math.ceil(min_replicas * ROUTING_EFFICIENCY.get(profile, 0.85)))
 
 
+def llmd_replica_range(args, scaling) -> tuple[int, int]:
+    """(minReplicas, maxReplicas) of an LLMDEndpoint: the peak sized for the
+    target load (with the routing efficiency), the floor 1 or --min-replicas."""
+    base = scaling[0].replicas if scaling else 1
+    peak = llmd_replicas(base, pick_routing_profile(args)) if scaling else max(2, base)
+    floor = getattr(args, "min_replicas", None)
+    floor = 1 if floor is None else floor
+    return floor, max(peak, floor, 1)
+
+
+def disagg_maxima(args, scaling) -> tuple[int, int]:
+    """(prefillMaxReplicas, decodeMaxReplicas) of an LLMDDisaggEndpoint: decode
+    holds the sessions, so it gets about two thirds."""
+    total = llmd_replicas(scaling[0].replicas, pick_routing_profile(args)) if scaling else 3
+    decode_max = max(1, math.ceil(total * 0.66))
+    return max(1, total - decode_max), decode_max
+
+
 # Long prompts make prefill (compute-bound) contend with decode (bandwidth-bound)
 # on the same replicas, hurting TTFT. Prefill/decode disaggregation splits them
 # into separate pools. We recommend it above this typical-context threshold.
@@ -1129,9 +1153,7 @@ def build_endpoint_yaml(
         # gets the majority (~1/3 prefill : 2/3 decode); min stays 1 (elastic;
         # scale to zero exists on LLMDEndpoint only).
         profile = pick_routing_profile(args)
-        total = llmd_replicas(min_replicas, profile) if scaling else 3
-        decode_max = max(1, math.ceil(total * 0.66))
-        prefill_max = max(1, total - decode_max)
+        prefill_max, decode_max = disagg_maxima(args, scaling)
         lines.append("  prefillMinReplicas: 1")
         lines.append(f"  prefillMaxReplicas: {prefill_max}")
         lines.append("  prefillTargetQueueDepth: 20   # scale prefill on vLLM queue depth (compute-bound)")
@@ -1155,10 +1177,7 @@ def build_endpoint_yaml(
         # warm baseline, or --min-replicas 0 to scale to zero when idle).
         # targetInflight is the per-replica scale target (the RGD default).
         profile = pick_routing_profile(args)
-        peak = llmd_replicas(min_replicas, profile) if scaling else max(2, min_replicas)
-        floor = getattr(args, "min_replicas", None)
-        floor = 1 if floor is None else floor
-        peak = max(peak, floor, 1)
+        floor, peak = llmd_replica_range(args, scaling)
         if floor == 0:
             lines.append("  minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start")
             streamed = bool(getattr(args, "stream_from_cache", False))

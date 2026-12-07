@@ -187,7 +187,7 @@ class TestNewModel:
     def test_a_large_model_that_is_not_cached_gets_the_command_to_cache_it(self, new_model):
         _, out, _ = new_model([], big(), cached=False)
         assert "streamFromCache" not in _manifest(out)["spec"]
-        assert "./platformctl cache-model org/big" in out
+        assert "./platformctl cache-model org/big" in " ".join(out.split())
 
     def test_a_small_model_that_is_not_cached_gets_no_advice(self, new_model):
         _, out, _ = new_model([], small(), cached=False)

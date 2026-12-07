@@ -247,6 +247,21 @@ def _encoder_model(architecture: str) -> str:
     return ""
 
 
+def _no_fit_on_pinned(args, inst, vram, opts, model, prices) -> str:
+    """Why the model does not fit the --instance-type, and the ways to fit."""
+    if opts:
+        where = f"drop --instance-type (the cheapest type that fits: {opts[0].instance.name}, " \
+                f"${opts[0].price_usd_h:,.2f}/hr)"
+    else:
+        group = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin)
+        where = (f"drop --instance-type (it fits {group[0].nodes}× {group[0].instance.name}, "
+                 f"${group[0].price_usd_h:,.2f}/hr)" if group else "drop --instance-type")
+    return (f"error: {args.model} does not fit on {args.instance_type}: it needs ~{vram.total_gb:,.0f} GiB of GPU "
+            f"memory ({vram.weights_gb:,.0f} GiB of {args.quant} weights, sized for {args.seq:,} tokens), and "
+            f"{args.instance_type} has {inst.total_vram_gb:,} GiB ({inst.num_gpus}× {inst.gpu}).\n"
+            f"  To fit: {where}; a larger type; a smaller --quant or checkpoint; or a shorter --seq.")
+
+
 def _cheapest_usable(opts: list, floor: float):
     """The cheapest option whose users get at least `floor` tok/s each, unless
     it costs more than MAX_FLOOR_PREMIUM times the cheapest that fits: then the
@@ -260,7 +275,7 @@ def _cheapest_usable(opts: list, floor: float):
     return opts[0]
 
 
-def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
+def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str = "") -> int:
     """Recommend (and with --deploy, commit) a MultiNodeEndpoint."""
     problem = multinode.check_request(args)
     if problem:
@@ -290,7 +305,7 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool) -> int:
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
             "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
     else:
-        multinode.print_recommendation(model, vram, opt, args, forced, prices)
+        multinode.print_recommendation(model, vram, opt, args, forced, prices, price_src)
     if args.deploy:
         from .gitops import deploy_model
         name, path, body, msg = multinode.build_yaml(model, vram, opt, args)
@@ -517,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
     vram = _speculative_decision(recipe, vram, args)
     args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
     if args.nodes is not None:
-        return _serve_multinode(model, vram, args, prices, forced=True)
+        return _serve_multinode(model, vram, args, prices, forced=True, price_src=price_src)
     opts  = find_options(
         total_need_gb=vram.total_gb,
         num_heads=model.num_heads,
@@ -551,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:
         if multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin):
-            return _serve_multinode(model, vram, args, prices, forced=False)
+            return _serve_multinode(model, vram, args, prices, forced=False, price_src=price_src)
 
     # --instance-type: pin the exact type. Resolve it against the *fitting* set
     # (find_options already dropped every instance the model can't fit — per-GPU
@@ -586,14 +601,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"memory while loading) and {args.instance_type} has {inst.mem_gb} GiB. Use a larger size of the "
                 f"same family, or drop --instance-type.")
         if pinned is None:
-            sys.exit(
-                f"error: {args.model} does not fit on {args.instance_type} "
-                f"({inst.num_gpus}\u00d7{inst.gpu}, {inst.total_vram_gb} GiB total VRAM) at "
-                f"--seq {args.seq} --quant {args.quant}: it needs ~{vram.total_gb:.0f} GiB "
-                f"(weights {vram.weights_gb:.0f} GiB + KV/activations). Use a larger instance "
-                f"type, lower --seq, use a smaller precision or a quantized checkpoint, or drop "
-                f"--instance-type to let "
-                f"the recommender pick a fitting one.")
+            sys.exit(_no_fit_on_pinned(args, inst, vram, opts, model, prices))
         best = pinned
 
     # Auto-fleet decision: can the best instance handle all requested users

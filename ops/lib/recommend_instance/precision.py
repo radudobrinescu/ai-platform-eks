@@ -58,9 +58,11 @@ def is_stored_format(model: ModelSpec, weight_q: str) -> bool:
     return weight_q in UNQUANTIZED
 
 
-def deploy_problem(model: ModelSpec, weight_q: str, kv_q: str) -> str | None:
+def deploy_problem(model: ModelSpec, weight_q: str, kv_q: str, short: bool = False) -> str | None:
     """Why a manifest sized for (weight_q, kv_q) would not match what vLLM
-    loads; None when it does."""
+    loads; None when it does. `short`: one line, for the default output."""
+    if short:
+        return _deploy_problem_short(model, weight_q, kv_q)
     if not is_stored_format(model, weight_q) and weight_q not in LOAD_TIME_WEIGHTS:
         return (f"--quant {weight_q} is a what-if for {model.model_id}: vLLM cannot quantize this "
                 f"unquantized checkpoint to {weight_q} while loading, so the node sized for it would run "
@@ -72,6 +74,17 @@ def deploy_problem(model: ModelSpec, weight_q: str, kv_q: str) -> str | None:
                 f"as needed. Drop --quant to size it as served.")
     if kv_q not in KV_CACHE_FLAGS:
         return (f"--kv-quant {kv_q} is a what-if: vLLM has no {kv_q} KV cache. Use --kv-quant fp8 or fp16.")
+    return None
+
+
+def _deploy_problem_short(model: ModelSpec, weight_q: str, kv_q: str) -> str | None:
+    if not is_stored_format(model, weight_q) and weight_q not in LOAD_TIME_WEIGHTS:
+        return (f"--quant {weight_q} is a what-if: vLLM cannot make {weight_q} from this checkpoint while loading. "
+                f"Use a pre-quantized checkpoint in {weight_q}, or --quant fp8.")
+    if weight_q == "fp32" and not model.checkpoint_quant_method:
+        return "--quant fp32 is a what-if: vLLM serves the checkpoint as stored (usually bf16). Drop --quant."
+    if kv_q not in KV_CACHE_FLAGS:
+        return f"--kv-quant {kv_q} is a what-if: vLLM has no {kv_q} KV cache. Use --kv-quant fp8 or fp16."
     return None
 
 

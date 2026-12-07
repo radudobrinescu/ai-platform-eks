@@ -199,10 +199,13 @@ def users_at_once(opt: Option, vram: VramEstimate, safety_margin: float, floor: 
     at most what vLLM runs together (_max_concurrency_for_option: the
     running-sequence limit of every engine, or what the KV cache holds); more
     wait in the queue. No utilization headroom: this is what it can do."""
-    def speed(n: int) -> float:
-        return per_user_tok_s(opt.single_stream_tok_s, n, opt.step or opt.moe)
+    cap = _max_concurrency_for_option(opt, vram, safety_margin)
+    return users_for(lambda n: per_user_tok_s(opt.single_stream_tok_s, n, opt.step or opt.moe), cap, floor)
 
-    cap = max(1, _max_concurrency_for_option(opt, vram, safety_margin))
+
+def users_for(speed, cap: int, floor: float) -> UsersAtOnce:
+    """users_at_once for a speed curve `speed(users)` and at most `cap` at once."""
+    cap = max(1, cap)
     one = speed(1)
     if floor <= 0 or speed(cap) >= floor:
         return UsersAtOnce(cap, speed(cap), one, True)

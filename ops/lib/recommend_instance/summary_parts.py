@@ -1,0 +1,154 @@
+"""Pieces of new-model's default output, shared by every path (one node, a
+fleet, several nodes, Amazon Bedrock).
+
+The shape is always the same:
+
+    <model> · <params> · <precision> · <window>
+
+    → <what is deployed> · <GPUs> · <layout> · <price>
+        Speed    ...
+        Context  ...
+        Serving  ...
+        Weights  ...
+        ⚠ only what the operator must act on or know before deploying
+
+      Also fits ...        (other types the model fits on, when there are any)
+
+    Cheaper: ...           (only with a concrete cheaper option)
+
+    <manifest path>
+      │ <the manifest>
+
+    Deploy: ./platformctl new-model ... --deploy   (details: --verbose)
+"""
+
+from __future__ import annotations
+
+import re
+import textwrap
+
+from .throughput import SPEED_UNCERTAINTY
+
+WIDTH = 100
+LABEL = 9                      # "Context  "
+INDENT = 4
+HOURS_PER_MONTH = 730
+
+
+def short_count(n: float) -> str:
+    """1.11T, 684B, 30.5B, 8.19B, 56B: three significant digits."""
+    for size, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if n >= size:
+            return f"{n / size:.3g}{unit}"
+    return f"{n:,.0f}"
+
+
+def window_text(tokens: int) -> str:
+    """1,048,576 -> 1M; 131,072 -> 131,072."""
+    if tokens >= 2 ** 20 and tokens % 2 ** 20 == 0:
+        return f"{tokens // 2 ** 20}M"
+    return f"{tokens:,}"
+
+
+def gpu_label(inst) -> str:
+    """"H200 141 GB", "L40S 48 GB": the catalog's name with the memory per GPU."""
+    name = re.sub(r"(\d+)GB$", r"\1 GB", inst.gpu)
+    return name if name.endswith(" GB") else f"{name} {inst.vram_gb} GB"
+
+
+def gpus_text(inst, count: int) -> str:
+    return f"{count}× {gpu_label(inst)}"
+
+
+def money(usd_h: float) -> str:
+    return f"${usd_h:,.2f}/hr"
+
+
+def monthly(usd_h: float) -> str:
+    return f"~${usd_h * HOURS_PER_MONTH:,.0f}/mo"
+
+
+def price_origin(price_src: str, region: str) -> str:
+    """Where the price comes from, in a few words."""
+    if price_src.startswith(("cache (", "AWS Pricing API (")):
+        return f"on demand in {region}"
+    m = re.search(r"static catalog \((\S+?)[,)]", price_src)
+    return f"{m.group(1)} list price" if m else price_src
+
+
+def band() -> str:
+    return f"estimated, ±{SPEED_UNCERTAINTY:.0%}"
+
+
+def headline(model, quant: str) -> str:
+    """The model in one line: its id, size, precision and context window."""
+    size = f"{short_count(model.params)} params"
+    tags = []
+    if any("multi-modal" in w for w in model.warnings):
+        tags.append("multi-modal")
+    if model.is_moe:
+        active = model.active_params or (model.params * model.active_experts / model.num_experts
+                                         if model.num_experts else 0)
+        tags.append(f"MoE, {short_count(active)} active" if active else "MoE")
+    if tags:
+        size += f" ({', '.join(tags)})"
+    return f"{model.model_id} · {size} · {quant} · {window_text(model.max_position)}-token window"
+
+
+def detail(label: str, text: str, C: type) -> list[str]:
+    """One row under the pick, wrapped with the continuation under the text."""
+    lead = " " * INDENT + f"{C.BOLD}{label:<{LABEL}}{C.RESET}"
+    wrapped = textwrap.wrap(text, width=WIDTH - INDENT - LABEL, break_on_hyphens=False) or [""]
+    return [lead + wrapped[0]] + [" " * (INDENT + LABEL) + w for w in wrapped[1:]]
+
+
+def warning_lines(warnings: list[str], C: type) -> list[str]:
+    out: list[str] = []
+    for text in dict.fromkeys(w for w in warnings if w):        # each once, in order
+        wrapped = textwrap.wrap(text, width=WIDTH - INDENT - 2, break_on_hyphens=False) or [""]
+        out.append(" " * INDENT + f"{C.YELLOW}⚠ {wrapped[0]}{C.RESET}")
+        out += [" " * (INDENT + 2) + f"{C.YELLOW}{w}{C.RESET}" for w in wrapped[1:]]
+    return out
+
+
+def table(header: tuple[str, ...], rows: list[tuple[str, ...]], right: set[int], C: type) -> list[str]:
+    """A small aligned table; the last column (a note) is not padded."""
+    cols = len(header)
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(cols - 1)]
+
+    def line(r: tuple[str, ...]) -> str:
+        cells = [r[i].rjust(widths[i]) if i in right else r[i].ljust(widths[i]) for i in range(cols - 1)]
+        return ("  " + "  ".join(cells) + ("  " + r[-1] if r[-1] else "")).rstrip()
+
+    return [f"{C.DIM}{line(header)}{C.RESET}"] + [line(r) for r in rows]
+
+
+def manifest_lines(path: str, body: str, C: type) -> list[str]:
+    return [f"{C.BOLD}{path}{C.RESET}"] + [f"  {C.DIM}│{C.RESET} {ln}" for ln in body.rstrip().splitlines()]
+
+
+def deploy_line(command: str, C: type) -> str:
+    return f"{C.BOLD}Deploy:{C.RESET} {C.CYAN}./platformctl new-model {command} --deploy{C.RESET}   " \
+           f"{C.DIM}(details: --verbose){C.RESET}"
+
+
+def recipe_words(recipe, model_id: str) -> str:
+    """"Ergo's recipe": the recipe a model is served with, in words."""
+    return f"{model_id.split('/')[-1]}'s recipe" if recipe is not None else ""
+
+
+def speculative_words(recipe) -> str:
+    from .speculative import SPECULATIVE_FLAG, draft_model
+    import json
+    if recipe is None or SPECULATIVE_FLAG not in getattr(recipe, "speculative", ()):
+        return "speculative decoding"
+    draft = draft_model(recipe.speculative)
+    if draft:
+        return f"speculative decoding with {draft}"
+    method = json.loads(recipe.speculative[recipe.speculative.index(SPECULATIVE_FLAG) + 1]).get("method", "")
+    return f"speculative decoding ({method})" if method else "speculative decoding"
+
+
+def print_lines(lines: list[str]) -> None:
+    for ln in lines:
+        print(ln)

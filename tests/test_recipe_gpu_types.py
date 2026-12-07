@@ -154,7 +154,7 @@ class TestNewModel:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         # One type: the recipe's flags depend on it (H200: Marlin; B300: DeepGEMM).
-        best = re.search(r"(FITS[^:]*|✓[^:]*): (\S+)", out).group(2)
+        best = re.search(r"^→ (\S+)", out, flags=re.M).group(1)
         assert spec["gpuNames"] == [gpu_name(next(i.gpu for i in catalog.INSTANCES if i.name == best))] == ["h200"]
         assert "instanceType" not in spec, "Karpenter still chooses the instance"
 

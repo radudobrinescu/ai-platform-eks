@@ -17,13 +17,14 @@ OREGON = frozenset(i.name for i in catalog.INSTANCES if i.name != "p6-b200.48xla
 
 
 def _table(out: str) -> list[str]:
+    """The pick, then the types under "Also fits", cheapest first."""
     lines = out.splitlines()
-    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("INSTANCE"))
-    rows = []
-    for ln in lines[start + 2:]:
+    rows = [next(ln.split()[1] for ln in lines if ln.startswith("→"))]
+    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("Also fits"))
+    for ln in lines[start + 1:]:
         if not ln.strip():
             break
-        rows.append(ln.split()[1] if ln.lstrip().startswith("→") else ln.split()[0])
+        rows.append(ln.split()[0])
     return rows
 
 
@@ -36,7 +37,7 @@ def test_without_max_price_every_fitting_type_is_listed(new_model):  # noqa: F81
 
 def test_max_price_still_flags_what_is_above_it(new_model):  # noqa: F811
     code, out, _ = new_model(["--max-price", "20"], ergo(), OREGON)
-    assert code == 0 and "exceeds --max-price $20.00/hr" in out
+    assert code == 0 and "exceeds --max-price $20.00/hr" in " ".join(out.split())
     assert "the default" not in out
 
 

@@ -213,11 +213,16 @@ _AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else t
 
 
 def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
-                         args: argparse.Namespace, forced: bool, prices: dict | None = None) -> None:
+                         args: argparse.Namespace, forced: bool, prices: dict | None = None,
+                         price_src: str = "") -> None:
     from .render import _deploy_command, print_alternatives, single_node_alternatives
     from .ux import _fmt_monthly, _palette, _should_use_colour
     from .decision import WIDTH, _row, bullets
-    from .throughput import per_user_tok_s, step_profile
+    from .throughput import per_user_tok_s
+    if not getattr(args, "verbose", False):
+        from .multinode_summary import print_summary
+        print_summary(model, vram, opt, args, forced, prices, price_src)
+        return
     C = _palette(_should_use_colour(args))
     inst = opt.instance
     why = "as asked with --nodes" if forced else "no single node holds it"
@@ -227,9 +232,7 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}MULTI-NODE{C.RESET}{C.BOLD}: {opt.nodes}× {inst.name}{C.RESET} — "
           f"one copy of the model across {opt.nodes} nodes ({why}), {opt.total_gpus}× NVIDIA {inst.gpu}")
     print(ruler)
-    step = step_profile(inst, model, args.quant, args.kv_quant, tp=inst.num_gpus, pp=opt.nodes,
-                        context=args.avg_context or 1024,
-                        expert_parallel=bool(recipe and recipe.expert_parallel))
+    step = group_step(opt, model, args)
     speed = per_user_tok_s(0.0, max(1, getattr(args, "users", 1)), step)
     users = max(1, getattr(args, "users", 1))
     rows = _row("Cost", f"${opt.price_usd_h:,.2f}/hr for the {opt.nodes} nodes · "
@@ -293,3 +296,17 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     print(f"\n{C.BOLD}Deploy it:{C.RESET}  "
           f"{C.CYAN}./platformctl new-model {_deploy_command(args, model.model_id)} --deploy{C.RESET}")
     print(f"  {C.DIM}Remove it later:  ./platformctl new-model --undeploy {name}{C.RESET}")
+
+
+def group_step(opt: MultiNodeOption, model: ModelSpec, args: argparse.Namespace):
+    """The group's decode step (throughput.StepProfile) on its deployed layout."""
+    from dataclasses import replace
+
+    from .throughput import step_profile
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    lay = deployed(opt, model, args)
+    step = step_profile(opt.instance, model, args.quant, lay.kv_quant, tp=lay.tp, pp=lay.pp,
+                        context=getattr(args, "avg_context", None) or 1024,
+                        expert_parallel=bool(recipe and recipe.expert_parallel),
+                        input_tokens=getattr(args, "input_tokens", 0), output_tokens=getattr(args, "output_tokens", 0))
+    return replace(step, max_seqs=lay.max_seqs)
