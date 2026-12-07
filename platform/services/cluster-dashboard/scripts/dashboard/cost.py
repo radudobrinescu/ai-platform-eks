@@ -124,8 +124,11 @@ def compute_cost(nodes: list[dict], region: str, prices: dict[str, float], live:
         hourly += rate
         if n["gpu"] > 0:
             gpu_hourly += rate
-    # No nodes: the node list has not loaded yet (a cluster always has some).
-    known = bool(nodes)
+    # Unknown, not $0.00: no nodes (the list has not loaded yet; a cluster
+    # always has some), or no node priced yet (the live prices arrive a few
+    # seconds after a start). With some priced, they add up and `unpriced`
+    # counts the rest.
+    known = unpriced < len(nodes)
     return {
         "hourly": round(hourly, 4) if known else None,
         "monthly": round(hourly * HOURS_PER_MONTH, 2) if known else None,

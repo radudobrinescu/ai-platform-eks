@@ -34,7 +34,7 @@ def test_unknown_instance_is_counted_not_guessed():
     nodes = [_node("x9.huge")]
     out = _cost(nodes)
     assert nodes[0]["hourly"] is None                # unknown, not free
-    assert (out["unpriced"], out["hourly"]) == (1, 0.0)
+    assert (out["unpriced"], out["hourly"]) == (1, None)   # its only node unpriced: the total is unknown
 
 
 def test_price_configmap_adds_regions():
@@ -313,6 +313,10 @@ def test_before_the_node_list_has_loaded_the_cost_is_unknown_not_zero():
     yet and the top bar read "$0.00/hr nodes" until the next pass."""
     out = cost.compute_cost([], "us-west-2", {"m6g.large": 0.077}, False)
     assert (out["hourly"], out["monthly"], out["gpuHourly"], out["platformHourly"]) == (None, None, None, None)
+    # Then (live on bench): 7 nodes listed, the live prices not in yet.
+    nodes = [_node("g7.2xlarge", gpu=1, region="us-west-2"), _node("c5d.large", "spot", region="us-west-2")]
+    out = cost.compute_cost(nodes, "us-west-2", {}, False)
+    assert out["hourly"] is None and out["unpriced"] == 2
 
 
 def test_a_node_without_a_price_is_unknown_and_so_is_a_model_on_it():
