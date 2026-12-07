@@ -42,6 +42,9 @@ def _bedrock_hourly(models: list[dict], inputs: dict) -> float | None:
     return round(sum(md["costHr"] or 0 for md in models if md["tier"] == "bedrock"), 4)
 
 
+# In the view: whether every Kubernetes list has loaded (app.view sets it).
+SYNCED_KEY = "_synced"
+
 def _loading_pods(ctx: Context) -> set[str]:
     return {p["metadata"]["name"] for p in ctx.pods
             if loading.is_loading(p, ctx.now, ctx.budgets.get(ctx.owner.get(p["metadata"]["name"], ""),
@@ -59,7 +62,7 @@ def _feed(view: dict, ctx: Context, memory: Memory, loading_pods: set[str], mode
         if item:
             memory.activity.add(item, key=("event", meta.get("namespace"), meta.get("name") or io.get("name"),
                                            e.get("reason")))
-    memory.activity.observe(ctx.now, models, ctx.nodes, ctx.argocd, claims)
+    memory.activity.observe(ctx.now, models, ctx.nodes, ctx.argocd, claims, synced=view.get(SYNCED_KEY, True))
     return memory.activity.items(ctx.now)
 
 

@@ -65,8 +65,13 @@ class Activity:
         return [dict(v) for _k, v in kept]
 
     def observe(self, now: float, models: list[dict], nodes: list[dict], argocd: list[dict],
-                claims: list[dict]) -> None:
-        """Record what changed since the last pass (nothing on the first)."""
+                claims: list[dict], synced: bool = True) -> None:
+        """Record what changed since the last pass (nothing on the first).
+        A pass made before the Kubernetes lists have loaded (`synced` False)
+        sees an empty cluster: it is not kept as the baseline, or the next pass
+        would report everything that already exists as new."""
+        if not synced:
+            return
         seen = {"model": {m["name"]: m for m in models}, "node": {n["name"]: n for n in nodes},
                 "argo": {a["name"]: a for a in argocd}, "claim": {c["name"]: c for c in claims}}
         if self._seen is not None:

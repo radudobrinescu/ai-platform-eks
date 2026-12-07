@@ -141,7 +141,9 @@ class App:
             return dict(self._inputs)
 
     def view(self) -> dict:
-        return {name: c.items() for name, c in self.caches.items()}
+        """Every cache's items, and SYNCED_KEY: whether every list has loaded."""
+        return {**{name: c.items() for name, c in self.caches.items()},
+                derive.SYNCED_KEY: all(getattr(c, "synced", True) for c in self.caches.values())}
 
     # -- polled sources -----------------------------------------------------------
     def _connector(self, dbname: str):
