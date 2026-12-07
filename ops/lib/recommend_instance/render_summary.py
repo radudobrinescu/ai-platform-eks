@@ -97,22 +97,22 @@ def speed_text(o: Option, vram, args, kind: str, scaling) -> str:
     if scaling and args.target_users:
         n, what = serving_replicas(kind, args, scaling)
         load = math.ceil(args.target_users / n)
-        over = f"; past {u.users:,} per replica the rest wait" if u.at_cap and load > u.users else ""
-        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} users over {n} {what}{over}"
+        over = f"; past {u.users:,} concurrent per replica the rest queue" if u.at_cap and load > u.users else ""
+        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users over {n} {what}{over}"
         return users_words(u, _floor(args), [fleet], capacity=False)
-    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} users"] if 1 < args.users != u.users else []
+    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if 1 < args.users != u.users else []
     return users_words(u, _floor(args), asked)
 
 
 def users_words(u, floor: float, extra: list[str], capacity: bool = True) -> str:
-    """"~89 tok/s for one user · ~24 tok/s each at 64 users, the most it runs
-    at once (estimated, ±35%)": one user, `extra`, then (with `capacity`) the
-    most users at once."""
+    """"~89 tok/s for one user · ~24 tok/s each at 64 concurrent users (max;
+    more queue) (estimated, ±35%)": one user, `extra`, then (with `capacity`)
+    the most concurrent users."""
     parts = [f"~{u.one_user:.0f} tok/s for one user", *extra]
     if capacity and u.at_cap and u.users > 1:
-        parts.append(f"~{u.speed:.0f} tok/s each at {u.users:,} users, the most it runs at once")
+        parts.append(f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (max; more queue)")
     elif capacity and u.users > 1:
-        parts.append(f"{floor:.0f} tok/s or more each for up to {u.users:,} users")
+        parts.append(f"{floor:.0f} tok/s or more each for up to {u.users:,} concurrent users")
     elif capacity and u.one_user < floor:
         parts.append(f"below a usable {floor:.0f} tok/s")
     return " · ".join(parts) + f" ({sp.band()})"
