@@ -61,11 +61,13 @@ tracing apply uniformly - including the optional **llm-d** scale tier
 
 ### Custom Dashboard
 
-![Cluster dashboard, Infrastructure view - GPU nodes with their slots and the models on them, platform nodes, node pools](docs/img/cluster-dashboard.png)
+![Cluster dashboard, Infrastructure view - what needs attention, GPU nodes with their GPU, CPU and memory use and the model on each (a multi-node model's nodes grouped), platform nodes](docs/img/cluster-dashboard.png)
 
 A live console with six views (Overview, Models, Teams, Cost, Infrastructure, Health).
 It updates as the cluster changes and shows the state of each data source it reads, so
-a missing number is never mistaken for a zero.
+a missing number is never mistaken for a zero. It tells alerts (something a person
+should look at) from states in progress (a model loading, a node joining, Karpenter
+waiting for capacity), and shows whether the Health Agent is on.
 
 ## Prerequisites
 

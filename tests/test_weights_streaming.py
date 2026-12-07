@@ -257,3 +257,11 @@ class TestEngineStartTimeout:
         m = _manifest(new_model(["--tier", "llm-d"], big(), cached=True)[1])
         assert m["kind"] == "LLMDEndpoint"
         assert m["spec"]["extraEnv"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
+
+    @pytest.mark.parametrize("tier, kind", [("llm-d", "LLMDEndpoint"), ("llm-d-disagg", "LLMDDisaggEndpoint")])
+    def test_every_streamed_kind_gets_the_streamer_settings(self, new_model, tier, kind):
+        # All four serving kinds have extraEnv; the disaggregated one was left
+        # out of the tuning in the belief that it had none.
+        m = _manifest(new_model(["--tier", tier], big(), cached=True)[1])
+        assert m["kind"] == kind
+        assert m["spec"]["extraEnv"]["RUNAI_STREAMER_OBJ_CONCURRENCY"] == str(cache.STREAMER_CLIENTS)

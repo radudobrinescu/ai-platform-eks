@@ -25,7 +25,7 @@ def _check(tmp_path, env, prefix="ai-platform"):
     (vars_dir / f"{env}.tfvars").write_text(f'shared_config = {{\n  resources_prefix = "{prefix}"\n}}\n')
     with open(os.path.join(ROOT, "platformctl"), encoding="utf-8") as fh:
         text = fh.read()
-    helpers = "\n".join(l for l in text.splitlines() if l.startswith(("tfvar_prefix()", "cluster_of()")))
+    helpers = "\n".join(line for line in text.splitlines() if line.startswith(("tfvar_prefix()", "cluster_of()")))
     script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\ndie(){{ echo "DIE $*"; exit 1; }}\n{helpers}\n'
               + _functions("check_env_name_length") + f'check_env_name_length "{env}"\necho ok\n')
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)

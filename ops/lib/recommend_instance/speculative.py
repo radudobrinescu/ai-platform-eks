@@ -66,12 +66,10 @@ def is_measured(recipe) -> bool:
     return bool(getattr(recipe, "spec_accepted", 0.0) or draft_model(recipe.speculative) in ACCEPTED_MEASURED)
 
 
-def enabled(recipe, mode: str, users: int) -> bool:
+def enabled(recipe, mode: str) -> bool:
     """Whether the recipe's speculative decoding is a candidate (sized for; the
-    options then keep it only where it pays, see pays)."""
-    if recipe is None or not getattr(recipe, "speculative", ()) or mode == "off":
-        return False
-    return True
+    options then keep it only where it pays at the expected load, see pays)."""
+    return recipe is not None and bool(getattr(recipe, "speculative", ())) and mode != "off"
 
 
 def pays(mode: str, with_spec: float, without: float) -> bool:

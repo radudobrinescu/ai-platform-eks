@@ -349,7 +349,7 @@ def _speculative_decision(recipe, vram, args):
     """Sets args.speculative_on and args.speculative_note; returns the GPU
     memory estimate with the draft's weights when it is used."""
     mode = getattr(args, "speculative", "auto")
-    args.speculative_on = speculative.enabled(recipe, mode, args.users)
+    args.speculative_on = speculative.enabled(recipe, mode)
     args.speculative_note = speculative.note(mode, args.users, args.speculative_on, recipe) \
         if recipe is not None and recipe.speculative else ""
     if not args.speculative_on:

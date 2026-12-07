@@ -33,9 +33,12 @@ from .vram import VramEstimate, estimate_vram
 # --------------------------------------------------------------------------- #
 
 def _fmt_params(p: int) -> str:
-    if p >= 1e12: return f"{p/1e12:.2f}T"
-    if p >= 1e9:  return f"{p/1e9:.2f}B"
-    if p >= 1e6:  return f"{p/1e6:.1f}M"
+    if p >= 1e12:
+        return f"{p/1e12:.2f}T"
+    if p >= 1e9:
+        return f"{p/1e9:.2f}B"
+    if p >= 1e6:
+        return f"{p/1e6:.1f}M"
     return str(p)
 
 
@@ -1237,9 +1240,8 @@ def build_endpoint_yaml(
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    # the disaggregated kind has no extraEnv for the streamer's settings
     lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
-                             streamed=bool(getattr(args, "stream_from_cache", False)) and not is_disagg)
+                             streamed=bool(getattr(args, "stream_from_cache", False)))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg

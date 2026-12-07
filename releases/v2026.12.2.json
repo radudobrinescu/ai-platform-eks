@@ -1,0 +1,19 @@
+{
+  "version": "v2026.12.2",
+  "previous": "v2026.12.1",
+  "kubernetes": {
+    "supported": [
+      "1.36",
+      "1.37"
+    ],
+    "recommended": "1.37"
+  },
+  "required_tfvars": [],
+  "manual_steps": [
+    "Terraform 1.7.0 or newer is required (terraform version). Upgrade it before running the upgrade.",
+    "Models on p5, p5e, p5en, p6-b200 or p6-b300 nodes move to the new gpu-large node pool: Karpenter replaces each such node, one at a time, and the model on it loads again (10 to 30 minutes for a large model). Upgrade at a quiet time. The nodes this affects: kubectl get nodes -l karpenter.sh/nodepool=gpu-inference -L node.kubernetes.io/instance-type",
+    "LiteLLM now scales with a HorizontalPodAutoscaler (2 to 10 replicas). While Argo CD applies the change it can run on one replica for up to a minute.",
+    "./platformctl down now keeps the S3 model cache by default, so the next up reuses the cached weights; it asks in a terminal, and PLATFORM_DELETE_MODEL_CACHE=1 deletes the cache with the cluster. A kept cache is billed as S3 storage until you delete it."
+  ],
+  "acknowledged_replacements": []
+}
