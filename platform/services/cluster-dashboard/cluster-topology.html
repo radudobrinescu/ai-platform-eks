@@ -1022,12 +1022,12 @@ function ovSub() {
   s.textContent = parts.join(' · ');
 }
 
-// Bedrock $/hr: the backend's figure, else the sum of the Bedrock models; null without Bedrock.
+// Bedrock $/hr: the backend's figure; null without Bedrock models or while
+// LiteLLM's traffic is unread (unknown, never $0.00).
 function bedrockHourly() {
   const c = D.cost || {};
-  if (isNum(c.bedrockHourly)) return c.bedrockHourly;
-  const b = (D.models || []).filter((m) => m.tier === 'bedrock');
-  return b.length ? b.reduce((a, m) => a + (m.costHr || 0), 0) : null;
+  const any = (D.models || []).some((m) => m.tier === 'bedrock');
+  return any && isNum(c.bedrockHourly) ? c.bedrockHourly : null;
 }
 function costNow() {
   const c = D.cost || {},
@@ -2186,7 +2186,6 @@ function groupHTML(m) {
 }
 const manyGroups = (m) => (m.replicas || 1) > 1;
 const evTs = (e) => (e && e.ts ? Date.parse(e.ts) / 1000 : null);
-const isProbe = (e) => e.reason === 'Unhealthy' && /probe/i.test(e.message || '');
 function evRow(e, muted) {
   const t = evTs(e);
   return `<div class="ev ${muted ? 'muted' : e.type === 'Warning' ? 'warn' : ''}"${muted ? ' title="Expected while the model loads: the readiness probe fails until vLLM is up. Not an alert."' : ''}>${isNum(t) ? `<span class="ev-t" title="UTC">${esc(utc(t))}</span>` : ''}<span class="ev-r">${esc(e.reason)}</span> <span class="ev-m">${esc(e.message)}</span>${e.count > 1 ? ` <span class="muted">×${esc(e.count)}</span>` : ''}</div>`;
@@ -2213,12 +2212,11 @@ function deployHTML(m) {
     h += `<div class="dep-warn"><b>⚠ GPU capacity</b> — Karpenter has not launched a node yet; it keeps trying other instance types and zones:<ul>${d.provisioning.map((e) => `<li>${esc(e.reason)}: ${esc(e.message)}</li>`).join('')}</ul></div>`;
   const ev = (d.events || []).slice().sort((a, b) => (evTs(b) || 0) - (evTs(a) || 0));
   if (ev.length) {
-    const loading = m.state === 'loading' || m.state === 'waking';
     const pod = (D.pods || []).find((p) => p.name === d.pod);
     const since = pod && isNum(pod.startedAt) ? pod.startedAt : null;
     const cur = ev.filter((e) => !(since && isNum(evTs(e)) && evTs(e) < since)),
       old = ev.filter((e) => !cur.includes(e));
-    const muted = (e) => loading && isProbe(e);
+    const muted = (e) => e.muted === true;   // the backend's rule: a probe failure of a loading pod
     h +=
       `<div class="sub-title">Events${since ? ' · since this container started' : ''}</div><div class="ev-list">` +
       cur
