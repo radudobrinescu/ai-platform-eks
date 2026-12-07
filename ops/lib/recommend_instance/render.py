@@ -433,8 +433,9 @@ def print_human(
         rows = [(o, False) for o in within_budget[:display_limit]]
         if args.verbose:
             rows += [(o, True) for o in over_budget[:display_limit - len(rows)]]
-        # No heading over an empty table (e.g. the region offers one fitting type).
-        if rows:
+        # A table only with an alternative: one row would repeat the
+        # recommendation (e.g. the region offers one fitting type).
+        if any(o is not best for o, _ in rows):
             print(f"\n{C.BOLD}Alternatives{C.RESET} "
                   f"{C.DIM}(--verbose for full table){C.RESET}\n")
             header = (f"  {'INSTANCE':<15} {'GPU':<12} {'STRATEGY':<10} "
@@ -462,7 +463,7 @@ def print_human(
             print(f"  • {s}")
 
     # -------- 8. Footnotes (one line) ------------------------------------ #
-    print(f"\n{C.DIM}Throughput estimates ±25% — validate with `vllm bench serve`. "
+    print(f"\n{C.DIM}Throughput estimates ±{SPEED_UNCERTAINTY:.0%} — validate with `vllm bench serve`. "
           f"Monthly = hourly × 730h. Prices: {price_src}{C.RESET}")
 
 
@@ -483,9 +484,7 @@ def _decision_warnings(best: Option, banner_opt: Option, args: argparse.Namespac
                    f"Blocks for ML, ./platformctl capacity {banner_opt.instance.name}), then set "
                    f'gpu_capacity_reservation_ids = ["cr-..."] in your tfvars and re-apply the cluster stage.')
     if banner_opt.over_price_ceiling:
-        given = getattr(args, "max_price_given", True)
-        out.append(f"${banner_opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr"
-                   + ("" if given else " (the default; set --max-price to change it)") + ": nothing cheaper fits.")
+        out.append(f"${banner_opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: nothing cheaper fits.")
     if banner_opt.no_regional_price:
         out.append(f"{banner_opt.instance.name}: {_no_price_flag(args.region)} (${banner_opt.price_usd_h:.2f}/hr is "
                    f"the {CATALOG_PRICING_REGION} price). Check that {args.region} offers it before you deploy.")
@@ -1443,7 +1442,7 @@ def print_json(
             "users":        args.users,
             "tp_pin":       args.tp,
             "region":       args.region,
-            "max_price":    args.max_price,
+            "max_price":    None if math.isinf(args.max_price) else args.max_price,   # None: no ceiling
             "price_source": price_src,
         },
         "vram_gb": {
