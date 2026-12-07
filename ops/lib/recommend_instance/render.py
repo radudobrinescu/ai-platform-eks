@@ -1240,9 +1240,8 @@ def build_endpoint_yaml(
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    # the disaggregated kind has no extraEnv for the streamer's settings
     lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
-                             streamed=bool(getattr(args, "stream_from_cache", False)) and not is_disagg)
+                             streamed=bool(getattr(args, "stream_from_cache", False)))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
