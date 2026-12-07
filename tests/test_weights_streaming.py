@@ -229,7 +229,8 @@ def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
               # The context check compares the cluster's region with AWS_REGION:
               # it must be the env's, not whatever the shell had.
               '_context_is_cluster(){ [ "$1" = dev ] && [ "$2" = ai-platform-dev ] && [ "$AWS_REGION" = eu-central-1 ]; }\n'
-              + _function("model_cache_bucket") + _function("cmd_new_model") + "cmd_new_model org/m\n")
+              + _function("model_cache_bucket") + _function("env_source") + 'warn(){ echo "WARN $*" >&2; }\n'
+              + _function("cmd_new_model") + "cmd_new_model org/m\n")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "AWS_REGION": "us-east-1"}
     env.pop("PLATFORM_MODEL_CACHE_BUCKET", None)
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
