@@ -1,6 +1,9 @@
 """Scenarios on the recorded `bench` cluster (fixtures/bench_k8s.json.in):
 qwen3-8b (VLLMEndpoint, g7.2xlarge Spot) and qwen3-14b (MultiNodeEndpoint,
 2 x g6.8xlarge), recorded at about 08:55 UTC on 2026-12-07 while both serve.
+Every recorded object is kept, with only the fields the dashboard reads
+(what dashboard.k8s's projections keep, and of NodeClaims and NodePools what
+dashboard.nodes reads).
 
 `Bench` holds a deep copy of the recorded objects; tests change them (rewind
 a pod to its load, make a node NotReady, ...) and derive the sections with
