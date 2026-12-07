@@ -361,10 +361,13 @@ def test_infra_puts_a_gpu_pool_node_without_a_gpu_under_gpu_nodes():
 
 
 def test_page_builds_the_same_document_as_data_json():
-    """The page maps store sections to its D object as Store.data_json does."""
+    """The page maps store sections to its D object as Store.data_json does.
+    /data.json also carries every section added since (states, attention,
+    nodePools, ...), which the page reads from the store directly."""
     app, sections = store_sections()
     keys = set(render(sections)["keys"])
-    assert keys == set(app.store.data_json()) - {"mts"}
+    assert keys <= set(app.store.data_json()) - {"mts"}
+    assert set(app.store.data_json()) - keys - {"mts"} <= set(sections)
 
 
 def test_page_uses_only_the_versioned_api_and_fonts():

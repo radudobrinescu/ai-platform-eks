@@ -16,7 +16,8 @@ from dashboard.diagnostics import (PROVISION_HINTS, deploy_diagnostics, event_re
 from dashboard.endpoints import (SERVING_KINDS, SETTLED, WAKE_MARGIN_SEC, endpoint_records, gpu_label,  # noqa: F401
                                  model_status, normalize_endpoint, waking_from_zero)
 from dashboard.nodes import (CAPACITY_TYPE_KEY, GPU_RESOURCE, INSTANCE_FAMILY_KEY, LAUNCH_STAGES,  # noqa: F401
-                             POOL_LABEL, apply_usage, gpu_records, node_records, nodeclaim_records, nodepool_records)
+                             POOL_LABEL, apply_usage, enrich_nodes, gpu_records, gpu_summary, node_records,
+                             nodeclaim_records, nodepool_records)
 from dashboard.pods import deploy_pod, owned_by, owning_model, pod_records  # noqa: F401
 from dashboard.quantities import _int_or, cpu_m, mem_mi, quantity  # noqa: F401
 

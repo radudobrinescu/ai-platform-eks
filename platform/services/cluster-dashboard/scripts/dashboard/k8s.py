@@ -119,10 +119,12 @@ def project_node(o: dict) -> dict:
     st, spec = o.get("status", {}) or {}, o.get("spec", {}) or {}
     return {"metadata": _meta(o, "labels", "deletionTimestamp"),
             "spec": {"taints": [{"key": t.get("key")} for t in spec.get("taints") or []]},
-            "status": {"conditions": [{"type": c.get("type"), "status": c.get("status")}
+            "status": {"conditions": [{k: c[k] for k in ("type", "status", "lastTransitionTime") if k in c}
                                       for c in st.get("conditions") or []],
                        "allocatable": {k: v for k, v in (st.get("allocatable") or {}).items()
-                                       if k in ("cpu", "memory", "nvidia.com/gpu")}}}
+                                       if k in ("cpu", "memory", "nvidia.com/gpu")},
+                       "capacity": {k: v for k, v in (st.get("capacity") or {}).items()
+                                    if k in ("cpu", "memory", "nvidia.com/gpu")}}}
 
 
 def _container_status(c: dict) -> dict:

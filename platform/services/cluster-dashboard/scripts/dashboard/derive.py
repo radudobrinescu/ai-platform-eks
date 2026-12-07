@@ -53,6 +53,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     models = m.build_models(endpoints, bedrock, met, pods, nodes, now)
     dcgm = inputs.get("dcgm")
     gpu = m.gpu_records(nodes, pods, endpoints, dcgm) if dcgm is not None else []
+    nodes = m.enrich_nodes(nodes, pods, dcgm)
 
     events = view.get("events-inference", [])
     provisioning = m.provisioning_warnings(m.events_of_kind(view.get("events-nodeclaim", []), "NodeClaim"))
@@ -76,7 +77,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     available, pending = inputs.get("approvals") or (False, 0)
 
     return {
-        "nodes": nodes, "pods": pods, "endpoints": endpoints, "nodeAlerts": alerts, "cost": cost,
+        "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints, "nodeAlerts": alerts, "cost": cost,
         "models": models, "teams": met.get("teams", []), "gpu": gpu,
         "argocd": m.argocd_records(view.get("argocd", [])), "autoscaling": autoscaling,
         "costExt": ext, "provisioning": provisioning,

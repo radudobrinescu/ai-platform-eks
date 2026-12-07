@@ -28,7 +28,9 @@ def test_dcgm_aggregate_orders_gpus_and_computes_memory_percent():
                s("DCGM_FI_DEV_GPU_UTIL", {"Hostname": "n1", "gpu": "0"}, 90),
                s("DCGM_FI_DEV_FB_USED", {"Hostname": "n1", "gpu": "0"}, 3),
                s("DCGM_FI_DEV_FB_FREE", {"Hostname": "n1", "gpu": "0"}, 1)]
-    assert dcgm.aggregate(samples) == {"n1": {"util": [90, 10], "mem": [75, None]}}
+    assert dcgm.aggregate(samples) == {"n1": {"util": [90, 10], "mem": [75, None], "gpus": [
+        {"idx": 0, "util": 90, "memUsedMi": 3, "memTotalMi": 4},
+        {"idx": 1, "util": 10, "memUsedMi": None, "memTotalMi": None}]}}
 
 
 def test_dcgm_reads_the_lowercase_hostname_of_newer_exporters():
@@ -40,7 +42,8 @@ def test_dcgm_reads_the_lowercase_hostname_of_newer_exporters():
                s("DCGM_FI_DEV_FB_USED", {"hostname": node, "gpu": "0"}, 129577),
                s("DCGM_FI_DEV_FB_FREE", {"hostname": node, "gpu": "0"}, 13000)]
     util = dcgm.aggregate(samples)
-    assert util == {node: {"util": [100], "mem": [91]}}
+    assert util == {node: {"util": [100], "mem": [91],
+                          "gpus": [{"idx": 0, "util": 100, "memUsedMi": 129577, "memTotalMi": 142577}]}}
     nodes = [{"name": node, "gpu": 1, "instance": "p5e.48xlarge"}]
     assert models.gpu_records(nodes, [], [], util)[0]["util"] == [100]
 
@@ -51,7 +54,7 @@ def test_dcgm_scrape_reports_failing_exporters_and_falls_back():
             raise OSError("refused")
         return 'DCGM_FI_DEV_GPU_UTIL{Hostname="n",gpu="0"} 4'
     util, errors = dcgm.scrape(["bad"], "svc", fetch=fetch)
-    assert util == {"n": {"util": [4], "mem": [None]}}
+    assert util == {"n": {"util": [4], "mem": [None], "gpus": [{"idx": 0, "util": 4, "memUsedMi": None, "memTotalMi": None}]}}
     assert errors == ["bad: refused"]
 
 

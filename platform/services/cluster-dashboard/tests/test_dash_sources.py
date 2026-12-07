@@ -107,7 +107,8 @@ def test_dcgm_scrapes_every_running_exporter_pod():
     app.dcgm_fetch = Exporters("http://10.0.0.5:9400/metrics")
     st = run(app, "dcgm")
     assert (st.state, st.detail) == ("ok", None)
-    assert app.inputs()["dcgm"] == {"gpu-1": {"util": [42], "mem": [None]}}
+    assert app.inputs()["dcgm"] == {"gpu-1": {"util": [42], "mem": [None],
+                                              "gpus": [{"idx": 0, "util": 42, "memUsedMi": None, "memTotalMi": None}]}}
     assert app.dcgm_fetch.calls == ["http://10.0.0.5:9400/metrics"]
 
 
@@ -124,7 +125,8 @@ def test_dcgm_falls_back_to_the_service_when_no_exporter_pod_matches():
     app, _ = make_app(nodes=[node("gpu-1", gpu=1)])
     app.dcgm_fetch = Exporters(app.s.dcgm_url)
     assert run(app, "dcgm").state == "ok"
-    assert app.inputs()["dcgm"] == {"gpu-1": {"util": [42], "mem": [None]}}
+    assert app.inputs()["dcgm"] == {"gpu-1": {"util": [42], "mem": [None],
+                                              "gpus": [{"idx": 0, "util": 42, "memUsedMi": None, "memTotalMi": None}]}}
 
 
 def test_dcgm_waits_for_the_first_node_and_pod_lists():
