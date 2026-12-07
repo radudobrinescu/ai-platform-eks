@@ -15,7 +15,8 @@ import pytest
 
 from dashboard import models
 from dashboard.k8s import project_pod
-from test_dash_ui import infra_panels, panels, row, drawer_of, store_sections
+from test_dash_ui import NODES as NODES_PATH
+from test_dash_ui import GPU_NODE, MULTINODE, NODEPOOLS, PODS, derived, drawer_of, infra_panels, items, obj, panels, row
 
 LWS = "leaderworkerset.sigs.k8s.io/"
 NODES = ["ip-10-10-11-1.eu-north-1.compute.internal", "ip-10-10-11-2.eu-north-1.compute.internal"]
@@ -110,23 +111,33 @@ class TestDiagnostics:
 # The page
 # ---------------------------------------------------------------------------
 
+def add_group(lists):
+    """The recorded cluster plus a MultiNodeEndpoint `big` on two gpu-large
+    p5en nodes: the leader serves, the worker is not ready yet."""
+    proto = obj(lists, NODES_PATH, GPU_NODE)
+    for name in NODES:
+        node = copy.deepcopy(proto)
+        node["metadata"]["name"] = name
+        node["metadata"]["labels"].update({"karpenter.sh/nodepool": "gpu-large", "karpenter.sh/capacity-type": "on-demand",
+                                           "node.kubernetes.io/instance-type": "p5en.48xlarge",
+                                           "nvidia.com/gpu.product": "NVIDIA-H200"})
+        node["status"]["allocatable"].update({"nvidia.com/gpu": "8", "cpu": "191450m", "memory": "2000000Mi"})
+        items(lists, NODES_PATH).append(node)
+    items(lists, PODS).extend([k8s_pod("big-mn-0", 0, 0, NODES[0]),
+                               k8s_pod("big-mn-0-1", 0, 1, NODES[1], ready=False, created="2026-12-05T20:00:01Z")])
+    lists[MULTINODE] = {"items": [
+        {"metadata": {"name": "big", "creationTimestamp": "2026-12-05T20:00:00Z"},
+         "spec": {"model": "org/big", "nodes": 2, "gpuCount": 8, "efaPerNode": 32},
+         "status": {"ready": "False", "availableReplicas": 0}}]}
+    pool = copy.deepcopy(obj(lists, NODEPOOLS, "gpu-inference"))
+    pool["metadata"]["name"] = "gpu-large"
+    items(lists, NODEPOOLS).append(pool)
+
+
 @pytest.fixture(scope="module")
 def with_group():
-    """The fixture cluster plus a two-node model on two gpu-large nodes."""
-    _, sections = store_sections()
-    s = copy.deepcopy(sections)
-    proto = next(n for n in s["nodes"] if n["gpu"])
-    s["nodes"] += [dict(proto, name=n, pool="gpu-large", instance="p5en.48xlarge", gpu=8, hourly=40.0)
-                   for n in NODES]
-    pods = group_pods(worker_ready=False)
-    s["pods"] += [dict(p, cpuReqM=16000, memReqMi=65536) for p in pods]
-    s["models"].append(dict(
-        s["models"][0], name="big", model="org/big", tier="multi-node", status="deploying",
-        gpu="2 nodes × 8 GPU (TP8 × PP2)", replicas=1, availableReplicas=0, router="", deploy=None, scale=[],
-        prefillReplicas=None, decodeReplicas=None, reconcileError="",
-        group=models.group_record({"name": "big", "nodes": 2, "efaPerNode": 32}, pods)))
-    s["nodePools"].append(dict(s["nodePools"][0], name="gpu-large", isGpu=True, gpuLimit=16))
-    return s
+    """Derived by the backend from the cluster with the group added."""
+    return derived(add_group)
 
 
 class TestPage:
