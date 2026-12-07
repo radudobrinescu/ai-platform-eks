@@ -244,7 +244,9 @@ class TestEngineStartTimeout:
 
     def test_a_large_model_gets_an_hour(self, new_model):
         spec = _manifest(new_model([], big(), cached=True)[1])["spec"]
-        assert spec["extraEnv"] == {cache.ENGINE_READY_TIMEOUT_ENV: str(cache.ENGINE_READY_TIMEOUT_S)}
+        # plus the streamer's tuned settings (test_streamer_tuning.py)
+        streamer = {k: v for k, v, _ in cache.streamer_env(10**6)}
+        assert spec["extraEnv"] == {cache.ENGINE_READY_TIMEOUT_ENV: str(cache.ENGINE_READY_TIMEOUT_S), **streamer}
 
     def test_a_small_model_keeps_vllms_default(self, new_model):
         assert "extraEnv" not in _manifest(new_model([], small(), cached=False)[1])["spec"]

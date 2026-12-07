@@ -137,7 +137,7 @@ _ERGO = Recipe(
                  '"rejection_sample_method":"block"}',
                  "--draft-kv-pool"),
     draft_gib=6.5e9 / 2**30,
-    spec_accepted=1.95,      # of 8 drafted, 8 x H200, generic prompts (vLLM's spec_decode counters)
+    spec_accepted=1.93,      # of 8 drafted, 8 x H200 and 8 x B300, generic prompts (vLLM's spec_decode counters)
 )
 
 # The vLLM flags the recipe's endpoint fields turn into.

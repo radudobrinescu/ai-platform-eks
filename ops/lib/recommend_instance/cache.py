@@ -27,6 +27,17 @@ ENGINE_READY_TIMEOUT_ENV = "VLLM_ENGINE_READY_TIMEOUT_S"
 ENGINE_READY_TIMEOUT_S = 3600
 
 
+# The Run:ai streamer's settings for a large streamed model, per vLLM process
+# (one per GPU) except the buffer, which is the node's. Measured on Ergo (626 GB,
+# 8 H200s, 2026-12-06, five alternating pairs of loads): vLLM's defaults (8
+# clients, 8 MiB chunks, 40 GB) loaded in 179 s (median), these in 130 s (~27%
+# faster, ~4.8 GB/s), with the cores of cpu.STREAMER_CPU. The buffer is held
+# while loading, inside the pod's memory, which is at least the weights' size.
+STREAMER_CLIENTS = 16
+STREAMER_CHUNK_BYTES = 32 * 2**20
+STREAMER_BUFFER_GIB = 128
+
+
 def _int(value: str | None) -> int:
     try:
         return int(value or 0)
@@ -34,19 +45,39 @@ def _int(value: str | None) -> int:
         return 0
 
 
-def extra_env_lines(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] = ()) -> list[str]:
-    """The manifest's extraEnv block: the model recipe's variables, and an hour
-    to start for a model of 100 GiB or more of weights. None when empty."""
+def streamer_env(pod_weights_gb: float) -> list[tuple[str, str, str]]:
+    """(variable, value, comment) of the streamer's settings for a pod that
+    loads `pod_weights_gb` GiB of weights from the cache."""
+    buffer_gib = max(1, min(STREAMER_BUFFER_GIB, int(pod_weights_gb)))
+    return [
+        ("RUNAI_STREAMER_OBJ_CONCURRENCY", str(STREAMER_CLIENTS), "S3 clients per GPU process (default 8)"),
+        ("RUNAI_STREAMER_CHUNK_BYTESIZE", str(STREAMER_CHUNK_BYTES), "32 MiB reads (default 8 MiB)"),
+        ("RUNAI_STREAMER_MEMORY_LIMIT", str(buffer_gib * 2**30),
+         f"{buffer_gib} GiB read-ahead buffer for the pod, while loading (default 40 GB)"),
+    ]
+
+
+def extra_env_lines(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] = (), *,
+                    streamed: bool = False, pod_weights_gb: float | None = None) -> list[str]:
+    """The manifest's extraEnv block: the model recipe's variables, an hour to
+    start for a model of 100 GiB or more of weights and, when such a model is
+    streamed from the cache, the streamer's tuned settings (`pod_weights_gb`:
+    the share one pod loads, the whole model unless it spans nodes). Empty
+    when there is nothing to set."""
     from .render import _yaml_scalar
     env = dict(recipe_env)
+    large = weights_gb >= STREAM_ADVICE_MIN_GIB
     # A large model gets at least an hour to start, also when its recipe gives
     # less: the recipe's value suits a fast load, the hour a slow one.
-    raise_timeout = weights_gb >= STREAM_ADVICE_MIN_GIB and _int(env.get(ENGINE_READY_TIMEOUT_ENV)) < ENGINE_READY_TIMEOUT_S
+    raise_timeout = large and _int(env.get(ENGINE_READY_TIMEOUT_ENV)) < ENGINE_READY_TIMEOUT_S
     lines = [f"    {k}: {_yaml_scalar(v)}   # from the model's recipe" for k, v in recipe_env
              if not (raise_timeout and k == ENGINE_READY_TIMEOUT_ENV)]
     if raise_timeout:
         lines.append(f'    {ENGINE_READY_TIMEOUT_ENV}: "{ENGINE_READY_TIMEOUT_S}"   '
                      f"# large weights: allow an hour to load (vLLM's default is 600 s)")
+    if large and streamed:
+        share = weights_gb if pod_weights_gb is None else pod_weights_gb
+        lines += [f'    {k}: "{v}"   # {why}' for k, v, why in streamer_env(share) if k not in env]
     return ["  extraEnv:   # environment of the vLLM container", *lines] if lines else []
 
 

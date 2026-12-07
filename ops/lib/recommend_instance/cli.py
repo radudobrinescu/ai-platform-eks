@@ -134,8 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "be too low for high tensor-parallel degrees (many worker procs "
                         "+ torch.compile spike) and cause an OOMKill (exit 137).")
     p.add_argument("--speculative", choices=speculative.MODES, default="auto",
-                   help="The recipe's speculative decoding (a draft model): auto (default) uses it up to "
-                        f"{speculative.SPECULATIVE_MAX_USERS} users, the range it was measured in; on / off always / never.")
+                   help="The recipe's speculative decoding (a draft model): auto (default) uses it where "
+                        "the step model expects a gain at --users; on / off always / never.")
     p.add_argument("--worker-cpu", default=None, metavar="CORES",
                    help="Override workerCpu (the vLLM container's CPU request/limit), e.g. 48. "
                         "Default: a core per busy vLLM process (one per GPU, one per "
@@ -320,15 +320,29 @@ def _with_speculative(opts, recipe, args):
     from dataclasses import replace
     from .throughput import per_user_tok_s, with_speculative
     drafted, acc = speculative.drafted_tokens(recipe.speculative), speculative.accepted(recipe)
+    mode = getattr(args, "speculative", "auto")
     out = []
     for o in opts:
         if o.step is None:
             out.append(o)
             continue
         step = with_speculative(o.step, drafted, acc)
-        out.append(replace(o, step=step, per_user_tok_s_at_users=per_user_tok_s(o.single_stream_tok_s,
-                                                                                 max(1, args.users), step)))
+        speed = per_user_tok_s(o.single_stream_tok_s, max(1, args.users), step)
+        if speculative.pays(mode, speed, o.per_user_tok_s_at_users):
+            out.append(replace(o, step=step, per_user_tok_s_at_users=speed, speculative=True))
+        else:
+            out.append(o)
     return out
+
+
+def _settle_speculative(best, recipe, args) -> None:
+    """The chosen option decides: the manifest gets the flags only if it is
+    served with them, and the note says why or why not."""
+    if not getattr(args, "speculative_on", False):
+        return
+    args.speculative_on = bool(best is not None and best.speculative)
+    args.speculative_note = speculative.note(getattr(args, "speculative", "auto"), args.users,
+                                             args.speculative_on, recipe)
 
 
 def _speculative_decision(recipe, vram, args):
@@ -526,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
                                 args.users, args.tp)
     opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
     best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
+    _settle_speculative(best, recipe_for(model.architecture or "", model.model_id), args)
     # No single instance type holds the model: a group of nodes may.
     if best is None and not args.instance_type:
         if multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin):
