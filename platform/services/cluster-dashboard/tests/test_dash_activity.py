@@ -94,3 +94,17 @@ def test_feed_keeps_24_hours_and_at_most_200_items():
     assert len(items) == MAX_ITEMS and items[0]["obj"] == "node/n249"
     assert act.items(1000.0 + KEEP_SEC + 200)[-1]["ts"] >= 200 + 1000.0
     assert len(act.items(1000.0 + KEEP_SEC + 300)) == 0
+
+
+def test_a_pass_before_the_lists_have_loaded_is_not_the_baseline():
+    """Live on bench (2026-12-07): the first pass ran before the Kubernetes lists
+    had loaded, saw nothing, and the next pass reported every node "joined" and
+    every model "created → serving" at the dashboard's start time."""
+    act = Activity()
+    act.observe(100.0, [], [], [], [], synced=False)
+    model = {"name": "qwen3-8b", "state": "serving", "lastLoad": {"seconds": 419}}
+    node = {"name": "ip-10-10-32-52.us-west-2.compute.internal", "ready": True, "instance": "g7.2xlarge"}
+    act.observe(115.0, [model], [node], [], [])
+    assert act.items(115.0) == []
+    act.observe(130.0, [dict(model, state="failed")], [node], [], [])
+    assert [a["message"] for a in act.items(130.0)] == ["qwen3-8b: serving → failed"]
