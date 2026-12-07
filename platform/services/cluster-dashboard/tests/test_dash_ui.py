@@ -156,7 +156,7 @@ def test_hostile_values_are_escaped_in_the_scale_to_zero_states():
             p.update(node=node["name"], phase="Running")
     out = render(bad)
     assert_escaped(out["written"])
-    assert "</b> · waking from zero · " in {w["id"]: w["html"] for w in out["written"]}["infra-gpu"]
+    assert " · waking from zero · " in {w["id"]: w["html"] for w in out["written"]}["infra-gpu"]
 
 
 def test_plain_values_render_unchanged():
@@ -279,7 +279,7 @@ def test_infra_draws_a_waking_model_as_in_progress_and_names_the_models_at_zero(
                   pods=[dict(p, node=node["name"], phase="Running") if p["name"].startswith("mistral-7b-llmd-") else p
                         for p in sections["pods"]])
     gpu = panels(placed)[0]["infra-gpu"]
-    assert '<b>mistral-7b</b> · waking from zero · ' in gpu and gpu.count('class="mchip t-') == 2
+    assert '<b>mistral-7b</b> · llm-d · waking from zero · ' in gpu and gpu.count('class="mchip t-') == 2
 
     late = with_model(sections, "mistral-7b", status="deploying")
     assert '<span class="m-id">mistral-7b-llmd-5b7c9d6f4-k8x2p</span> has waited' in panels(late)[0]["infra-attn"]
@@ -305,7 +305,7 @@ def test_infra_shows_who_holds_each_gpu_slot_and_what_is_free():
     _, sections = store_sections()
     gpu = infra_panels(sections)["infra-gpu"]
     assert '<b class="m-id" style="color:var(--text)">gpu-inference</b> · 1 node · 1 of 1 GPUs in use · none free' in gpu
-    assert '<span class="mchip t-vllm"' in gpu and "<b>qwen2-5-3b-instruct</b> · 12 req/min" in gpu and "/hr</span>" in gpu
+    assert '<span class="mchip t-vllm"' in gpu and "<b>qwen2-5-3b-instruct</b> · vLLM · 12 req/min" in gpu and "/hr</span>" in gpu
     assert 'class="mchip free"' not in gpu and "util 37% · mem 92%" in gpu and 'class="gcell u2"' in gpu
 
     shared = dict(sections, nodes=[dict(n, pool="gpu-shared", gpu=4) if n["gpu"] else n for n in sections["nodes"]])
@@ -536,7 +536,9 @@ def test_models_table_placement_latency_source_and_dash_for_unknown():
     r14 = row(body, "qwen3-14b")
     assert '<td class="num">0%</td>' not in r14 and '<td class="num">—</td>' in r14
     tabs = last["model-tabs"]
-    assert "Fine-tuned" not in tabs and ">llm-d<" not in tabs and ">Multi-node<" in tabs and ">Bedrock<" in tabs
+    # every serving tier keeps its tab (vLLM vs llm-d stays visible); an empty one is dimmed
+    assert "Fine-tuned" not in tabs and ">Multi-node<" in tabs and ">Bedrock<" in tabs
+    assert 'class="tab  empty" data-tab="llm-d"' in tabs and 'data-tab="vllm"' in tabs and 'empty" data-tab="vllm"' not in tabs
     assert "Fine-tuned" not in page()
 
 
@@ -557,7 +559,7 @@ def test_infra_gpu_rows_are_compact_with_cpu_ram_and_per_gpu_cells():
     assert 'class="gs used"' not in gpu and "min-height:50px" not in page()
     assert "CPU 0.2 / 8 vCPU" in gpu and "RAM 9.8 / 30.7 GiB" in gpu and "mem 27.3 / 31.4 GiB" in gpu
     assert 'class="gcell' in gpu and "util 97%" in gpu
-    assert "<b>qwen3-8b</b> · 119 req/min" in gpu
+    assert "<b>qwen3-8b</b> · vLLM · 119 req/min" in gpu
     # The NotReady node stays in the list (and in cost).
     assert "ip-10-10-50-9" in gpu and "NotReady" in gpu
 

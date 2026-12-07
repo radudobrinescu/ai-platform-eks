@@ -160,6 +160,7 @@ tbody tr:hover{background:var(--surface-2)}
 .tab{padding:6px 13px;border:1px solid var(--border);border-radius:20px;font-size:12px;font-weight:600;color:var(--text-2);cursor:pointer;background:var(--surface)}
 .tab.active{background:var(--accent-soft);border-color:var(--accent);color:#c7d2fe}
 .tab .cnt{color:var(--text-muted);margin-left:5px}
+.tab.empty{opacity:.5}
 /* cost split */
 .stack{display:flex;height:12px;border-radius:6px;overflow:hidden;margin:8px 0}
 .stack>i{height:100%}
@@ -1341,7 +1342,7 @@ function ovModels() {
       ? rows
           .map(
             (m) =>
-              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)" tabindex="0" onkeydown="if(event.key==='Enter'){this.click();}"><td>${mdot(m)}<span class="m-name">${esc(m.name)}</span></td><td>${mstatePill(m)}</td><td>${placementHTML(m)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${usdOr(m.costHr)}</td></tr>`,
+              `<tr data-model="${esc(m.name)}" onclick="openModel(this.dataset.model)" tabindex="0" onkeydown="if(event.key==='Enter'){this.click();}"><td>${mdot(m)}<span class="m-name">${esc(m.name)}</span> ${tierBadge(m.tier)}</td><td>${mstatePill(m)}</td><td>${placementHTML(m)}</td><td class="num">${mu ? num(m.rpm) : '—'}</td><td class="num">${usdOr(m.costHr)}</td></tr>`,
           )
           .join('')
       : '<tr><td colspan=5 class="muted" style="padding:16px">No models deployed. Operators deploy one with <code>./platformctl new-model &lt;model&gt; --deploy</code>.</td></tr>',
@@ -1417,17 +1418,15 @@ function ovFeed() {
   );
 }
 
-// Tier tabs: "All" and only the tiers that have a model (and the open one).
+// Tier tabs: every serving tier, so the tiers stay visible; a tier with no model is dimmed.
 function modelTabs() {
   const m = D.models || [];
   const n = (t) => (t === 'all' ? m.length : m.filter((x) => x.tier === t).length);
-  if (mtab !== 'all' && !n(mtab)) mtab = 'all';
   put(
     'model-tabs',
-    MTABS.filter((t) => t[0] === 'all' || n(t[0]))
-      .map(
+    MTABS.map(
         (t) =>
-          `<div class="tab ${t[0] === mtab ? 'active' : ''}" data-tab="${esc(t[0])}" role="button" tabindex="0" aria-pressed="${t[0] === mtab}" onclick="setTab(this.dataset.tab)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">${esc(t[1])}<span class="cnt">${n(t[0])}</span></div>`,
+          `<div class="tab ${t[0] === mtab ? 'active' : ''}${t[0] !== 'all' && !n(t[0]) ? ' empty' : ''}" data-tab="${esc(t[0])}" role="button" tabindex="0" aria-pressed="${t[0] === mtab}" onclick="setTab(this.dataset.tab)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">${esc(t[1])}<span class="cnt">${n(t[0])}</span></div>`,
       )
       .join(''),
   );
@@ -1466,7 +1465,7 @@ function modelsBody() {
                 `<td class="c-act"><div class="act"><button title="Copy a ready-to-run curl for this model" onclick="event.stopPropagation();copyCurl(this.closest('tr').dataset.model,event)">⧉ curl</button><button title="Langfuse" aria-label="Langfuse" onclick="event.stopPropagation();openLink('langfuse')">📊</button><button title="WebUI" aria-label="Open WebUI" onclick="event.stopPropagation();openLink('webui')">💬</button></div></td></tr>`,
             )
             .join('')
-        : '<tr><td colspan=10 class="muted" style="padding:20px">No models deployed. Operators deploy one with <code>./platformctl new-model &lt;model&gt; --deploy</code>.</td></tr>'),
+        : `<tr><td colspan=10 class="muted" style="padding:20px">${(D.models || []).length ? 'No ' + esc((TIERS[mtab] || ['this tier'])[0]) + ' models. ' + (mtab === 'llm-d' ? 'Deploy one with <code>./platformctl new-model &lt;model&gt; --tier llm-d --deploy</code> (scale to zero: <code>--min-replicas 0</code>).' : '') : 'No models deployed. Operators deploy one with <code>./platformctl new-model &lt;model&gt; --deploy</code>.'}</td></tr>`),
   );
 }
 
@@ -1938,7 +1937,7 @@ function gpuChips(n, m, inGroup) {
                 ? num(Math.round(rate)) + ' req/min'
                 : 'idle';
     const label = inGroup ? p.model : podLabel(p);
-    return `<span class="mchip t-${esc((mod && mod.tier) || 'none')}" title="${esc(p.name)}"><b>${esc(label)}</b> · ${esc(load)}${p.gpu > 1 ? ' · ' + num(p.gpu) + ' GPUs' : ''} · ${usd(share * p.gpu)}/hr</span>`;
+    return `<span class="mchip t-${esc((mod && mod.tier) || 'none')}" title="${esc(p.name)}"><b>${esc(label)}</b>${mod && TIERS[mod.tier] ? ' · ' + esc(TIERS[mod.tier][0]) : ''} · ${esc(load)}${p.gpu > 1 ? ' · ' + num(p.gpu) + ' GPUs' : ''} · ${usd(share * p.gpu)}/hr</span>`;
   });
   const unit = n.pool === 'gpu-shared' ? (n.free === 1 ? 'slice' : 'slices') : n.free === 1 ? 'GPU' : 'GPUs';
   if (n.free) chips.push(`<span class="mchip free">${n.free} ${unit} free</span>`);
