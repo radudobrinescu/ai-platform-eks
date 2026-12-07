@@ -7,7 +7,20 @@ import copy
 
 import pytest
 
-from bench_scenario import (L4_WORKER, Q8_POD, Q14_LEADER, Q14_WORKER, RECORDED_AT, RTX_NODE, Bench, iso, ts)
+from bench_scenario import (L4_WORKER, Q8_POD, Q14_LEADER, Q14_WORKER, RECORDED_AT, RTX_NODE, iso, ts)
+from bench_scenario import Bench as RecordedBench
+
+FULL_NODE = "ip-10-10-47-215.us-west-2.compute.internal"   # c5d.large, 85% memory when recorded
+
+
+class Bench(RecordedBench):
+    """The recorded bench without the memory use of its one nearly full
+    platform node (a warning of its own, tested below), so each scenario
+    shows only the rule it is about."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs["usage"] = [u for u in self.inputs["usage"] if u["metadata"]["name"] != FULL_NODE]
 
 
 def kinds(items):
@@ -26,6 +39,31 @@ def test_the_recorded_cluster_serving_needs_no_attention():
     s = Bench().sections()
     assert s["attention"] == [] and s["states"] == []
     assert {m["name"]: m["state"] for m in s["models"]} == {"qwen3-8b": "serving", "qwen3-14b": "serving"}
+
+
+# -- Node memory (Infrastructure's "is at N% memory", now in the shared model) ----
+
+def test_a_nearly_full_node_is_a_warning_in_the_shared_model():
+    """Row: node memory pressure, Infrastructure only before: warn. bench's
+    c5d.large platform node was at 85% memory (kubectl top: 84-86%)."""
+    s = RecordedBench().sections()
+    (a,) = s["attention"]
+    assert (a["kind"], a["sev"], a["obj"]) == ("node-memory", "warn", f"node/{FULL_NODE}")
+    assert a["message"] == "ip-10-10-47-215 is at 85% memory"
+    assert a["detail"] == "c5d.large in default · the next pod placed here may not fit"
+    assert {m["name"]: m["state"] for m in s["models"]} == {"qwen3-8b": "serving", "qwen3-14b": "serving"}
+
+
+@pytest.mark.parametrize("pct,sev", [(79, None), (80, "warn"), (91, "warn"), (92, "crit")])
+def test_node_memory_thresholds(pct, sev):
+    b = RecordedBench()
+    node = next(n for n in b.raw["nodes"] if n["metadata"]["name"] == FULL_NODE)
+    alloc_mi = int(node["status"]["allocatable"]["memory"].removesuffix("Ki")) / 1024
+    for u in b.inputs["usage"]:
+        if u["metadata"]["name"] == FULL_NODE:
+            u["usage"] = dict(u["usage"], memory=f"{int(alloc_mi * pct / 100 * 1024) + 1024}Ki")
+    found = by_kind(b.sections()["attention"], "node-memory")
+    assert [a["sev"] for a in found] == ([sev] if sev else [])
 
 
 # -- Model loading: container running, no restart, within the budget + margin ---------

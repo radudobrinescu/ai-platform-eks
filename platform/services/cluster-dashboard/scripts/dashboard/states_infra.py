@@ -11,6 +11,9 @@ ARGO_OUT_OF_SYNC_SEC = 180   # OutOfSync: auto-sync normally clears it within se
 MODEL_APPS = frozenset({"models-inference", "scale-models"})
 NODE_JOIN_SEC = 180          # a new node NotReady this long is still joining
 PRESSURE = ("MemoryPressure", "DiskPressure", "PIDPressure")
+MEM_WARN_PCT = 80            # memory in use on a node: warn (the next pod placed there may not fit)
+MEM_CRIT_PCT = 92            # ... critical
+CPU_WARN_PCT = 85            # CPU in use on a node: warn
 
 
 def _argo_failures(app: dict, obj: str, ctx: Context) -> list[dict]:
@@ -50,6 +53,34 @@ def argo_rules(ctx: Context) -> tuple[list[dict], list[dict]]:
                 attention.append(alert("warn", "argo-outofsync", obj, None, since,
                                        f"{name} · OutOfSync for {fmt_duration(ctx.now - since)}"))
     return states, attention
+
+
+def _pct(used, alloc) -> int | None:
+    return round(used / alloc * 100) if isinstance(used, (int, float)) and alloc else None
+
+
+def usage_rules(ctx: Context) -> tuple[list[dict], list[dict]]:
+    """A node close to full (metrics-server usage): memory warn at MEM_WARN_PCT,
+    crit at MEM_CRIT_PCT; else CPU warn at CPU_WARN_PCT. Karpenter adds a node
+    when a pod cannot be scheduled, not when a node is nearly full."""
+    attention = []
+    for n in ctx.nodes:
+        if n.get("terminating"):
+            continue
+        name, short = n["name"], n["name"].split(".")[0]
+        pool = "managed node group" if n.get("pool") == "__mng__" else n.get("pool") or "?"
+        where = f"{n.get('instance') or 'node'} in {pool}"
+        mem, cpu = _pct(n.get("memUsedMi"), n.get("memAllocMi")), _pct(n.get("cpuUsedM"), n.get("cpuAllocM"))
+        if mem is not None and mem >= MEM_WARN_PCT:
+            since = ctx.first_seen(("node-memory", name), ctx.now)
+            attention.append(alert("crit" if mem >= MEM_CRIT_PCT else "warn", "node-memory", f"node/{name}", None,
+                                   since, f"{short} is at {mem}% memory",
+                                   f"{where} · the next pod placed here may not fit"))
+        elif cpu is not None and cpu >= CPU_WARN_PCT:
+            since = ctx.first_seen(("node-cpu", name), ctx.now)
+            attention.append(alert("warn", "node-cpu", f"node/{name}", None, since, f"{short} is at {cpu}% CPU",
+                                   where))
+    return [], attention
 
 
 def _conditions(ctx: Context) -> dict[str, dict[str, dict]]:

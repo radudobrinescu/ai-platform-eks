@@ -24,6 +24,7 @@ from pha.loading import epoch
 CAPACITY_WARN_SEC = 600      # waiting for a node: warn when nothing was launched for it by then
 CAPACITY_CRIT_SEC = 1800     # ... and critical after this long in any case
 HEALTH_CHECK_WARN_SEC = 300  # LiteLLM health check failing on a ready model
+ROUTER_PROGRESSING_SEC = 300  # llm-d router Progressing on a model that serves or sleeps: warn after
 
 
 # ---------------------------------------------------------------------------
@@ -111,18 +112,33 @@ def _failures(name: str, pods: list[dict]) -> list[dict]:
     return out
 
 
+def _router(ep: dict, ctx: Context) -> list[dict]:
+    """An llm-d router that is not Healthy: it must be up to hold the request
+    that wakes a model at zero and to route a serving one. Progressing warns
+    after ROUTER_PROGRESSING_SEC; any other value at once."""
+    name, health = ep["name"], ep.get("routerHealth") or ""
+    if health in ("", "Healthy"):
+        return []
+    since = ctx.first_seen(("router", name, health), ctx.now)
+    if health == "Progressing" and ctx.now - since < ROUTER_PROGRESSING_SEC:
+        return []
+    return [alert("warn", "model-router", f"inference/{name}", name, since, f"{name} · router {health}",
+                  "llm-d EPP/router not Healthy")]
+
+
 def classify_model(ep: dict, status: str, ctx: Context) -> tuple[list[dict], list[dict], str]:
     """(states, attention, model state) of one self-hosted model. `status`
-    is its record's status (dashboard.endpoints.model_status)."""
+    is its record's status (dashboard.endpoints.model_status). The router of
+    a model that deploys is part of its deployment, not an alert."""
     name, obj = ep["name"], f"inference/{ep['name']}"
     if ep.get("kroState") == "ERROR":
         return [], [alert("crit", "model-error", obj, name, ctx.first_seen(("model-error", name), ctx.now),
                           f"{name} · the resource graph failed", ep.get("reconcileError") or None)], "failed"
     if ep.get("scaledToZero"):
-        return [], [], "scaled-to-zero"
+        return [], _router(ep, ctx), "scaled-to-zero"
     pods = [p for p in ctx.pods if ctx.owner.get(_pod_name(p)) == name and "-register" not in _pod_name(p)]
     if status == "waking":
-        return [_waking(ep, pods, ctx)], [], "waking"
+        return [_waking(ep, pods, ctx)], _router(ep, ctx), "waking"
     budget = ctx.budgets.get(name, loading.DEFAULT_BUDGET_SEC)
     states, attention = [], _failures(name, pods)
     now = ctx.now
@@ -140,6 +156,7 @@ def classify_model(ep: dict, status: str, ctx: Context) -> tuple[list[dict], lis
         states.append(st)
         attention += alerts
     if ep.get("ready") == "True":
+        attention += _router(ep, ctx)
         return states, attention, "degraded" if attention else "serving"
     if any(a["kind"] == "model-load-failed" for a in attention):
         return states, attention, "failed"
@@ -176,7 +193,7 @@ def classify(ctx: Context) -> tuple[list[dict], list[dict], dict[str, str]]:
     for m in ctx.models:
         model_states.setdefault(m["name"], "serving")
     attention += health_check_rules(ctx)
-    for rules in (states_infra.argo_rules, states_infra.node_rules):
+    for rules in (states_infra.argo_rules, states_infra.node_rules, states_infra.usage_rules):
         st, at = rules(ctx)
         states += st
         attention += at
