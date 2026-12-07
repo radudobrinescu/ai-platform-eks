@@ -25,7 +25,7 @@ import psycopg
 from kubernetes import client, config  # type: ignore[import-untyped]
 
 from pha import db as pha_db
-from pha import health, rbac, triggers, watch
+from pha import health, rbac, status, triggers, watch
 from pha import jobs as pha_jobs
 from pha import log as pha_log
 
@@ -124,6 +124,10 @@ def main() -> int:
     # The health endpoint runs even when the agent is disabled, so the always
     # synced cluster-dashboard app stays Healthy on clusters that never opted in.
     threading.Thread(target=health.serve, args=(health_check,), daemon=True, name="health").start()
+    # The dashboard reads the agent's state from this heartbeat (on/off, and stale when it stops).
+    state, reason = ("on", "") if PHA_ENABLED else ("off", status.NO_KEY_REASON)
+    threading.Thread(target=status.heartbeat_loop, args=(agent.stop, db_connect, state, reason),
+                     daemon=True, name="heartbeat").start()
 
     if not PHA_ENABLED:
         log.warning("Platform Health Agent DISABLED — no KIRO_API_KEY present. "

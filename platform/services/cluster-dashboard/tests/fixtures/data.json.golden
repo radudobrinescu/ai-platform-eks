@@ -292,6 +292,12 @@
     "reporting": 1,
     "total": 1
   },
+  "healthAgent": {
+    "pending": null,
+    "reason": "agent database not reachable",
+    "state": "unknown",
+    "updatedAt": null
+  },
   "links": [
     {
       "desc": "Chat with models",

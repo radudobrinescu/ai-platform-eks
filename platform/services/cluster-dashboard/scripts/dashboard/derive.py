@@ -9,6 +9,7 @@ yet").
 from __future__ import annotations
 
 from dashboard import cost as dcost
+from dashboard.approvals import health_agent
 from dashboard import models as m
 
 
@@ -74,7 +75,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
     lb = ((_first(view, "ingress").get("status") or {}).get("loadBalancer") or {}).get("ingress") or [{}]
     links = m.build_links(lb[0].get("hostname", "") or "", settings.open_webui_url, settings.litellm_url,
                           settings.langfuse_url, settings.argocd_url)
-    available, pending = inputs.get("approvals") or (False, 0)
+    available, pending = (inputs.get("approvals") or (False, 0))[:2]
 
     return {
         "nodes": nodes, "gpuSummary": m.gpu_summary(nodes), "pods": pods, "endpoints": endpoints, "nodeAlerts": alerts, "cost": cost,
@@ -84,6 +85,7 @@ def compute(view: dict, inputs: dict, settings, yaml_load=None, now: float | Non
         "nodePools": m.nodepool_records(view.get("nodepools", [])),
         "nodeClaims": m.nodeclaim_records(view.get("nodeclaims", [])),
         "approvals": {"available": available, "pending": pending},
+        "healthAgent": health_agent(inputs.get("approvals"), now if now is not None else 0.0),
         "meta": {"cluster": settings.cluster_name, "region": cost.get("region", "") or settings.aws_region,
                  "links": links},
     }, notes

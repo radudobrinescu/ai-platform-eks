@@ -416,10 +416,11 @@ def test_idle_without_key_starts_no_watcher(event_watcher, monkeypatch):
     monkeypatch.setattr(event_watcher.watch, "watch_loop", lambda *a: started.append("watch"))
     monkeypatch.setattr(event_watcher.watch, "stuck_scan_loop", lambda *a: started.append("stuck"))
     monkeypatch.setattr(event_watcher.rbac, "reconcile_loop", lambda *a: started.append("rbac"))
+    monkeypatch.setattr(event_watcher.status, "heartbeat_loop", lambda *a: started.append("heartbeat"))
 
     def sleep(_s):
         raise SystemExit(0)                          # leave the idle loop after one tick
     monkeypatch.setattr(event_watcher.time, "sleep", sleep)
     with pytest.raises(SystemExit):
         event_watcher.main()
-    assert started == ["health"]
+    assert sorted(started) == ["health", "heartbeat"]

@@ -245,7 +245,8 @@ class App:
         return spot, error
 
     def _run_approvals(self):
-        self.set_input("approvals", (True, self.approvals.pending_count()))
+        pending, heartbeat = self.approvals.status()
+        self.set_input("approvals", (True, pending, heartbeat))
 
     def _run_log_tails(self):
         """Log tails for the pods the deploy diagnostics show while their

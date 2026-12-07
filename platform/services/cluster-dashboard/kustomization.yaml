@@ -117,5 +117,6 @@ configMapGenerator:
       - pha__loading.py=scripts/pha/loading.py
       - pha__log.py=scripts/pha/log.py
       - pha__rbac.py=scripts/pha/rbac.py
+      - pha__status.py=scripts/pha/status.py
       - pha__triggers.py=scripts/pha/triggers.py
       - pha__watch.py=scripts/pha/watch.py
