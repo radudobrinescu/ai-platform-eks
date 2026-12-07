@@ -353,6 +353,12 @@ spec:
               - { key: dashboard__prom.py, path: dashboard/prom.py }
               - { key: dashboard__snapshot.py, path: dashboard/snapshot.py }
               - { key: dashboard__sources.py, path: dashboard/sources.py }
+              - { key: dashboard__quantities.py, path: dashboard/quantities.py }
+              - { key: dashboard__pods.py, path: dashboard/pods.py }
+              - { key: dashboard__nodes.py, path: dashboard/nodes.py }
+              - { key: dashboard__endpoints.py, path: dashboard/endpoints.py }
+              - { key: dashboard__diagnostics.py, path: dashboard/diagnostics.py }
+              - { key: dashboard__autoscaling.py, path: dashboard/autoscaling.py }
         - name: html
           configMap:
             name: cluster-dashboard-html
