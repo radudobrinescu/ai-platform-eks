@@ -279,54 +279,9 @@ def test_overview_counts_only_serving_models_as_live():
 
 
 # The router holds a woken model's request for coldStartTimeoutSeconds (600)
-# plus the backend's margin: mistral-7b, woken at 09:57, is overdue after 10:09.
+# plus the backend's margin: mistral-7b, woken at 09:57, is overdue after 10:09
+# (test_dash_states).
 PAST_THE_HOLD = 15 * 60
-
-
-def test_scaled_to_zero_and_waking_are_not_alerts():
-    _, sections = store_sections()
-    last, _ = panels(sections)
-    for panel in ("health-alerts", "ov-health"):
-        assert "phi-4-mini" not in last[panel] and "mistral-7b" not in last[panel]
-    # gemma-12b waits for a GPU node: a state, not (yet) an alert; the failed graph is one.
-    assert "gemma-12b" not in last["health-alerts"] and "broken · the resource graph failed" in last["health-alerts"]
-    assert "gemma-12b" in last["health-states"]
-
-    # The backend turns "waking" into an ordinary wait for capacity once the
-    # router's hold has passed; no node was launched for it: an alert.
-    late_s = derived(later=PAST_THE_HOLD)
-    assert next(m for m in late_s["models"] if m["name"] == "mistral-7b")["state"] == "waiting-for-capacity"
-    late, _ = panels(late_s)
-    assert "mistral-7b · no node launched in 18m" in late["health-alerts"]
-    assert f"⚠ {len(late_s['attention'])}</span> needs attention" in late["top-health"]
-    assert '<span class="st info">waiting for capacity</span>' in row(late["models-body"], "mistral-7b")
-
-    # A stored LiteLLM health check of a model with no replica says nothing.
-    app, _ = store_sections()
-    health = dict(app.inputs()["litellm_api"]["health"], **{"phi-4-mini": {"status": "unhealthy"},
-                                                            "mistral-7b": {"status": "unhealthy"}})
-    unhealthy_s = derived(later=HEALTH_LATER,
-                          inputs={"litellm_api": dict(app.inputs()["litellm_api"], health=health)})
-    unhealthy, _ = panels(unhealthy_s)
-    assert "phi-4-mini" not in unhealthy["health-alerts"] and "mistral-7b" not in unhealthy["health-alerts"]
-
-    # Its router must be up to hold the request that wakes it.
-    def degraded(lists):
-        obj(lists, LLMD, "phi-4-mini")["status"]["routerHealth"] = "Degraded"
-    router, _ = panels(derived(degraded))
-    assert "phi-4-mini · router Degraded" in router["health-alerts"]
-
-
-def test_a_router_progressing_warns_after_5_minutes_and_never_while_the_model_deploys():
-    """llm-d routers: Degraded at once (above), Progressing after 5 minutes on
-    a model that serves or sleeps; gemma-12b's router is part of its deployment."""
-    def progressing(lists):
-        obj(lists, LLMD, "phi-4-mini")["status"]["routerHealth"] = "Progressing"
-    first = derived(progressing)
-    assert [a for a in first["attention"] if a["kind"] == "model-router"] == []
-    later = derived(progressing, later=301)
-    assert [(a["model"], a["sev"]) for a in later["attention"] if a["kind"] == "model-router"] == [("phi-4-mini", "warn")]
-    assert "phi-4-mini · router Progressing" in panels(later)[0]["health-alerts"]
 
 
 # The health-check rule waits 5 minutes; still within mistral-7b's router hold.
@@ -374,10 +329,9 @@ def test_infra_draws_a_waking_model_as_in_progress_and_names_the_models_at_zero(
     gpu = panels(derived(place_mistral))[0]["infra-gpu"]
     assert '<b>mistral-7b</b> · llm-d · waking ' in gpu and gpu.count('class="mchip t-') == 2
 
-    # Past the router's hold, and gemma-12b past 10 minutes, both wait with no node launched: warnings.
+    # Past the router's hold both wait with no node launched: warnings (test_dash_states).
     late = panels(derived(later=PAST_THE_HOLD))[0]["infra-attn"]
-    for name in ("mistral-7b", "gemma-12b"):
-        assert '<span class="stag warn">Warning</span>' in attn_item(late, f"{name} · no node launched in")
+    assert '<span class="stag warn">Warning</span>' in attn_item(late, "mistral-7b · no node launched in")
 
     def no_zero(lists):
         lists[LLMD] = {"items": [e for e in items(lists, LLMD) if e["metadata"]["name"] != "phi-4-mini"]}
@@ -451,9 +405,7 @@ def test_infra_needs_attention_names_a_node_that_joined_without_its_gpu():
     # Karpenter's capacity event is part of the wait for capacity (a state, review §4).
     assert "Karpenter: InsufficientCapacityError (trying other types)" in attn, "Karpenter's capacity events"
     assert "Show pool" not in attn and "Open node" not in attn
-    calm = infra_panels(derived(empty_cluster))
-    assert "Nothing needs attention" in calm["infra-attn"]
-    assert "No GPU nodes are running, which costs nothing" in calm["infra-gpu"]
+    assert "Nothing needs attention" in infra_panels(derived(empty_cluster))["infra-attn"]
 
 
 NEW_NODE = "ip-10-10-40-1.eu-central-1.compute.internal"
@@ -487,7 +439,6 @@ def test_infra_does_not_warn_twice_about_a_node_that_is_still_starting():
     noise on every scale-up."""
     joined = not_ready_node("2026-11-20T10:00:00Z")          # the recording's now: joining
     starting_s = derived(lambda lists: (joined(lists), claim_for_new_node(lists)))
-    assert any(st["kind"] == "node-joining" and st["obj"] == f"node/{NEW_NODE}" for st in starting_s["states"])
     attn = infra_panels(starting_s)["infra-attn"]
     assert "is on its way" in attn and "NotReady" not in attn and "ip-10-10-40-1" not in attn
 

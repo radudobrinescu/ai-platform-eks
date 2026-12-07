@@ -337,3 +337,56 @@ def test_the_app_keeps_its_memory_across_derive_passes():
     out_of_sync = [s for s in app.store.section("states") if s["kind"] == "argo-outofsync"]
     assert [s["since"] for s in out_of_sync] == [FIXTURE_NOW]
     assert any(a["kind"] == "argo-outofsync" for a in app.store.section("attention"))
+
+
+# -- Scale to zero (the recorded dev fixture: phi-4-mini at zero, mistral-7b waking) --
+
+def _models_in(attention):
+    return {a.get("model") for a in attention}
+
+
+def test_scaled_to_zero_and_waking_need_no_attention():
+    from test_dash_ui import derived
+    s = derived()
+    assert {m["name"]: m["state"] for m in s["models"] if m["name"] in ("phi-4-mini", "mistral-7b")} == {
+        "phi-4-mini": "scaled-to-zero", "mistral-7b": "waking"}
+    # gemma-12b waits for a GPU node: a state, not (yet) an alert; the failed graph is one.
+    assert _models_in(s["attention"]) == {"broken", None}
+    assert [a["message"] for a in s["attention"] if a.get("model") == "broken"] == ["broken · the resource graph failed"]
+
+
+def test_waking_past_the_routers_hold_is_a_wait_for_capacity():
+    """The router holds a woken model's request for coldStartTimeoutSeconds
+    (600) plus the backend's margin: mistral-7b, woken at 09:57, is an
+    ordinary wait for capacity after 10:09; no node was launched for it."""
+    from test_dash_ui import PAST_THE_HOLD, derived
+    s = derived(later=PAST_THE_HOLD)
+    assert model(s, "mistral-7b")["state"] == "waiting-for-capacity"
+    assert [(a["kind"], a["sev"], a["message"]) for a in s["attention"] if a.get("model") == "mistral-7b"] == [
+        ("model-capacity-wait", "warn", "mistral-7b · no node launched in 18m")]
+
+
+def test_a_stored_health_check_of_a_model_without_a_replica_says_nothing():
+    from dash_testlib import fixture_app
+    from test_dash_ui import HEALTH_LATER, derived
+    api = fixture_app().inputs()["litellm_api"]
+    health = dict(api["health"], **{"phi-4-mini": {"status": "unhealthy"}, "mistral-7b": {"status": "unhealthy"}})
+    s = derived(later=HEALTH_LATER, inputs={"litellm_api": dict(api, health=health)})
+    assert not _models_in(s["attention"]) & {"phi-4-mini", "mistral-7b"}
+
+
+def test_an_llmd_router_degraded_warns_at_once_and_progressing_after_5_minutes():
+    """A model at zero needs its router up to hold the request that wakes it.
+    Progressing warns after 5 minutes on a model that serves or sleeps;
+    gemma-12b's router is part of its deployment."""
+    from test_dash_ui import LLMD, derived, obj
+
+    def router(health):
+        return lambda lists: obj(lists, LLMD, "phi-4-mini")["status"].update(routerHealth=health)
+
+    def routers(s):
+        return [(a["model"], a["sev"], a["message"]) for a in s["attention"] if a["kind"] == "model-router"]
+    assert routers(derived(router("Degraded"))) == [("phi-4-mini", "warn", "phi-4-mini · router Degraded")]
+    assert routers(derived(router("Progressing"))) == []
+    assert routers(derived(router("Progressing"), later=301)) == [
+        ("phi-4-mini", "warn", "phi-4-mini · router Progressing")]
