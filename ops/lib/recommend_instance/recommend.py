@@ -251,7 +251,10 @@ def find_options(
     input_tokens:       int = 0,          # prompt / answer per request (prefill load; 0: not counted)
     output_tokens:      int = 0,
     vram:               "VramEstimate | None" = None,   # the estimate total_need_gb comes from
+    pod_cpu:            int | None = None,   # cores the serving kind requests (default: VLLMEndpoint's)
 ) -> list[Option]:
+    from . import cpu
+    pod_cpu = cpu.KIND_DEFAULT_CPU["VLLMEndpoint"] if pod_cpu is None else pod_cpu
     options: list[Option] = []
 
     for inst in INSTANCES:
@@ -290,6 +293,12 @@ def find_options(
         # workerMemory request.
         if model is not None and inst.mem_gb < host_memory_required_gib(model, weight_q):
             continue   # instance can't host the worker pod even before scheduling overhead
+        # The pod requests its kind's workerCpu (the RGD default, 4 for a
+        # VLLMEndpoint); a node that cannot give it that many cores never runs
+        # it (a 4-vCPU g6.xlarge has 3.9 allocatable; Karpenter launched an
+        # 8-vCPU g7.2xlarge instead, 2026-12-08).
+        if model is not None and cpu.pod_cpu_cap(inst.vcpu) < pod_cpu:
+            continue
 
         nodepool, shared_eligible = _classify_nodepool(
             inst, tp, per_gpu, safety_margin,

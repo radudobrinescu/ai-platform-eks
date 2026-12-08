@@ -326,6 +326,17 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
     return 0
 
 
+def _kind_cpu(args) -> int:
+    """Cores the serving kind's pod requests by default (cpu.KIND_DEFAULT_CPU):
+    the llm-d tiers when asked for (or --min-replicas), else a VLLMEndpoint."""
+    from .cpu import KIND_DEFAULT_CPU
+    if args.tier == "llm-d-disagg":
+        return KIND_DEFAULT_CPU["LLMDDisaggEndpoint"]
+    if args.tier == "llm-d" or args.min_replicas is not None:
+        return KIND_DEFAULT_CPU["LLMDEndpoint"]
+    return KIND_DEFAULT_CPU["VLLMEndpoint"]
+
+
 def _launch_check(args, inst, count: int) -> None:
     """Sets args.quota and args.quota_note: whether the account's EC2 vCPU
     quotas leave room for `count` nodes of `inst` (quotas.py)."""
@@ -575,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
         input_tokens=args.input_tokens,
         output_tokens=args.output_tokens,
         vram=vram,
+        pod_cpu=_kind_cpu(args),
     )
     # A disaggregated tier is only as good as its PD rendering: do not pick a
     # cheaper GPU type for which the site has no pd_cluster recipe and then

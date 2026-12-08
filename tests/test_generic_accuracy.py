@@ -213,3 +213,29 @@ class TestSlidingWindows:
                       attn=arch.attention(cfg))
         held = context.kv_capacity_tokens(m, "fp16", 24, weights_gb=8)
         assert 0 < held < 4_000_000
+
+
+class TestTheNodeGivesThePodItsCores:
+    """Deployed on ai-platform-bench, 2026-12-08: new-model picked g6.xlarge
+    for Qwen2.5-3B, but a VLLMEndpoint's pod requests 4 cores (workerCpu's
+    default) and a 4-vCPU node has 3.9 allocatable: Karpenter launched an
+    8-vCPU g7.2xlarge. A type that cannot give the pod its kind's cores is not
+    an option."""
+
+    def _picks(self, **kw):
+        from recommend_instance import catalog, recommend
+        m = ModelSpec(model_id="org/m", params=int(3e9), num_layers=36, hidden_size=2048, num_heads=16,
+                      num_kv_heads=2, head_dim=128, vocab_size=151936, max_position=32768)
+        opts = recommend.find_options(total_need_gb=8.0, num_heads=16, tp_pin=None, require_in_cluster=True,
+                                      safety_margin=0.10, prices={i.name: i.price_usd_h for i in catalog.INSTANCES},
+                                      max_price=1e9, model=m, **kw)
+        return {o.instance.name for o in opts}, opts[0].instance
+
+    def test_a_vllm_endpoint_needs_more_than_4_vcpus(self):
+        names, pick = self._picks()
+        assert pick.vcpu >= 8 and not {"g6.xlarge", "g5.xlarge", "g6e.xlarge"} & names
+
+    def test_the_llm_d_tier_needs_more_still(self):
+        from recommend_instance.cpu import KIND_DEFAULT_CPU, pod_cpu_cap
+        _names, pick = self._picks(pod_cpu=KIND_DEFAULT_CPU["LLMDEndpoint"])
+        assert pod_cpu_cap(pick.vcpu) >= 8 and pick.vcpu >= 16

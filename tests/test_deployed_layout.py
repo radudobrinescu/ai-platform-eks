@@ -92,7 +92,7 @@ class TestTheLayout:
         assert applied.total_gpus == 8 and applied.parallelism_label == "TP4 × DP2"
 
     def test_without_a_recipe_vllms_own_limit(self):
-        o, _ = _option(qwen7b(), "g6e.xlarge", "bf16")
+        o, _ = _option(qwen7b(), "g6e.2xlarge", "bf16")
         lay = deployed_layout(o, None)
         assert (lay.label, lay.max_seqs, lay.max_seqs_source) == ("1 GPU", th.max_num_seqs(o.instance), "vLLM's default")
 

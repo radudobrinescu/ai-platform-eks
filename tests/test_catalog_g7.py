@@ -119,7 +119,7 @@ def test_the_recommender_rules_are_the_nodepool_rules(pool):
 
 
 @pytest.mark.parametrize("name,rule", [
-    ("g4dn.xlarge", "instance-family NotIn"),          # T4: refused by family name
+    ("g4dn.2xlarge", "instance-family NotIn"),          # T4: refused by family name
     ("p4d.24xlarge", "instance-generation Gte 5"),     # A100: generation 4, below the floor
     ("p4de.24xlarge", "instance-generation Gte 5"),
 ])
@@ -143,10 +143,10 @@ def _options(need_gb, params_b, **kw):
 
 def test_a_type_the_nodepools_refuse_is_listed_as_out_of_cluster():
     opts = {o.instance.name: o for o in _options(8.0, 1.5)}
-    for name in ("g4dn.xlarge", "g4dn.12xlarge", "p4d.24xlarge", "p4de.24xlarge"):
+    for name in ("g4dn.2xlarge", "g4dn.12xlarge", "p4d.24xlarge", "p4de.24xlarge"):
         assert opts[name].nodepool == "out-of-cluster" and not opts[name].shared_eligible, name
         assert any("NodePool" in n for n in opts[name].notes), name
-    assert opts["g5.xlarge"].nodepool == "gpu-inference"
+    assert opts["g5.2xlarge"].nodepool == "gpu-inference"
 
 
 def test_in_cluster_only_drops_the_refused_types():
@@ -155,10 +155,10 @@ def test_in_cluster_only_drops_the_refused_types():
 
 
 def test_a_refused_type_is_never_recommended_ahead_of_an_in_cluster_one():
-    # fp16 runs natively on a T4 and g4dn.xlarge is the cheapest fit, but
+    # fp16 runs natively on a T4 and g4dn.2xlarge is the cheapest fit, but
     # Karpenter cannot launch it: the cheapest in-cluster type is the pick.
     opts = _options(8.0, 1.5)
-    assert opts[0].instance.name == "g6.xlarge"
+    assert opts[0].instance.name == "g6.2xlarge"
     seen_out = False
     for o in opts:
         seen_out = seen_out or not o.in_cluster
@@ -178,8 +178,8 @@ def test_a_refused_type_is_never_the_fleet_pick_ahead_of_an_in_cluster_one():
                                      utilization_factor=0.7, target_users=7, **kw)
 
     # cheaper and meets the SLO, but cannot launch: the in-cluster fleet comes first
-    ranked = sorted([fleet("g4dn.xlarge"), fleet("g6.xlarge", slo_unmet=True)], key=lambda r: r.sort_key)
-    assert [r.option.instance.name for r in ranked] == ["g6.xlarge", "g4dn.xlarge"]
+    ranked = sorted([fleet("g4dn.2xlarge"), fleet("g6.2xlarge", slo_unmet=True)], key=lambda r: r.sort_key)
+    assert [r.option.instance.name for r in ranked] == ["g6.2xlarge", "g4dn.2xlarge"]
 
 
 def test_no_quant_warning_on_blackwell():
@@ -220,7 +220,7 @@ class TestPriceCache:
         path.write_text(json.dumps({"timestamp": time.time(), "region": "eu-central-1", **payload}))
 
     def test_cache_without_the_new_types_is_refetched(self, tmp_path, monkeypatch):
-        self._write(tmp_path, monkeypatch, {"prices": {"g6.xlarge": 0.9}})   # written by the old code
+        self._write(tmp_path, monkeypatch, {"prices": {"g6.2xlarge": 0.9}})   # written by the old code
         assert pricing._load_cached_prices("eu-central-1", [i.name for i in catalog.INSTANCES]) is None
 
     def test_cache_that_looked_up_every_type_is_used(self, tmp_path, monkeypatch):

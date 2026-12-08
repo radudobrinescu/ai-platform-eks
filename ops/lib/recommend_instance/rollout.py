@@ -16,8 +16,10 @@ design), 3 stuck with a cause, 4 still starting at the time limit.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import functools
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,6 +31,8 @@ MIN_TIMEOUT_S = 15 * 60
 # A pod Pending this long with Karpenter's reason and no node launching is stuck.
 UNSCHEDULABLE_PATIENCE_S = 5 * 60
 ANSWERED, STUCK, TIMED_OUT = 0, 3, 4
+# Each line as it happens, also when the output goes to a file or a pipe.
+print = functools.partial(print, flush=True)  # noqa: A001
 
 # vCPU quota and capacity errors in a NodeClaim's Launched condition (EC2 RunInstances / CreateFleet codes).
 QUOTA_ERRORS = ("VcpuLimitExceeded", "MaxSpotInstanceCountExceeded", "InstanceLimitExceeded")
@@ -54,6 +58,7 @@ print(json.dumps({"model": model, "text": out["choices"][0]["text"], "seconds": 
 class Snapshot:
     """What the cluster says about one model at one moment."""
     app: dict | None = None                    # the ArgoCD Application (None: not readable)
+    synced: bool | None = None                 # its revision contains the pushed commit (None: not checked)
     pods: list[dict] = field(default_factory=list)
     nodeclaims: list[dict] = field(default_factory=list)   # created since the deploy
     events: dict[str, str] = field(default_factory=dict)   # pod -> its latest Warning event
@@ -113,8 +118,9 @@ def diagnose(snap: Snapshot, *, sha: str | None, now: datetime, scale_to_zero: b
         if op.get("phase") in ("Failed", "Error"):
             return Status("ArgoCD sync failed", op.get("message", ""), stuck=True,
                           fix=f"kubectl describe application -n {ARGOCD_NAMESPACE} {app['metadata']['name']}")
-        revision = (status.get("sync") or {}).get("revision") or ""
-        if not str(revision).startswith(sha[:7]):
+        revision = str((status.get("sync") or {}).get("revision") or "")
+        synced = snap.synced if snap.synced is not None else revision.startswith(sha[:7])
+        if not synced:
             return Status("ArgoCD is syncing the commit", sha[:7])
     if not snap.pods:
         if scale_to_zero:
@@ -193,7 +199,23 @@ def _items(*args: str) -> list[dict]:
         return []
 
 
-def snapshot(name: str, app: str, since: datetime) -> Snapshot:
+def contains(revision: str, sha: str) -> bool:
+    """Whether ArgoCD's `revision` includes the pushed commit: it is that
+    commit, or a later one (another deploy pushed after it)."""
+    if not revision or revision.startswith(sha[:7]):
+        return bool(revision)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for attempt in (0, 1):
+        r = subprocess.run(["git", "-C", here, "merge-base", "--is-ancestor", sha, revision],
+                           capture_output=True, text=True)
+        if r.returncode in (0, 1):
+            return r.returncode == 0
+        if attempt == 0:      # a revision pushed from elsewhere: fetch it once
+            subprocess.run(["git", "-C", here, "fetch", "-q", "origin"], capture_output=True, text=True)
+    return False
+
+
+def snapshot(name: str, app: str, since: datetime, sha: str | None = None) -> Snapshot:
     pods = _items("pods", "-n", NAMESPACE, "-l", f"app.kubernetes.io/name={name}")
     rc, out = _kubectl("get", "application", app, "-n", ARGOCD_NAMESPACE, "-o", "json")
     try:
@@ -203,15 +225,21 @@ def snapshot(name: str, app: str, since: datetime) -> Snapshot:
     pending = [p for p in pods if _condition(p, "PodScheduled").get("status") == "False"]
     claims, events, logs = [], {}, {}
     if pending:
-        claims = [c for c in _items("nodeclaims")
-                  if (_ts((c.get("metadata") or {}).get("creationTimestamp", "")) or since) >= since
-                  and _condition(c, "Initialized").get("status") != "True"]
+        all_claims = _items("nodeclaims")
+        nominated: set[str] = set()
         for p in pending:
             pname = p["metadata"]["name"]
-            warn = [e for e in _items("events", "-n", NAMESPACE, "--field-selector", f"involvedObject.name={pname}")
-                    if e.get("type") == "Warning"]
+            evs = _items("events", "-n", NAMESPACE, "--field-selector", f"involvedObject.name={pname}")
+            warn = [e for e in evs if e.get("type") == "Warning"]
             if warn:
                 events[pname] = str(warn[-1].get("message", ""))[:300]
+            # Karpenter names the claim it made for the pod: "Pod should schedule on: nodeclaim/<name>".
+            nominated |= {str(e.get("message", "")).rsplit("nodeclaim/", 1)[-1].strip()
+                          for e in evs if e.get("reason") == "Nominated" and "nodeclaim/" in str(e.get("message", ""))}
+        claims = [c for c in all_claims
+                  if (c.get("metadata") or {}).get("name") in nominated
+                  or (not nominated and (_ts((c.get("metadata") or {}).get("creationTimestamp", "")) or since) >= since)]
+        claims = [c for c in claims if _condition(c, "Initialized").get("status") != "True"]
     for p in pods:
         for cs in (p.get("status") or {}).get("containerStatuses") or []:
             if cs.get("restartCount", 0) >= 1 and not cs.get("ready"):
@@ -219,7 +247,9 @@ def snapshot(name: str, app: str, since: datetime) -> Snapshot:
                                    "--previous", "--tail", "40")
                 errors = [ln.strip() for ln in out.splitlines() if "Error" in ln or "error" in ln][-3:]
                 logs[p["metadata"]["name"]] = " | ".join(errors)[-500:]
-    return Snapshot(app=app_doc, pods=pods, nodeclaims=claims, events=events, logs=logs)
+    revision = str((((app_doc or {}).get("status") or {}).get("sync") or {}).get("revision") or "")
+    synced = contains(revision, sha) if app_doc is not None and sha else None
+    return Snapshot(app=app_doc, synced=synced, pods=pods, nodeclaims=claims, events=events, logs=logs)
 
 
 def probe(pod: dict | str) -> tuple[bool, str]:
@@ -247,13 +277,14 @@ def follow(name: str, app: str, *, sha: str | None, expected_s: int, scale_to_ze
         return TIMED_OUT
     limit = max(MIN_TIMEOUT_S, 2 * expected_s)
     started, since = clock(), datetime.now(timezone.utc)
-    print(f"\n{C.BOLD}Following {name}{C.RESET} {C.DIM}(expected ~{max(1, expected_s // 60)} min; "
-          f"Ctrl-C stops following, not the deploy){C.RESET}")
+    expected = f"expected ~{max(1, round(expected_s / 60))} min; " if expected_s else ""
+    since_what = "after the push" if sha else "of following"
+    print(f"\n{C.BOLD}Following {name}{C.RESET} {C.DIM}({expected}Ctrl-C stops following, not the deploy){C.RESET}")
     last = None
     try:
         while True:
             elapsed = clock() - started
-            status = diagnose(take(name, app, since), sha=sha, now=datetime.now(timezone.utc),
+            status = diagnose(take(name, app, since, sha), sha=sha, now=datetime.now(timezone.utc),
                               scale_to_zero=scale_to_zero)
             stamp = f"[{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}]"
             if (status.stage, status.detail) != last:
@@ -269,7 +300,7 @@ def follow(name: str, app: str, *, sha: str | None, expected_s: int, scale_to_ze
             if status.ready_pod:
                 ok, said = ask(status.ready_pod)
                 if ok:
-                    print(f"  {C.GREEN}✓{C.RESET} {said} {C.DIM}({int(elapsed) // 60} min after the push){C.RESET}")
+                    print(f"  {C.GREEN}✓{C.RESET} {said} {C.DIM}({int(elapsed) // 60} min {since_what}){C.RESET}")
                     return ANSWERED
                 last = ("probe", said)
                 print(f"  {C.DIM}{stamp}{C.RESET} ready, but no answer yet: {said}")

@@ -34,7 +34,7 @@ def spec(kv_heads=4, attn=None, heads=28, layers=28, params=7.6e9, hidden=3584):
 
 
 def test_vllm_runs_at_most_256_sequences_on_an_l40s():
-    o, vram = option(spec(), "g6e.xlarge", 1)
+    o, vram = option(spec(), "g6e.2xlarge", 1)
     assert _max_concurrency_for_option(o, vram, 0.1) == 256
 
 

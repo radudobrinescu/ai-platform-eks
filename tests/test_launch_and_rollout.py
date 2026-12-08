@@ -257,3 +257,40 @@ def test_a_claim_not_yet_launched_names_its_candidates():
         {"key": "node.kubernetes.io/instance-type", "operator": "In", "values": ["g6e.xlarge", "g6e.2xlarge"]}]}}
     assert rollout._instance_type(pinned) == "p5.48xlarge"
     assert rollout._instance_type(many) == "one of 2 GPU types"
+
+
+def test_the_claim_karpenter_nominated_for_the_pod(monkeypatch):
+    # Several models deploying at once: a claim made after the deploy started
+    # may be another model's. Karpenter's Nominated event names the pod's own.
+    pod = _pod(scheduled=False)
+    mine = {**_claim("p5e.48xlarge"), "metadata": {**_claim("p5e.48xlarge")["metadata"], "name": "gpu-large-a"}}
+    other = {**_claim("g7.2xlarge"), "metadata": {**_claim("g7.2xlarge")["metadata"], "name": "gpu-inference-b"}}
+    nominated = {"type": "Normal", "reason": "Nominated", "message": "Pod should schedule on: nodeclaim/gpu-large-a"}
+
+    def items(*args):
+        if args[0] == "pods":
+            return [pod]
+        if args[0] == "nodeclaims":
+            return [other, mine]
+        if args[0] == "events":
+            return [nominated]
+        return []
+    monkeypatch.setattr(rollout, "_items", items)
+    monkeypatch.setattr(rollout, "_kubectl", lambda *a, **k: (1, ""))
+    snap = rollout.snapshot("m", "models-inference", NOW - timedelta(minutes=5))
+    assert [c["metadata"]["name"] for c in snap.nodeclaims] == ["gpu-large-a"]
+
+
+def test_a_later_commit_that_contains_the_deploy_is_synced():
+    # Four models deployed one after the other: ArgoCD is on the last push,
+    # which contains the first one's commit.
+    later = rollout.Snapshot(app=_app(revision="ffff999"), synced=True, pods=[_pod()])
+    assert diag(**{k: getattr(later, k) for k in ("app", "synced", "pods")}).stage == "loading the model"
+    behind = rollout.Snapshot(app=_app(revision="0000000"), synced=False)
+    assert diag(app=behind.app, synced=False).stage == "ArgoCD is syncing the commit"
+
+
+def test_contains_follows_git_history():
+    head = __import__("subprocess").run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    parent = __import__("subprocess").run(["git", "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
+    assert rollout.contains(head, parent) and not rollout.contains(parent, head)
