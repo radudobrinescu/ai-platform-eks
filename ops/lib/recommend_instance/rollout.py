@@ -30,6 +30,8 @@ POLL_S = 10
 MIN_TIMEOUT_S = 15 * 60
 # A pod Pending this long with Karpenter's reason and no node launching is stuck.
 UNSCHEDULABLE_PATIENCE_S = 5 * 60
+# A redeploy whose change makes no new pods: after this long its running pods are the deploy's.
+ROLLOUT_GRACE_S = 3 * 60
 ANSWERED, STUCK, TIMED_OUT = 0, 3, 4
 # Each line as it happens, also when the output goes to a file or a pipe.
 print = functools.partial(print, flush=True)  # noqa: A001
@@ -269,9 +271,25 @@ def probe(pod: dict | str) -> tuple[bool, str]:
     return True, f"{answer['model']} answered {answer['text'].strip()[:60]!r} in {answer['seconds']} s"
 
 
+def current_pods(snap: Snapshot, before: set[str], elapsed: float) -> Snapshot:
+    """The snapshot with the pods of this deploy only. A terminating pod never;
+    on a redeploy, the pods that ran before the push only once no new pod has
+    come for ROLLOUT_GRACE_S (the change needed none). Otherwise a pod of the
+    old version, still ready, would answer for the new one (ai-platform-bench,
+    2026-12-08: Ergo redeployed without its draft)."""
+    from dataclasses import replace
+    pods = [p for p in snap.pods if not (p.get("metadata") or {}).get("deletionTimestamp")]
+    new = [p for p in pods if p["metadata"]["name"] not in before]
+    if new or not before:
+        return replace(snap, pods=new)
+    return replace(snap, pods=pods if elapsed >= ROLLOUT_GRACE_S else [])
+
+
 def follow(name: str, app: str, *, sha: str | None, expected_s: int, scale_to_zero: bool = False,
-           C: type, clock=time.monotonic, sleep=time.sleep, take=snapshot, ask=probe) -> int:
-    """Poll until the model answers, is stuck, or the time limit passes."""
+           replacing: bool = False, C: type, clock=time.monotonic, sleep=time.sleep, take=snapshot,
+           ask=probe) -> int:
+    """Poll until the model answers, is stuck, or the time limit passes.
+    `replacing`: the push changed a manifest that was deployed already."""
     if shutil.which("kubectl") is None and take is snapshot:
         print(f"{C.YELLOW}kubectl not found: not following the rollout.{C.RESET}")
         return TIMED_OUT
@@ -280,11 +298,14 @@ def follow(name: str, app: str, *, sha: str | None, expected_s: int, scale_to_ze
     expected = f"expected ~{max(1, round(expected_s / 60))} min; " if expected_s else ""
     since_what = "after the push" if sha else "of following"
     print(f"\n{C.BOLD}Following {name}{C.RESET} {C.DIM}({expected}Ctrl-C stops following, not the deploy){C.RESET}")
-    last = None
+    last, before = None, None
     try:
         while True:
             elapsed = clock() - started
-            status = diagnose(take(name, app, since, sha), sha=sha, now=datetime.now(timezone.utc),
+            snap = take(name, app, since, sha)
+            if before is None:
+                before = {p["metadata"]["name"] for p in snap.pods} if replacing else set()
+            status = diagnose(current_pods(snap, before, elapsed), sha=sha, now=datetime.now(timezone.utc),
                               scale_to_zero=scale_to_zero)
             stamp = f"[{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}]"
             if (status.stage, status.detail) != last:

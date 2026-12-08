@@ -294,3 +294,35 @@ def test_contains_follows_git_history():
     head = __import__("subprocess").run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     parent = __import__("subprocess").run(["git", "rev-parse", "HEAD~1"], capture_output=True, text=True).stdout.strip()
     assert rollout.contains(head, parent) and not rollout.contains(parent, head)
+
+
+class TestARedeploy:
+    """Ergo redeployed without its draft (ai-platform-bench, 2026-12-08): the
+    old pod was still ready right after the push and was asked first."""
+
+    def test_the_pods_from_before_the_push_are_not_the_deploys(self):
+        snap = rollout.Snapshot(pods=[_pod("old", ready=True), _pod("new")])
+        assert [p["metadata"]["name"] for p in rollout.current_pods(snap, {"old"}, 10).pods] == ["new"]
+
+    def test_while_no_new_pod_has_come_there_is_none(self):
+        snap = rollout.Snapshot(pods=[_pod("old", ready=True)])
+        assert rollout.current_pods(snap, {"old"}, 10).pods == []
+        # A change that makes no new pods: after the grace, the running ones count.
+        assert [p["metadata"]["name"] for p in rollout.current_pods(snap, {"old"}, rollout.ROLLOUT_GRACE_S).pods] \
+            == ["old"]
+
+    def test_a_terminating_pod_never_counts(self):
+        gone = _pod("old", ready=True)
+        gone["metadata"]["deletionTimestamp"] = NOW.isoformat()
+        assert rollout.current_pods(rollout.Snapshot(pods=[gone]), set(), 999).pods == []
+
+    def test_follow_waits_for_the_new_pod(self, capsys):
+        old, new = _pod("old", ready=True), _pod("new", ready=True)
+        snaps = iter([rollout.Snapshot(app=_app(), pods=[old]), rollout.Snapshot(app=_app(), pods=[old]),
+                      rollout.Snapshot(app=_app(), pods=[old, _pod("new")]), rollout.Snapshot(app=_app(), pods=[new])])
+        asked = []
+        t = [0.0]
+        code = rollout.follow("m", "models-inference", sha="abc1234def", expected_s=60, replacing=True, C=C,
+                              clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s),
+                              take=lambda *_: next(snaps), ask=lambda pod: asked.append(pod) or (True, "ok"))
+        assert code == rollout.ANSWERED and asked == ["new"]
