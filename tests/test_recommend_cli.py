@@ -210,7 +210,7 @@ class TestTypesWithoutARegionalPrice:
         code, out, _err = self._run(new_model, ["org/m"], "g6", model=_model(3.0))
         assert code == 0
         assert _pick(out) == "g5.xlarge"
-        assert self.FLAG not in out.split("Also fits")[0]   # nothing to flag about the pick
+        assert self.FLAG not in out.split("Instance", 1)[0]   # nothing to flag about the pick
 
     def test_it_is_flagged_in_the_table(self, new_model):
         _code, out, _err = self._run(new_model, ["org/m", "--verbose", "--limit", "40"], "g6", model=_model(3.0))
@@ -325,14 +325,15 @@ class TestMinReplicasEdgeCases:
         assert "fleet of 2+ replicas" not in tier
         assert _manifest(out)["spec"]["minReplicas"] == 0
 
-    def test_the_reason_for_a_fleet_is_unchanged(self, new_model):
+    def test_an_automatic_fleet_is_fixed_on_vllm(self, new_model):
         _code, out, _err = new_model(["org/m", "--users", "2000"])
         assert _fleet_headline(out)[0] >= 2
         serving = next(ln for ln in out.splitlines() if ln.lstrip().startswith("Serving"))
-        assert re.search(r"llm-d, 1–\d+ replicas", serving)
+        assert re.search(r"vLLM, \d+ replicas", serving)
         _code, out, _err = new_model(["org/m", "--users", "2000", "--verbose"])
         tier = next(ln for ln in out.splitlines() if ln.startswith("Serving tier:"))
-        assert "LLMDEndpoint" in tier and "fleet of 2+ replicas" in tier
+        assert "VLLMEndpoint" in tier and "fixed replica" in tier
+        assert "scale to zero" in out
 
     @pytest.mark.parametrize("argv,serving", [
         (["org/m", "--min-replicas", "0"], {"tier": "llm-d", "kind": "LLMDEndpoint", "min_replicas": 0}),
@@ -365,6 +366,7 @@ class TestMinReplicasEdgeCases:
         assert code == 0
         doc = _manifest(out)
         assert doc["kind"] == "VLLMEndpoint" and doc["spec"]["pipelineParallelSize"] == 2
+        assert "scale to zero with llm-d" not in out, "llm-d cannot run pipeline parallelism"
 
 
 def _deploy_command(out: str) -> list[str]:

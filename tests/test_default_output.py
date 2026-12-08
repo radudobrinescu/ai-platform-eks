@@ -4,7 +4,9 @@ number from the source --verbose and the manifest use (2026-12-07).
     <model> · <params> · <precision> · <window>
     → <pick> · <GPUs> · <layout> · <price>
         Speed / Context / Serving / Weights, then ⚠ lines only to act on
-      Also fits ... (when there is an alternative)
+        Tip lines: the other tiers this model can use
+         Instance ... $/hr  $/mo   (the pick and the alternatives, cheapest first)
+      →  <pick>                     recommended
     Cheaper: ... (when there is a concrete one)
     <manifest>
     Deploy: ./platformctl new-model ... --deploy   (details: --verbose)
@@ -102,6 +104,46 @@ class TestShape:
         assert _manifest(new_model([], ergo())) == _manifest(new_model(["--verbose"], ergo()))
 
 
+def _options(out: str) -> list[list[str]]:
+    """The options table's rows, split into cells (the → marker kept)."""
+    lines = out.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.split()[:1] == ["Instance"])
+    rows = []
+    for ln in lines[start + 1:]:
+        if not ln.strip():
+            break
+        rows.append(re.split(r"\s{2,}", ln.strip()))
+    return rows
+
+
+class TestOptionsTable:
+    def test_the_pick_is_in_the_table_and_marked(self, new_model):
+        rows = _options(new_model([], dense()))
+        picked = [r for r in rows if r[0] == "→"]
+        assert len(picked) == 1 and picked[0][-1] == "recommended"
+        assert picked[0][1] == _pick(new_model([], dense())).split()[1]
+
+    @pytest.mark.parametrize("argv", [[], ["--users", "400", "--target-tok-s", "20"]])
+    def test_rows_are_sorted_by_price(self, new_model, argv):
+        rows = _options(new_model(argv, dense()))
+        hourly = [float(next(c for c in r if c.startswith("$")).lstrip("$").replace(",", "")) for r in rows]
+        assert len(rows) >= 2 and hourly == sorted(hourly)
+
+    def test_every_row_has_its_monthly_price(self, new_model):
+        for r in _options(new_model([], dense())):
+            hr, mo = [float(c.lstrip("$").replace(",", "")) for c in r if c.startswith("$")]
+            # monthly comes from the unrounded hourly price: up to half a cent x 730 h apart
+            assert mo == pytest.approx(hr * 730, abs=0.005 * 730 + 1)
+
+    def test_the_pick_is_highlighted_in_colour(self, new_model, monkeypatch):
+        from recommend_instance import render_summary
+        from recommend_instance.ux import _AnsiPalette
+        monkeypatch.setattr(render_summary, "_palette", lambda _on: _AnsiPalette)
+        out = new_model([], dense())
+        row = next(ln for ln in out.splitlines() if "recommended" in ln)
+        assert row.startswith(_AnsiPalette.GREEN + _AnsiPalette.BOLD)
+
+
 class TestNumbers:
     def test_the_headline(self, new_model):
         head = new_model([], ergo()).splitlines()[1]
@@ -152,10 +194,10 @@ class TestServingAndWeights:
     def test_a_fleet_says_what_the_manifest_runs(self, new_model):
         out = new_model(["--users", "400", "--target-tok-s", "20"], dense())
         spec = _manifest(out)["spec"]
-        assert re.match(rf"→ {spec['minReplicas']}–{spec['maxReplicas']}× ", _pick(out))
-        assert f"llm-d, {spec['minReplicas']}–{spec['maxReplicas']} replicas" in _row(out, "Serving")
-        assert f"over {spec['maxReplicas']} replicas" in _row(out, "Speed")
-        assert "per replica" in _row(out, "Cost")
+        assert re.match(rf"→ {spec['replicas']}× ", _pick(out))
+        assert f"vLLM, {spec['replicas']} replicas" in _row(out, "Serving")
+        assert f"over {spec['replicas']} replicas" in _row(out, "Speed")
+        assert f"for {spec['replicas']} replicas" in _row(out, "Cost")
 
     def test_scale_to_zero(self, new_model):
         out = new_model(["--min-replicas", "0"], dense())
@@ -211,5 +253,5 @@ class TestBedrock:
         assert out.splitlines()[1].startswith("amazon.nova-lite-v1:0 · Amazon")
         assert _pick(out).startswith("→ nova-lite · amazon.nova-lite-v1:0")
         assert "$0.06 per 1M input tokens · $0.24 per 1M output tokens" in _row(out, "Price")
-        assert "Also fits" not in out and out.splitlines()[-1].startswith("Deploy:")
+        assert "Instance" not in out and out.splitlines()[-1].startswith("Deploy:")
         assert 'inputCostPerToken: "0.00000006"' in out

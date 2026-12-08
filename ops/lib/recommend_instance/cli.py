@@ -84,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--users", type=int, default=None,
                    help="Total concurrent users to serve (default: 1). "
                         "If one instance can handle all users, recommends a single instance. "
-                        "Otherwise, auto-scales to a fleet of replicas.")
+                        "Otherwise, sizes a fixed-replica VLLMEndpoint; use --tier llm-d for autoscaling.")
     p.add_argument("--tp", type=int, choices=TP_DEGREES,
                    help="Pin tensor-parallel degree (1|2|4|8). Default: consider all.")
     p.add_argument("--instance-type", default=None, metavar="TYPE",
@@ -167,9 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Default: only when no single instance type holds the model.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
-                        "(scale tier), llm-d-disagg=LLMDDisaggEndpoint (prefill/decode split). "
-                        "Default auto: single->vllm, fleet->llm-d, "
-                        "long-context fleet->llm-d-disagg.")
+                        "(autoscaling / scale to zero), llm-d-disagg=LLMDDisaggEndpoint "
+                        "(prefill/decode split, requires the model's pd_cluster recipe). "
+                        "Default auto: VLLMEndpoint; llm-d and llm-d-disagg are explicit choices.")
     p.add_argument("--min-replicas", type=int, default=None, metavar="N",
                    help="llm-d tier only (implies --tier llm-d): the fewest replicas "
                         "KEDA keeps running. 0 = scale to zero: after 10 minutes "
@@ -549,17 +549,30 @@ def main(argv: list[str] | None = None) -> int:
         input_tokens=args.input_tokens,
         output_tokens=args.output_tokens,
     )
-    # A model with a recipe runs on the GPU types it documents (Karpenter then
-    # chooses among them); an explicit --instance-type wins.
+    # A disaggregated tier is only as good as its PD rendering: do not pick a
+    # cheaper GPU type for which the site has no pd_cluster recipe and then
+    # silently serve the aggregated flags to both pools. Only an explicit
+    # --tier llm-d-disagg asks for it; auto stays on VLLMEndpoint.
+    from .render import restrict_to_disaggregated
+    wants_pd = getattr(args, "tier", "auto") == "llm-d-disagg"
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
-        opts, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or "", model.model_id), opts, lambda o: o.instance.gpu)
+        # PD support first: the aggregate recipe's documented GPU types must
+        # not hide the types that have a disaggregated rendering.
+        if wants_pd:
+            opts, pd_note = restrict_to_disaggregated(model, recipe, opts, tp_pin=args.tp)
+            if pd_note:
+                args.gpu_note = pd_note
+        opts, args.gpu_names, documented_note = restrict_to_documented(
+            recipe, opts, lambda o: o.instance.gpu)
+        args.gpu_note = " ".join(x for x in (args.gpu_note, documented_note) if x)
     # The throughput of the layout the manifest will carry, not of plain TP,
     # and the sequences each engine runs at once (--max-num-seqs).
     from .render import _expand_extra_args
     opts = apply_deployed_layouts(opts, recipe, model, args.quant, args.kv_quant, args.users, args.tp,
-                                  user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram)
+                                  user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram,
+                                  kind=("LLMDDisaggEndpoint"
+                                        if getattr(args, "tier", "auto") == "llm-d-disagg" else None))
     opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
     best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
     _settle_speculative(best, recipe_for(model.architecture or "", model.model_id), args)
@@ -665,6 +678,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"({chosen.parallelism_label}). Deploy on the vllm tier (--tier vllm, "
                 f"without --min-replicas), or make the model fit a tensor-parallel "
                 f"layout (--tp N, or a smaller --quant such as int4).")
+
+    # Disaggregation needs the recipe's pd_cluster rendering; do not let a
+    # no-recipe model fall back to the common flags in two pools.
+    if getattr(args, "tier", "auto") == "llm-d-disagg" and best is not None:
+        from .render import require_disaggregated
+        require_disaggregated(model, recipe, best, args)
 
     if args.json:
         print_json(model, vram, opts, best, args, price_src, scaling)

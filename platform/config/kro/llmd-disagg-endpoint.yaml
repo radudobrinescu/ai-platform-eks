@@ -44,6 +44,18 @@ spec:
       model:                "string"
       gpuCount:             "integer | default=1"
       tensorParallelSize:   "integer | default=0"
+      # Per-pool layout from the recipe's pd_cluster rendering (new-model
+      # fills these). 0 = use the common fields above, so existing manifests
+      # are unchanged. The two pools can differ (e.g. prefill TP8, decode
+      # TP1 x DP8).
+      prefillGpuCount:             "integer | default=0"
+      decodeGpuCount:              "integer | default=0"
+      prefillTensorParallelSize:   "integer | default=0"
+      decodeTensorParallelSize:    "integer | default=0"
+      prefillDataParallelSize:     "integer | default=0"
+      decodeDataParallelSize:      "integer | default=0"
+      prefillExpertParallel:       "boolean | default=false"
+      decodeExpertParallel:        "boolean | default=false"
       # DEPRECATED — superseded by prefill/decode Min/MaxReplicas; ignored by this
       # RGD. Retained (not removed) to avoid a breaking CRD change (KRO refuses to
       # drop schema properties in place).
@@ -79,10 +91,17 @@ spec:
       # any other raw vLLM flags (to both pools).
       toolCallParser:       "string"
       extraArgs:            "[]string"
+      # Per-pool recipe flags and environment (new-model fills these from the
+      # recipe's pd_cluster rendering). The common extraArgs/extraEnv apply to
+      # both pools; the role values are appended/merged after them.
+      prefillExtraArgs:     "[]string"
+      decodeExtraArgs:      "[]string"
       # Environment of the vLLM container (a model's recipe: CUDA forward
       # compatibility, start-up timeouts), through a ConfigMap and envFrom.
       # Changing a value does not restart the pods: they read it at start.
       extraEnv:             "map[string]string"
+      prefillExtraEnv:      "map[string]string"
+      decodeExtraEnv:       "map[string]string"
       # Serving layout and precision, as fields rather than raw extraArgs. Each
       # adds its vLLM flag only when set, so a model that sets none of them is
       # served exactly as before. GPUs used = tensor x pipeline x data parallel.
@@ -146,6 +165,28 @@ spec:
           labels:
             app.kubernetes.io/name: ${schema.metadata.name}
         data: ${schema.spec.?extraEnv.orValue({})}
+
+    # Role-specific environment from the recipe's pd_cluster rendering. The
+    # role ConfigMaps follow the common one in envFrom, so a role value wins.
+    - id: llmprefillenv
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${schema.metadata.name}-prefill-env
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+        data: ${schema.spec.?prefillExtraEnv.orValue({})}
+
+    - id: llmdecodeenv
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${schema.metadata.name}-decode-env
+          labels:
+            app.kubernetes.io/name: ${schema.metadata.name}
+        data: ${schema.spec.?decodeExtraEnv.orValue({})}
 
     - id: prefilldeployment
       readyWhen:
@@ -225,20 +266,20 @@ spec:
                   args: >-
                     ${[(schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? "s3://" + platformConfig.data.?modelCacheBucket.orValue("") + "/weights/" + schema.spec.model : schema.spec.model),
                        "--served-model-name", schema.spec.model,
-                       "--tensor-parallel-size", string(schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : schema.spec.gpuCount),
+                       "--tensor-parallel-size", string(schema.spec.prefillTensorParallelSize > 0 ? schema.spec.prefillTensorParallelSize : (schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : (schema.spec.prefillGpuCount > 0 ? schema.spec.prefillGpuCount : schema.spec.gpuCount))),
                        "--max-model-len", string(schema.spec.maxModelLen),
                        "--gpu-memory-utilization", "0.9",
                        "--kv-transfer-config", '{"kv_connector":"NixlConnector","kv_role":"kv_both"}',
                        "--port", "8000",
                        "--disable-access-log-for-endpoints=/health,/metrics,/v1/models"]
                     + (schema.spec.?toolCallParser.orValue("") != "" ? ["--enable-auto-tool-choice", "--tool-call-parser", schema.spec.?toolCallParser.orValue("")] : [])
-                    + (schema.spec.dataParallelSize > 1 ? ["--data-parallel-size", string(schema.spec.dataParallelSize)] : [])
-                    + (schema.spec.expertParallel ? ["--enable-expert-parallel"] : [])
+                    + ((schema.spec.prefillDataParallelSize > 0 ? schema.spec.prefillDataParallelSize : schema.spec.dataParallelSize) > 1 ? ["--data-parallel-size", string(schema.spec.prefillDataParallelSize > 0 ? schema.spec.prefillDataParallelSize : schema.spec.dataParallelSize)] : [])
+                    + ((schema.spec.prefillExpertParallel || schema.spec.expertParallel) ? ["--enable-expert-parallel"] : [])
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
                     + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
-                    + schema.spec.?extraArgs.orValue([])}
+                    + schema.spec.?prefillExtraArgs.orValue([]) + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN
                       valueFrom:
@@ -260,7 +301,7 @@ spec:
                   # pod template it had (no restart on upgrade; an empty list is
                   # not rendered). dyn(): kro type-checks a map literal against
                   # the struct (EnvFromSource has a bool field), proven on kro.
-                  envFrom: '${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}'
+                  envFrom: '${dyn((schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : []) + (schema.spec.?prefillExtraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-prefill-env"}}] : []))}'
                   ports:
                     - name: modelserver
                       containerPort: 8000
@@ -277,11 +318,11 @@ spec:
                     requests:
                       cpu: ${schema.spec.workerCpu}
                       memory: ${schema.spec.workerMemory}
-                      nvidia.com/gpu: ${schema.spec.gpuCount}
+                      nvidia.com/gpu: "${schema.spec.prefillGpuCount > 0 ? schema.spec.prefillGpuCount : schema.spec.gpuCount}"
                     limits:
                       cpu: ${schema.spec.workerCpu}
                       memory: ${schema.spec.workerMemory}
-                      nvidia.com/gpu: ${schema.spec.gpuCount}
+                      nvidia.com/gpu: "${schema.spec.prefillGpuCount > 0 ? schema.spec.prefillGpuCount : schema.spec.gpuCount}"
                   volumeMounts:
                     - name: hf-cache
                       mountPath: /hf-cache
@@ -375,20 +416,20 @@ spec:
                   args: >-
                     ${[(schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? "s3://" + platformConfig.data.?modelCacheBucket.orValue("") + "/weights/" + schema.spec.model : schema.spec.model),
                        "--served-model-name", schema.spec.model,
-                       "--tensor-parallel-size", string(schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : schema.spec.gpuCount),
+                       "--tensor-parallel-size", string(schema.spec.decodeTensorParallelSize > 0 ? schema.spec.decodeTensorParallelSize : (schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : (schema.spec.decodeGpuCount > 0 ? schema.spec.decodeGpuCount : schema.spec.gpuCount))),
                        "--max-model-len", string(schema.spec.maxModelLen),
                        "--gpu-memory-utilization", "0.9",
                        "--kv-transfer-config", '{"kv_connector":"NixlConnector","kv_role":"kv_both"}',
                        "--port", "8200",
                        "--disable-access-log-for-endpoints=/health,/metrics,/v1/models"]
                     + (schema.spec.?toolCallParser.orValue("") != "" ? ["--enable-auto-tool-choice", "--tool-call-parser", schema.spec.?toolCallParser.orValue("")] : [])
-                    + (schema.spec.dataParallelSize > 1 ? ["--data-parallel-size", string(schema.spec.dataParallelSize)] : [])
-                    + (schema.spec.expertParallel ? ["--enable-expert-parallel"] : [])
+                    + ((schema.spec.decodeDataParallelSize > 0 ? schema.spec.decodeDataParallelSize : schema.spec.dataParallelSize) > 1 ? ["--data-parallel-size", string(schema.spec.decodeDataParallelSize > 0 ? schema.spec.decodeDataParallelSize : schema.spec.dataParallelSize)] : [])
+                    + ((schema.spec.decodeExpertParallel || schema.spec.expertParallel) ? ["--enable-expert-parallel"] : [])
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
                     + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
-                    + schema.spec.?extraArgs.orValue([])}
+                    + schema.spec.?decodeExtraArgs.orValue([]) + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN
                       valueFrom:
@@ -410,7 +451,7 @@ spec:
                   # pod template it had (no restart on upgrade; an empty list is
                   # not rendered). dyn(): kro type-checks a map literal against
                   # the struct (EnvFromSource has a bool field), proven on kro.
-                  envFrom: '${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}'
+                  envFrom: '${dyn((schema.spec.?extraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : []) + (schema.spec.?decodeExtraEnv.orValue({}).size() > 0 ? [{"configMapRef": {"name": schema.metadata.name + "-decode-env"}}] : []))}'
                   ports:
                     # vLLM stays named `modelserver` (autoscaling Prometheus keeps
                     # scraping it by that name) but moves to 8200 — the routing
@@ -430,11 +471,11 @@ spec:
                     requests:
                       cpu: ${schema.spec.workerCpu}
                       memory: ${schema.spec.workerMemory}
-                      nvidia.com/gpu: ${schema.spec.gpuCount}
+                      nvidia.com/gpu: "${schema.spec.decodeGpuCount > 0 ? schema.spec.decodeGpuCount : schema.spec.gpuCount}"
                     limits:
                       cpu: ${schema.spec.workerCpu}
                       memory: ${schema.spec.workerMemory}
-                      nvidia.com/gpu: ${schema.spec.gpuCount}
+                      nvidia.com/gpu: "${schema.spec.decodeGpuCount > 0 ? schema.spec.decodeGpuCount : schema.spec.gpuCount}"
                   volumeMounts:
                     - name: hf-cache
                       mountPath: /hf-cache

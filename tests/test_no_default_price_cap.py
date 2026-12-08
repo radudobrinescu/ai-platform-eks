@@ -17,14 +17,14 @@ OREGON = frozenset(i.name for i in catalog.INSTANCES if i.name != "p6-b200.48xla
 
 
 def _table(out: str) -> list[str]:
-    """The pick, then the types under "Also fits", cheapest first."""
+    """The instance column of the options table (the pick included), top to bottom."""
     lines = out.splitlines()
-    rows = [next(ln.split()[1] for ln in lines if ln.startswith("→"))]
-    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("Also fits"))
+    start = next(i for i, ln in enumerate(lines) if ln.split()[:1] == ["Instance"])
+    rows = []
     for ln in lines[start + 1:]:
         if not ln.strip():
             break
-        rows.append(ln.split()[0])
+        rows.append(ln.replace("→", "").split()[0])
     return rows
 
 

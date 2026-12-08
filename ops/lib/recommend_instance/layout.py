@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .catalog import KV_BYTES
-from .recipes import Layout, layout_for, recipe_extra_args
+from .recipes import Layout, layout_extra_args, layout_for, recipe_extra_args
 from .throughput import max_num_seqs
 
 MAX_NUM_SEQS_FLAG = "--max-num-seqs"
@@ -87,15 +87,16 @@ def recipe_layout(recipe, opt, tp_pin: int | None = None) -> Layout | None:
 
 
 def deployed_layout(opt, recipe=None, tp_pin: int | None = None, user_args: list[str] | tuple[str, ...] = (),
-                    kv_quant: str = "fp16", kv_field_set: bool = False) -> Deployed:
+                    kv_quant: str = "fp16", kv_field_set: bool = False,
+                    layout_override: Layout | None = None) -> Deployed:
     """How `opt` is deployed: the recipe's layout for its GPU type when it
     applies, else the option's own tensor x pipeline split. Idempotent: an
     option already carrying the layout gives the same answer.
 
     `user_args` are the --extra-arg tokens; `kv_field_set` is True when the
     manifest sets kvCacheDtype from --kv-quant (then a recipe flag is not
-    passed)."""
-    lay = recipe_layout(recipe, opt, tp_pin)
+    passed). `layout_override` is a disaggregated pool's rendered layout."""
+    lay = layout_override if layout_override is not None else recipe_layout(recipe, opt, tp_pin)
     if lay is not None:
         tp, dp, pp = lay.tp, lay.dp, 1
     else:
@@ -103,7 +104,8 @@ def deployed_layout(opt, recipe=None, tp_pin: int | None = None, user_args: list
     user = list(user_args)
     from .recipes import flag_names
     user_flags = flag_names(user) | ({KV_CACHE_DTYPE_FLAG} if kv_field_set else set())
-    passed = user + recipe_extra_args(recipe, user_flags, lay, opt.instance.gpu)
+    passed = (user + layout_extra_args(lay, user_flags) if layout_override is not None
+              else user + recipe_extra_args(recipe, user_flags, lay, opt.instance.gpu))
     seqs = _int(flag_value(passed, MAX_NUM_SEQS_FLAG))
     if seqs is None:
         seqs, source = max_num_seqs(opt.instance), "vLLM's default"

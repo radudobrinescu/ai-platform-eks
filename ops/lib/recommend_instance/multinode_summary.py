@@ -11,7 +11,8 @@ from . import summary_parts as sp
 from .catalog import dedicated_nodepool, efa_interfaces
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
 from .model import ModelSpec
-from .multinode import LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label
+from .multinode import (LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label,
+                        recipe_layout_note)
 from .recipes import recipe_for
 from .scaling import MIN_USABLE_TOK_S, users_for
 from .throughput import per_user_tok_s
@@ -72,16 +73,14 @@ def weights_text(vram: VramEstimate, opt: MultiNodeOption, args) -> str:
 def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, price_src: str) -> list[str]:
     from .precision import deploy_problem
     from .render_summary import weights_warnings
-    inst, recipe = opt.instance, recipe_for(model.architecture or "", model.model_id)
+    inst = opt.instance
     out = [deploy_problem(model, args.quant, args.kv_quant, short=True) or ""]
     if opt.price_usd_h > args.max_price:
         out.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: no group of nodes "
                    f"holds the model for less.")
     if inst.needs_capacity_block:
         out.append(f"{inst.name} needs a Capacity Block: ./platformctl capacity {inst.name} --count {opt.nodes}.")
-    if recipe is not None:
-        out.append(f"{sp.recipe_words(recipe, model.model_id)} documents no multi-node layout: "
-                   f"{label(deployed(opt, model, args))} across nodes is untested for this model.")
+    out.append(recipe_layout_note(model, opt, args))
     out.append(getattr(args, "gpu_note", ""))
     if "⚠" in price_src:
         out.append(f"Prices are a static list, not {args.region}'s: --refresh-prices with AWS credentials.")

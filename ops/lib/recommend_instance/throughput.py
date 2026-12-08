@@ -88,6 +88,13 @@ TP_LAYER_LATENCY_BY_ARCH = {"Ampere": 0.13e-3, "Hopper": 0.06e-3, "Blackwell": 0
 # figure above.
 EP_LAYER_LATENCY_S = 0.21e-3
 EP_LAYER_LATENCY_BY_ARCH = {"Hopper": 0.21e-3, "Blackwell": 0.0}
+# Tensor parallel across nodes (a recipe's multi_node_tp/tep): every layer's
+# all-reduces cross EFA instead of NVLink. Not measured on this platform: an
+# assumption from NCCL's small-message all-reduce latency over EFA (tens of
+# microseconds each, two per layer), set high so the estimate does not
+# overstate the speed. Expert parallelism adds its all-to-all across nodes.
+INTER_NODE_TP_LAYER_LATENCY_S = 0.25e-3
+INTER_NODE_EP_LAYER_LATENCY_S = 0.40e-3
 # An MoE step's fixed work (router, top-k, token permute and unpermute,
 # grouped-GEMM launches): 3.75 ms. A small-active MoE's step is mostly this.
 # Per step, not per layer: per layer generalised worse to the model left out
@@ -175,7 +182,10 @@ def _active_params(model: ModelSpec) -> float:
 
 def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "fp16", *, tp: int = 1,
                  pp: int = 1, dp: int = 1, context: int = 1024, expert_parallel: bool = False,
-                 shared_mode: bool = False, input_tokens: int = 0, output_tokens: int = 0) -> StepProfile:
+                 shared_mode: bool = False, input_tokens: int = 0, output_tokens: int = 0,
+                 nodes: int = 1) -> StepProfile:
+    """`nodes` > 1: the tensor-parallel group spans that many nodes (its
+    all-reduces cross EFA); 1: it stays inside one node."""
     from .vram import kv_bytes
     bw = inst.hbm_bandwidth_tb_s * 1e12 * max(1, tp)
     if shared_mode:
@@ -194,7 +204,11 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
     flops = (GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp)
              * (DECODE_MFU_MOE if moe_model else DECODE_MFU))
     comm = 0.0
-    if tp > 1:
+    if tp > 1 and nodes > 1:
+        comm = model.num_layers * INTER_NODE_TP_LAYER_LATENCY_S
+        if moe and expert_parallel:
+            comm += model.num_layers * INTER_NODE_EP_LAYER_LATENCY_S
+    elif tp > 1:
         tp_lat = (TP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, TP_LAYER_LATENCY_S[True]) if inst.has_nvlink
                   else TP_LAYER_LATENCY_S[False])
         comm = model.num_layers * tp_lat

@@ -45,7 +45,8 @@ from .catalog import INSTANCES
 from .model import _SSL_CONTEXT   # the CA bundle that works for Hugging Face here
 from . import speculative
 from .paths import is_valid_image_ref
-from .recipes import CUDA_COMPAT_LD_LIBRARY_PATH, Layout, Recipe, _flag_groups, gpu_name
+from .recipes import (CUDA_COMPAT_LD_LIBRARY_PATH, EXPERT_PARALLEL_FLAG, Disaggregated, Layout, MultiNodeRecipe,
+                      Recipe, _flag_groups, _HF_MODEL_ID, gpu_name)
 
 SITE = "https://recipes.vllm.ai"
 TIMEOUT_S = 10
@@ -56,6 +57,8 @@ HARDWARE_GPU = MappingProxyType({
     "h100": "H100 80GB", "h200": "H200 141GB", "b200": "B200 180GB", "b300": "B300 288GB",
     "l40s": "L40S", "rtx_pro_6000": "RTX PRO 6000",
 })
+# The reverse, for the site's per-hardware renderings.
+CATALOG_HARDWARE = MappingProxyType({gpu: hw for hw, gpu in HARDWARE_GPU.items()})
 # A catalog GPU label -> its generation, the recipe format's generation keys
 # (hopper, blackwell, ada, ampere): the catalog's arch_family.
 GPU_GENERATION = MappingProxyType({i.gpu: (i.arch_family or "").lower() for i in INSTANCES})
@@ -88,10 +91,15 @@ class RecipeUnavailable(Exception):
 
 
 _CACHE: dict[str, tuple[Recipe | None, str]] = {}
+_DISAGG_CACHE: dict[tuple[str, str], tuple[Disaggregated | None, str]] = {}
+_MULTI_CACHE: dict[tuple[str, str, int, str], tuple[MultiNodeRecipe | None, str]] = {}
 
 
 def clear_cache() -> None:
     _CACHE.clear()
+    _DISAGG_CACHE.clear()
+    _MULTI_CACHE.clear()
+    _HW_CACHE.clear()
 
 
 def _fetch(url: str) -> dict | None:
@@ -212,10 +220,12 @@ def _parser(name: str, what: str) -> str:
     return name
 
 
-def _keep(args: tuple[str, ...]) -> tuple[str, ...]:
-    """Raw flags without the ones the platform sets itself."""
+def _keep(args: tuple[str, ...], extra_flags: frozenset[str] = frozenset()) -> tuple[str, ...]:
+    """Raw flags without the ones the platform sets itself (plus `extra_flags`
+    for the multi-node launcher's own rendezvous/parallelism flags)."""
+    skip = PLATFORM_FLAGS | extra_flags
     return tuple(t for g in _flag_groups(args)
-                 if g[0] not in PLATFORM_FLAGS and not g[0].startswith(_DP_DEPLOYMENT_PREFIX) for t in g)
+                 if g[0] not in skip and not g[0].startswith(_DP_DEPLOYMENT_PREFIX) for t in g)
 
 
 def _json_args(value) -> tuple[str, ...]:
@@ -279,7 +289,8 @@ def _layouts(doc: dict) -> dict[str, Layout]:
     chosen: dict[str, dict] = {}
     for preset in (doc.get("presets") or {}).values():
         gpu = HARDWARE_GPU.get(str((preset or {}).get("hardware", "")))
-        if gpu is None or str(preset.get("strategy", "")).startswith("multi_node"):
+        if gpu is None or str(preset.get("strategy", "")) in ("pd_cluster",) \
+                or str(preset.get("strategy", "")).startswith("multi_node"):
             continue
         if gpu not in chosen or (preset.get("default") and not chosen[gpu].get("default")):
             chosen[gpu] = preset
@@ -319,6 +330,20 @@ def _overrides(doc: dict) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[t
     return args_out, env_out
 
 
+def _multi_node_strategies(doc: dict) -> tuple[str, ...]:
+    """The multi-node strategies the site offers this model (its alternatives
+    and presets), e.g. multi_node_tp_pp for TP inside a node + PP across."""
+    found = {k for k in ((doc.get("recommended_command") or {}).get("alternatives") or {})
+             if str(k).startswith("multi_node_")}
+    for p in (doc.get("presets") or {}).values():
+        if isinstance(p, dict) and str(p.get("strategy", "")).startswith("multi_node_"):
+            found.add(str(p["strategy"]))
+    for s in doc.get("compatible_strategies") or ():
+        if str(s).startswith("multi_node_"):
+            found.add(str(s))
+    return tuple(sorted(found))
+
+
 def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
     """The platform's Recipe for a recipes.vllm.ai recipe document."""
     meta, model = doc.get("meta") or {}, doc["model"]
@@ -336,9 +361,11 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
     if image:
         env.setdefault("LD_LIBRARY_PATH", CUDA_COMPAT_LD_LIBRARY_PATH)   # a recipe's own path wins
 
-    strategies = [str((doc.get("recommended_command") or {}).get("strategy", ""))]
+    recommended_strategy = str((doc.get("recommended_command") or {}).get("strategy", ""))
+    strategies = [recommended_strategy] if recommended_strategy != "pd_cluster" else []
     strategies += [str(p.get("strategy", "")) for p in (doc.get("presets") or {}).values()
-                   if isinstance(p, dict) and p.get("hardware") in HARDWARE_GPU]
+                   if isinstance(p, dict) and p.get("hardware") in HARDWARE_GPU
+                   and p.get("strategy") != "pd_cluster"]
     hardware = meta.get("hardware") or {}
     gpu_args, gpu_env = _overrides(doc)
     if any(p.get("hardware") not in HARDWARE_GPU or str(p.get("strategy", "")).startswith("multi_node")
@@ -362,5 +389,286 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         unsupported_gpus=tuple(sorted(gpu_name(HARDWARE_GPU[h]) for h, s in hardware.items()
                                       if s == "unsupported" and h in HARDWARE_GPU)),
         notes=tuple(notes),
+        default_hardware=str((doc.get("recommended_command") or {}).get("hardware") or ""),
+        multi_node_strategies=_multi_node_strategies(doc),
+        documented_hardware=tuple(str(h) for h, s in hardware.items() if s != "unsupported"),
+        rendered_hardware=tuple(str(h) for h in ((doc.get("recommended_command") or {}).get("by_hardware") or {})),
     )
 
+
+# --------------------------------------------------------------------------- #
+# Disaggregated (prefill/decode) recipes                                      #
+# --------------------------------------------------------------------------- #
+# The generic recipe above is one command for every serving tier. The site's
+# pd_cluster rendering is different: it gives each pool its own arguments,
+# environment and parallelism (decode may use FULL_DECODE_ONLY CUDA graphs, a
+# different --max-num-seqs or a DEP layout). new-model reads that rendering for
+# the GPU type it is about to deploy instead of reusing the aggregated recipe.
+
+# Environment the LLMDDisaggEndpoint RGD sets itself, or that only makes sense
+# in the site's own two-host launcher. Everything else is the recipe's.
+_PLATFORM_DISAGG_ENV = frozenset({
+    "CUDA_VISIBLE_DEVICES", "VLLM_NIXL_SIDE_CHANNEL_HOST", "VLLM_NIXL_SIDE_CHANNEL_PORT",
+    "VLLM_HOST_IP", "UCX_TLS",
+})
+_DISAGG_ENV_PREFIXES = ("HCCL_",)
+
+
+def _positive(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _role_env(value, what: str) -> tuple[tuple[str, str], ...]:
+    """The role's environment minus the platform's NIXL/host wiring and any
+    unresolved $PLACEHOLDER (the site's multi-node launcher's)."""
+    env = _env(value, what)
+    return tuple((k, v) for k, v in env.items()
+                 if k not in _PLATFORM_DISAGG_ENV and not k.startswith(_DISAGG_ENV_PREFIXES)
+                 and "$" not in v)
+
+
+def _role_args(role: dict, what: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(all, applied) vLLM arguments of one PD role. `argv` is the site's
+    rendered command, so it includes the model's base flags, its features and
+    the strategy's own flags; the platform's fields are removed from `applied`."""
+    argv = role.get("argv")
+    if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"] \
+            or not all(isinstance(a, str) for a in argv):
+        raise ValueError(f"{what} has no rendered vllm serve argv")
+    raw = _strs(argv[3:], f"{what}.argv")
+    # LLMDDisaggEndpoint owns the NIXL wiring, so a role's KV-transfer flag is
+    # not copied (the aggregated tiers keep whatever their recipe states).
+    applied = tuple(t for g in _flag_groups(_keep(raw)) if g[0] != "--kv-transfer-config" for t in g)
+    return raw, applied
+
+
+def _role_layout(doc: dict, role_name: str) -> tuple[Layout, bool]:
+    role = doc.get(role_name)
+    if not isinstance(role, dict):
+        raise ValueError(f"pd_cluster has no {role_name} role")
+    what = f"pd_cluster.{role_name}"
+    raw, applied = _role_args(role, what)
+    tp = _positive(role.get("tp")) or _positive(_flag_value(raw, "--tensor-parallel-size"))
+    dp = (_positive(role.get("dpSize")) or _positive(role.get("dpLocal"))
+          or _positive(_flag_value(raw, "--data-parallel-size")) or 1)
+    if not tp:
+        raise ValueError(f"{what} has no tensor-parallel width")
+    nodes = _positive(role.get("nodes"))
+    if nodes > 1:
+        raise ValueError(f"{what} is a {nodes}-node pool; LLMDDisaggEndpoint runs one node per pool")
+    env = dict(_role_env(doc.get("env"), "pd_cluster.env"))
+    env.update(dict(_role_env(role.get("env"), f"{what}.env")))
+    parallelism = str(role.get("parallelism", ""))
+    expert = parallelism in ("tep", "dep") or any(
+        g[0] == EXPERT_PARALLEL_FLAG for g in _flag_groups(raw))
+    return Layout(tp=tp, dp=dp, extra_args=applied, env=tuple(env.items())), expert
+
+
+def disaggregated_from_json(doc: dict, model_id: str, gpu: str = "", source: str = "") -> Disaggregated:
+    """The platform's prefill/decode recipe for one GPU type, from the site's
+    `pd_cluster` rendering. The platform owns the model id, TP/DP fields,
+    parsers, ports and NIXL wiring; `_keep` removes those from the role args."""
+    if not isinstance(doc, dict) or doc.get("strategy") != "pd_cluster":
+        raise ValueError("not a pd_cluster rendering")
+    prefill, prefill_ep = _role_layout(doc, "prefill")
+    decode, decode_ep = _role_layout(doc, "decode")
+    return Disaggregated(prefill=prefill, decode=decode,
+                         prefill_expert_parallel=prefill_ep, decode_expert_parallel=decode_ep,
+                         source=source or f"{SITE}/{model_id}")
+
+
+def lookup_disaggregated(model_id: str, gpu: str, default_hardware: str = "") -> Disaggregated | None:
+    """The recipe's prefill/decode pools for `gpu`, read once per model and
+    GPU type; None when the site has no PD rendering for it."""
+    if not _HF_MODEL_ID.match(model_id or "") or gpu not in CATALOG_HARDWARE:
+        return None
+    key = (model_id, gpu)
+    if key not in _DISAGG_CACHE:
+        _DISAGG_CACHE[key] = _read_disaggregated(model_id, gpu, default_hardware)
+    return _DISAGG_CACHE[key][0]
+
+
+def disaggregated_for(recipe: Recipe | None, model_id: str, gpu: str) -> Disaggregated | None:
+    """`recipe`'s own PD pools for `gpu`, else the site's rendering. Without a
+    base recipe there is nothing to apply the PD rendering to."""
+    if recipe is None:
+        return None
+    local = (getattr(recipe, "disaggregated", {}) or {}).get(gpu) if recipe else None
+    if local is not None:
+        return local
+    return lookup_disaggregated(model_id, gpu,
+                                default_hardware=getattr(recipe, "default_hardware", "") if recipe else "")
+
+
+def lookup_disaggregated_note(model_id: str, gpu: str) -> str:
+    """Why lookup_disaggregated() returned None, when that is worth saying."""
+    return _DISAGG_CACHE.get((model_id, gpu), (None, ""))[1]
+
+
+def _read_disaggregated(model_id: str, gpu: str, default_hardware: str) -> tuple[Disaggregated | None, str]:
+    hw = CATALOG_HARDWARE[gpu]
+    legacy = f"{SITE}/{model_id}/strategies/pd_cluster.json"
+    if hw == default_hardware:
+        source, url = legacy, legacy
+    else:
+        source = f"{SITE}/{model_id}/hw/{hw}/strategies/pd_cluster.json"
+        url = source
+    try:
+        doc = _fetch(url)
+        if doc is None and url != legacy:
+            # The default-hardware rendering lives at the legacy path.
+            candidate = _fetch(legacy)
+            if isinstance(candidate, dict) and candidate.get("hardware") == hw:
+                doc, source = candidate, legacy
+    except RecipeUnavailable as e:
+        return None, f"could not reach the disaggregated recipe on recipes.vllm.ai ({e})"
+    if doc is None:
+        return None, f"recipes.vllm.ai has no pd_cluster recipe for {gpu}"
+    try:
+        return disaggregated_from_json(doc, model_id, gpu, source), ""
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        return None, f"could not read the disaggregated recipe for {model_id} on {gpu} ({e})"
+
+
+# --------------------------------------------------------------------------- #
+# Multi-node (tensor parallel within a node, pipeline parallel across nodes)   #
+# --------------------------------------------------------------------------- #
+# MultiNodeEndpoint is the site's multi_node_tp_pp strategy. Other multi-node
+# strategies (multi_node_tp/tep/dep) put all tensor/data parallelism across
+# nodes, which this platform's RGD does not run; the recipe still documents
+# them, and the output says so instead of claiming there is no multi-node
+# recipe.
+
+_MN_STRATEGIES = ("multi_node_tp_pp", "multi_node_tp", "multi_node_tep")
+_MN_PLATFORM_FLAGS = frozenset({"--nnodes", "--node-rank", "--master-addr", "--headless"})
+
+
+def _multi_node_from_json(doc: dict, model_id: str, source: str = "") -> MultiNodeRecipe:
+    strategy = str((doc or {}).get("strategy", ""))
+    if strategy not in _MN_STRATEGIES:
+        raise ValueError(f"not a multi-node rendering this platform runs: {strategy or 'unknown'}")
+    argv = doc.get("head_argv")
+    if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"] \
+            or not all(isinstance(a, str) for a in argv):
+        raise ValueError(f"{strategy} has no rendered vllm serve head_argv")
+    raw = _strs(argv[3:], f"{strategy}.head_argv")
+    return MultiNodeRecipe(
+        strategy=strategy,
+        tp=_positive(_flag_value(raw, "--tensor-parallel-size")),
+        pp=_positive(_flag_value(raw, "--pipeline-parallel-size")) or 1,
+        extra_args=_keep(raw, _MN_PLATFORM_FLAGS),
+        env=_role_env(doc.get("env"), f"{strategy}.env"),
+        expert_parallel=any(g[0] == EXPERT_PARALLEL_FLAG for g in _flag_groups(raw)),
+        source=source or f"{SITE}/{model_id}",
+    )
+
+
+def lookup_multi_node(model_id: str, gpu: str, nodes: int = 2,
+                      default_hardware: str = "", strategy: str = "multi_node_tp_pp") -> MultiNodeRecipe | None:
+    """The recipe's multi-node rendering for `gpu` and `strategy`, read once
+    per model/GPU/node count; None when the site does not offer one."""
+    if not _HF_MODEL_ID.match(model_id or "") or gpu not in CATALOG_HARDWARE \
+            or strategy not in _MN_STRATEGIES:
+        return None
+    key = (model_id, gpu, nodes, strategy)
+    if key not in _MULTI_CACHE:
+        _MULTI_CACHE[key] = _read_multi_node(model_id, gpu, nodes, default_hardware, strategy)
+    return _MULTI_CACHE[key][0]
+
+
+def lookup_multi_node_note(model_id: str, gpu: str, nodes: int = 2, strategy: str = "multi_node_tp_pp") -> str:
+    return _MULTI_CACHE.get((model_id, gpu, nodes, strategy), (None, ""))[1]
+
+
+def _read_multi_node(model_id: str, gpu: str, nodes: int, default_hardware: str,
+                     strategy: str) -> tuple[MultiNodeRecipe | None, str]:
+    hw = CATALOG_HARDWARE[gpu]
+    legacy = f"{SITE}/{model_id}/strategies/{strategy}.json"
+    if hw == default_hardware:
+        source, url = legacy, legacy
+    else:
+        source = f"{SITE}/{model_id}/hw/{hw}/strategies/{strategy}.json"
+        url = source
+    try:
+        doc = _fetch(url)
+        if doc is None and url != legacy:
+            candidate = _fetch(legacy)
+            if isinstance(candidate, dict) and candidate.get("hardware") == hw:
+                doc, source = candidate, legacy
+    except RecipeUnavailable as e:
+        return None, f"could not reach the multi-node recipe on recipes.vllm.ai ({e})"
+    if doc is None:
+        return None, f"recipes.vllm.ai has no {strategy} recipe for {gpu}"
+    try:
+        return _multi_node_from_json(doc, model_id, source), ""
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        return None, f"could not read the multi-node recipe for {model_id} on {gpu} ({e})"
+
+
+def multi_node_for(recipe: Recipe | None, model_id: str, gpu: str,
+                   nodes: int) -> tuple[MultiNodeRecipe | None, str]:
+    """The recipe's multi-node rendering for `gpu`, or why there is none.
+
+    MultiNodeEndpoint runs TP inside a node and PP across nodes: the site's
+    multi_node_tp_pp. Its multi_node_tp/tep (TP across every GPU of the group)
+    are used for their flags and environment; the layout stays the
+    platform's, and the output says so. multi_node_dep needs data parallel
+    across nodes, which the RGD does not run. The reason names what the
+    recipe documents rather than claiming it documents nothing."""
+    if recipe is None:
+        return None, ""
+    if getattr(recipe, "platform_recipe", False):
+        return None, "the platform's built-in recipe documents no multi-node layout"
+    strategies = tuple(getattr(recipe, "multi_node_strategies", ()) or ())
+    if not strategies:
+        return None, "the recipe documents no multi-node layout"
+    usable = [s for s in _MN_STRATEGIES if s in strategies]
+    if not usable:
+        return None, (f"the recipe documents only {', '.join(strategies)} (data parallel across nodes), "
+                      f"which MultiNodeEndpoint does not run")
+    errors = []
+    for strategy in usable:
+        mn = lookup_multi_node(model_id, gpu, nodes,
+                               default_hardware=getattr(recipe, "default_hardware", ""), strategy=strategy)
+        if mn is not None:
+            return mn, ""
+        note = lookup_multi_node_note(model_id, gpu, nodes, strategy)
+        if note and not note.startswith("recipes.vllm.ai has no "):
+            errors.append(note)            # unreachable, unreadable: say so
+    if errors:
+        return None, "; ".join(dict.fromkeys(errors))
+    where = multi_node_gpus(recipe, model_id)
+    on = f" (it has one for {', '.join(where)})" if where else ""
+    return None, f"the recipe documents {', '.join(strategies)}, but has no multi-node rendering for {gpu}{on}"
+
+
+_HW_CACHE: dict[str, tuple[str, ...]] = {}
+
+
+def multi_node_gpus(recipe: Recipe, model_id: str) -> list[str]:
+    """The EC2 GPU types the site renders a multi-node strategy for this model
+    on, that MultiNodeEndpoint can use: the default hardware's from the recipe
+    itself, the others from their /hw/<id>.json (read once each)."""
+    out = []
+    default = getattr(recipe, "default_hardware", "")
+    for hw in dict.fromkeys([default, *getattr(recipe, "rendered_hardware", ())]):
+        if hw not in HARDWARE_GPU:
+            continue
+        if hw == default:
+            strategies = tuple(getattr(recipe, "multi_node_strategies", ()) or ())
+        else:
+            url = f"{SITE}/{model_id}/hw/{hw}.json"
+            if url not in _HW_CACHE:
+                try:
+                    doc = _fetch(url) or {}
+                except RecipeUnavailable:
+                    doc = {}
+                _HW_CACHE[url] = tuple(str(k) for k in (doc.get("alternatives") or {}))
+            strategies = _HW_CACHE[url]
+        if any(s in strategies for s in _MN_STRATEGIES):
+            out.append(HARDWARE_GPU[hw])
+    return sorted(out)

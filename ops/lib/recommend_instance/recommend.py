@@ -398,17 +398,36 @@ def find_options(
 
 def apply_deployed_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
                            users: int, tp_pin: int | None = None, *, user_args: tuple[str, ...] = (),
-                           vram=None) -> list[Option]:
+                           vram=None, kind: str | None = None) -> list[Option]:
     """Options as the manifest serves them (layout.deployed_layout): the
     recipe's layout for their GPU type when it applies, one engine of `tp`
     GPUs per data-parallel rank, and every engine's running-sequence limit
     (--max-num-seqs). A single stream runs on one engine, so it gets that
     engine's bandwidth, not the node's (Ergo on 8x H200, TP4 x DP2: TP8
-    overstated it about 1.7x); the users beyond the limit queue."""
+    overstated it about 1.7x); the users beyond the limit queue.
+
+    For `kind="LLMDDisaggEndpoint"`, the decode pool's rendered layout is the
+    one that answers users (it holds the sessions); the manifest carries both
+    roles' layouts."""
+    from . import vllm_recipes
     from .layout import deployed_layout, kv_field_is_set
     kv_set = kv_field_is_set(model, weight_q, kv_q, user_args)
-    return [_deployed(o, deployed_layout(o, recipe, tp_pin, user_args, kv_q, kv_set), recipe, model, weight_q,
-                      users, vram) for o in opts]
+    out = []
+    for o in opts:
+        role_layout = None
+        role_ep = None
+        if kind == "LLMDDisaggEndpoint":
+            disagg = vllm_recipes.disaggregated_for(recipe, model.model_id, o.instance.gpu)
+            fits = (disagg is not None
+                    and (tp_pin is None or (disagg.prefill.tp == tp_pin
+                                            and disagg.decode.tp == tp_pin))
+                    and max(disagg.prefill.gpus, disagg.decode.gpus) <= o.instance.num_gpus)
+            if fits:
+                role_layout = disagg.decode
+                role_ep = disagg.decode_expert_parallel
+        lay = deployed_layout(o, recipe, tp_pin, user_args, kv_q, kv_set, layout_override=role_layout)
+        out.append(_deployed(o, lay, recipe, model, weight_q, users, vram, expert_override=role_ep))
+    return out
 
 
 def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
@@ -417,14 +436,17 @@ def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q:
     return apply_deployed_layouts(opts, recipe, model, weight_q, kv_q, users, tp_pin)
 
 
-def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram) -> Option:
+def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram,
+              expert_override: bool | None = None) -> Option:
     """One option on its deployed layout: speed, memory per GPU, sequence limit."""
     from dataclasses import replace
 
     from .layout import per_gpu_need_gb
     # The manifest sets expertParallel from the recipe on more than one GPU,
-    # with or without a documented layout (render.build_endpoint_yaml).
-    ep = bool(getattr(recipe, "expert_parallel", False)) and lay.gpus > 1
+    # with or without a documented layout (render.build_endpoint_yaml). A
+    # disaggregated role carries its own.
+    ep = (bool(getattr(recipe, "expert_parallel", False)) if expert_override is None else expert_override) \
+        and lay.gpus > 1
     base = o.step
     ss, step, moe, per_gpu = o.single_stream_tok_s, base, o.moe, o.per_gpu_need_gb
     if (lay.recipe_layout is not None or ep != o.expert_parallel) and model is not None:

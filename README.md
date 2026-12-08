@@ -20,6 +20,8 @@ templates, so you get production-grade serving from a short spec instead of deep
 
 **Stack:** Amazon EKS (ArgoCD · KRO) · AWS ALB · Karpenter · vLLM · LiteLLM · Open WebUI · Langfuse - with an optional **llm-d + Gateway API Inference Extension** scale tier.
 
+New to the platform? Read [Ship AI Models Like You Ship Code: a Self-service Inference Platform on Amazon EKS](https://builder.aws.com/content/2rkzxANLmLWqyDvuf2cLxHJAQB2/ship-ai-models-like-you-ship-code-a-self-service-inference-platform-on-amazon-eks) for a guided introduction to the architecture and the GitOps workflow.
+
 ## Architecture
 
 Baseline EKS Cluster via terraform as per [Automated Provisioning of Application-Ready Amazon EKS Clusters](https://github.com/aws-solutions-library-samples/guidance-for-automated-provisioning-of-application-ready-amazon-eks-clusters) solution.
@@ -113,7 +115,7 @@ identity that created it.
 > GPU nodes and the cluster incur significant cost; use [Cleanup](#cleanup) to
 > remove the environment when finished. See [SECURITY.md](SECURITY.md).
 
-0. Create a **GitHub fork of this repo** that ArgoCD can read later - its URL goes in `gitops_repo_url`. Next, clone the forked repo to your local machine
+0. Create a **writable GitOps repository** that ArgoCD can read later and that `new-model --deploy` can push to - normally a **GitHub fork of this repo**. Its URL goes in `gitops_repo_url`. Next, clone that repository to your local machine
 ```bash
 git clone https://github.com/YOUR-ORG/REPLACE-WITH-YOUR-REPO.git
 cd REPLACE-WITH-YOUR-REPO      # every command below runs from the repository root
@@ -128,11 +130,12 @@ cp terraform/00.global/vars/example.tfvars terraform/00.global/vars/dev.tfvars
 
 2. No models ship by default. You enroll them after the cluster is up - Amazon Bedrock in one command (step 5) or a self-hosted model (step 6). Nothing model-specific is pinned in git, so the committed config is correct in any region and partition (including the ESC partition).
 
-3. Provision everything (VPC → EKS + capabilities → Karpenter → secrets).
+3. Install the platform. After the one-time fork and configuration above, this is the one command that creates a new EKS cluster and all the platform resources around it (VPC, EKS capabilities, Karpenter, secrets):
 ```bash
 #    platformctl reads `region` from dev.tfvars and pins AWS_REGION for you.
 ./platformctl up dev
 ```
+Replace `dev` with your environment name if you used a different tfvars file. The command creates real, billable infrastructure and, when it finishes, points `kubectl` at the new cluster. It does not deploy a model; continue with steps 4-6 to verify the platform and enroll one.
 
 > **Working from a new IP or location?** The EKS API is public but locked to an
 > allowlist (`cluster_endpoint_public_access_cidrs`), and `kubectl`, `platformctl
@@ -169,12 +172,16 @@ to record accurate per-token pricing. Remove it later with
 #      - reads the model's config from Hugging Face and computes its VRAM +
 #        tensor-parallelism needs;
 #      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools;
-#      - scaffolds the matching endpoint CRD - VLLMEndpoint, or an LLMDEndpoint /
-#        LLMDDisaggEndpoint for the llm-d scale tier (--tier, else auto-selected),
-#        or a MultiNodeEndpoint when no single node holds the model;
+#      - scaffolds the matching endpoint CRD - VLLMEndpoint by default, or
+#        LLMDEndpoint for autoscaling / scale to zero (--tier llm-d), or
+#        LLMDDisaggEndpoint for a recipe-backed prefill/decode split
+#        (--tier llm-d-disagg), or a MultiNodeEndpoint when no single instance
+#        holds the model;
 #      - applies the model's recipe from recipes.vllm.ai (image, parsers, layout
 #        and flags per GPU type), stops if the platform's vLLM cannot load the
-#        model, and streams a model in the S3 cache (./platformctl cache-model);
+#        model, and streams a model in the S3 cache (./platformctl cache-model).
+#        For llm-d-disagg it uses the recipe's pd_cluster rendering, which can
+#        give prefill and decode different layouts, flags and environment;
 #      - with --deploy: writes it to workloads/models/inference/<name>.yaml
 #        (llm-d tiers: workloads/scale-models/<name>.yaml), then git commits +
 #        pushes and nudges ArgoCD to sync.
@@ -280,7 +287,15 @@ KEDA adds replicas as requests pile up and removes them when load drops.
 effect: the same GPUs and traffic through the llm-d router and through plain round
 robin, measured with inference-perf and compared in llm-d's Prism.
 
-**Scale to zero (llm-d).** Deploy with `./platformctl new-model <model> --min-replicas 0 --deploy`
+**Serving tiers.** `new-model` defaults to a **VLLMEndpoint** (a fixed replica
+count when `--users` sizes a fleet). To autoscale, or to scale to zero, use
+`--tier llm-d` (the preview prints the command). Disaggregated prefill/decode
+serving is `--tier llm-d-disagg` and requires the model's `pd_cluster` recipe on
+recipes.vllm.ai; without one, new-model refuses that tier instead of applying
+the aggregated recipe to both pools.
+
+**Scale to zero (llm-d).** Deploy with
+`./platformctl new-model <model> --tier llm-d --min-replicas 0 --deploy`
 and the model stops after 10 minutes without requests; Karpenter then removes its
 GPU node, so an idle model costs nothing. The next request waits in the llm-d router
 while a GPU node and the model start (a few minutes; up to 10 by default), then is

@@ -65,9 +65,27 @@ class TestServingKinds:
             env_from = vllm_container(resource(doc, rid))["envFrom"]
             # dyn(): kro type-checks a map literal against EnvFromSource (its bool
             # field fails a map of strings); proven live, kro renders no envFrom
-            # without extraEnv (2026-12-05).
-            assert env_from == ('${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? '
-                                '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}')
+            # without extraEnv (2026-12-05). The disaggregated pools also read
+            # their role's ConfigMap, after the common one.
+            common = ('(schema.spec.?extraEnv.orValue({}).size() > 0 ? '
+                      '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])')
+            if name == "llmd-disagg-endpoint":
+                role = "prefill" if rid.startswith("prefill") else "decode"
+                role_env = (f'(schema.spec.?{role}ExtraEnv.orValue({{}}).size() > 0 ? '
+                            f'[{{"configMapRef": {{"name": schema.metadata.name + "-{role}-env"}}}}] : [])')
+                assert env_from == "${dyn(" + common + " + " + role_env + ")}"
+            else:
+                assert env_from == "${dyn(" + common[1:-1] + ")}"
+
+
+class TestDisaggregatedRoleEnvironment:
+    def test_each_role_has_its_configmap(self):
+        doc = rgd("llmd-disagg-endpoint")
+        for rid, field, suffix in (("llmprefillenv", "prefillExtraEnv", "prefill-env"),
+                                   ("llmdecodeenv", "decodeExtraEnv", "decode-env")):
+            cm = resource(doc, rid)["template"]
+            assert cm["metadata"]["name"] == "${schema.metadata.name}-" + suffix
+            assert cm["data"] == "${schema.spec.?" + field + ".orValue({})}"
 
 
 def qwen4() -> ModelSpec:
