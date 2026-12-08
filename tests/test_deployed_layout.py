@@ -17,7 +17,6 @@ import json
 import re
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli
 from recommend_instance import throughput as th
@@ -29,6 +28,7 @@ from recommend_instance.recommend import find_options
 from recommend_instance.scaling import _max_concurrency_for_option
 from recommend_instance.vram import estimate_vram
 from test_recipe_gpu_types import ergo
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 INSTANCE = {i.name: i for i in catalog.INSTANCES}
@@ -64,7 +64,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            cli.main([spec.model_id, *argv])
+            cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             assert e.code in (0, None), capsys.readouterr()
         return capsys.readouterr().out
@@ -73,7 +73,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestTheLayout:
@@ -144,13 +144,13 @@ class TestEverywhere:
         out = new_model([], ergo())
         spec = _manifest(out)["spec"]
         assert (spec["gpuCount"], spec["tensorParallelSize"], spec["dataParallelSize"]) == (8, 4, 2)
-        pick = next(ln for ln in out.splitlines() if ln.startswith("→"))
+        pick = next(ln for ln in out.splitlines() if ln.startswith("│  ✓ "))
         assert "p5e.48xlarge" in pick and "TP4 × DP2" in pick
         assert "TP=8" not in out and "TP8 " not in pick
 
     def test_every_row_shows_its_own_gpus_layout(self, new_model):
         out = new_model([], ergo())
-        row = next(ln for ln in out.splitlines() if ln.lstrip().startswith("p6-b300.48xlarge"))
+        row = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("p6-b300.48xlarge"))
         assert re.search(r"\bTP8\b", row) and "DP" not in row
 
     @pytest.mark.parametrize("name, tp, dp, kv", [("p5e.48xlarge", 4, 2, "fp16"), ("p6-b300.48xlarge", 8, 1, "fp8")])
@@ -177,7 +177,7 @@ class TestUsersAtOnce:
 
     def test_the_summary_says_the_most_it_runs_at_once(self, new_model):
         out = new_model([], ergo())
-        assert re.search(r"at 64 concurrent users \(max; more queue\)", " ".join(out.split()))
+        assert re.search(r"at 64 concurrent users \(max; more queue\)", " ".join(w for w in out.split() if w != "│"))
 
     def test_a_fleet_is_sized_on_the_cap(self, new_model):
         d = json.loads(new_model(["--json", "--users", "200"], ergo()))

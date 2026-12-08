@@ -22,6 +22,7 @@ import yaml
 
 from recommend_instance import catalog, cli, context
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -44,7 +45,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "eu-north-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -55,7 +56,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _spec(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))["spec"]
+    return _show_manifest(out)["spec"]
 
 
 class TestDefault:
@@ -67,10 +68,10 @@ class TestDefault:
     def test_the_output_says_what_the_model_gets(self, new_model):
         _, out, _ = new_model([], qwen())
         assert "131,072" in out                       # the model's window
-        context = next(ln for ln in out.splitlines() if ln.lstrip().startswith("Context"))
+        context = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("Context"))
         assert "tokens per request" in context        # what one request gets
         _, out, _ = new_model(["--verbose"], qwen())
-        assert "sized for an 8,192-token" in " ".join(out.split())      # what the instance was chosen for
+        assert "sized for an 8,192-token" in " ".join(w for w in out.split() if w != "│")      # what the instance was chosen for
 
     def test_sizing_is_unchanged_so_no_recommendation_gets_more_expensive(self, new_model):
         _, auto, _ = new_model([], qwen())
@@ -84,7 +85,7 @@ class TestDefault:
         assert code == 0, out + err
         assert _spec(out)["maxModelLen"] == -1        # not 8192: vLLM would refuse it
         _, out, _ = new_model(["--verbose"], qwen(window=4096))
-        assert "sized for a 4,096-token" in " ".join(out.split())
+        assert "sized for a 4,096-token" in " ".join(w for w in out.split() if w != "│")
 
     def test_multinode_too(self, new_model):
         code, out, err = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], qwen())

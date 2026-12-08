@@ -29,6 +29,7 @@ from recommend_instance import multinode
 from recommend_instance.model import ModelSpec
 from recommend_instance.render_summary import MULTINODE_ALT_SAVING
 from test_default_output import _manifest, _options, _pick, dense, new_model  # noqa: F401  (fixture)
+from new_model_output import tip
 from test_recipe_gpu_types import ergo
 
 
@@ -47,14 +48,13 @@ def big_dense() -> ModelSpec:
 
 
 def _group_rows(out: str) -> list[list[str]]:
-    if not any(ln.split()[:1] == ["Instance"] for ln in out.splitlines()):
+    if "┌─ Options" not in out:
         return []           # no table: nothing to compare with the pick
     return [r for r in _options(out) if "multi-node" in r[-1]]
 
 
 def _tip(out: str) -> str:
-    text = " ".join(out.split())
-    return text.split("Tip multi-node,", 1)[1].split("./platformctl new-model", 1)[1].split(" Instance ", 1)[0]
+    return tip(out, "multi-node,").split("./platformctl new-model", 1)[1]
 
 
 def _hourly(row: list[str]) -> float:
@@ -63,7 +63,7 @@ def _hourly(row: list[str]) -> float:
 
 class TestListed:
     def test_a_much_cheaper_group_is_a_row_not_the_pick(self, new_model):
-        out = new_model([], moe())
+        out = new_model(["--show-manifest"], moe())
         assert _manifest(out)["kind"] == "VLLMEndpoint"
         (row,) = _group_rows(out)
         assert row[0] != "→" and "recommended" not in row[-1]
@@ -78,7 +78,7 @@ class TestListed:
         words = shlex.split(_tip(out))
         assert words[0] == "org/moe-358b"
         assert words[words.index("--nodes") + 1] == nodes and words[words.index("--instance-type") + 1] == itype
-        again = new_model(words[1:], moe())
+        again = new_model([*words[1:], "--show-manifest"], moe())
         m = _manifest(again)
         assert m["kind"] == "MultiNodeEndpoint"
         assert (str(m["spec"]["nodes"]), m["spec"]["instanceType"]) == (nodes, itype)
@@ -96,7 +96,7 @@ class TestListed:
         out = new_model([], big_dense(), offered=EVERYWHERE - {"p5e.48xlarge", "p5en.48xlarge"})
         (row,) = _group_rows(out)
         assert "Capacity Block" not in row[-1]
-        assert "multi-node, easier to get" in " ".join(out.split())
+        assert "multi-node, easier to get" in " ".join(w for w in out.split() if w != "│")
 
 
 class TestNotListed:

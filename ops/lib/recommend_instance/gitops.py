@@ -280,9 +280,10 @@ def deploy_model(name: str, yaml_path: str, yaml_body: str, commit_msg: str,
         else:
             print(f"\n  {C.DIM}(identical to the current file — nothing would change){C.RESET}")
     else:
-        print(f"\n  {C.DIM}Manifest to write:{C.RESET}")
-        for ln in yaml_body.rstrip().splitlines():
-            print(f"  {C.DIM}│{C.RESET} {ln}")
+        from .summary_parts import manifest_block
+        print()
+        for ln in manifest_block(yaml_path, yaml_body, C):
+            print(ln)
 
     if not _confirm("\nProceed?", args.yes):
         print("Aborted — nothing written.")

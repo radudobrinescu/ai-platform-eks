@@ -12,10 +12,10 @@ from __future__ import annotations
 import json
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli, vllm_recipes
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 MODEL_ID = "org/model"
 BASE_DOC = {
@@ -99,7 +99,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_a: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([MODEL_ID, *argv])
+            code = cli.main([MODEL_ID, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -110,7 +110,7 @@ def new_model(monkeypatch, capsys):
 
 
 def manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestThePdRendering:
@@ -162,7 +162,7 @@ class TestDefaultAndExplicitTiers:
     def test_auto_defaults_to_vllm_and_offers_scale_to_zero(self, fetch, new_model):
         code, out, err = new_model(["--instance-type", "p5e.48xlarge"])
         assert code == 0, out + err
-        text = " ".join(out.split())
+        text = " ".join(w for w in out.split() if w != "│")
         assert manifest(out)["kind"] == "VLLMEndpoint"
         assert "scale to zero with llm-d" in text
         assert "--tier llm-d --min-replicas 0" in text
@@ -170,10 +170,10 @@ class TestDefaultAndExplicitTiers:
     def test_a_model_with_a_pd_recipe_is_offered_disaggregation(self, fetch, new_model):
         code, out, err = new_model(["--instance-type", "p5e.48xlarge"])
         assert code == 0, out + err
-        text = " ".join(out.split())
+        text = " ".join(w for w in out.split() if w != "│")
         assert "disaggregated (recipe available)" in text
         assert "--tier llm-d-disagg" in text
-        tip = text.split("disaggregated (recipe available)", 1)[1].split("Deploy:", 1)[0]
+        tip = text.split("disaggregated (recipe available)", 1)[1].split("Summary:", 1)[0]
         assert "--instance-type p5e.48xlarge" not in tip, "the llm-d tiers do not take an instance type"
 
     def test_without_a_pd_recipe_there_is_no_disaggregation_tip(self, new_model):

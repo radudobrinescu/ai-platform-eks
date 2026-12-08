@@ -120,7 +120,7 @@ def cheaper_line(model: ModelSpec, opt: MultiNodeOption, args, prices, C: type) 
         return ""
     _key, flags, o, ok = found[0]
     note = "" if ok else " (needs an int4 checkpoint of this model, AWQ/GPTQ)"
-    return f"{C.BOLD}Cheaper:{C.RESET} with {flags} it fits one {o.instance.name} at {sp.money(o.price_usd_h)}{note}."
+    return f"cheaper: with {flags} it fits one {o.instance.name} at {sp.money(o.price_usd_h)}{note}."
 
 
 def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args: argparse.Namespace,
@@ -128,25 +128,30 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     """The default output for a group of nodes."""
     from .render import _deploy_command
     from .ux import _palette, _should_use_colour
+    from .render_summary import load_words, sizing_tip
     C = _palette(_should_use_colour(args))
     inst = opt.instance
     origin = f", {sp.price_origin(price_src, args.region)}" if price_src else ""
-    out = ["", sp.headline(model, args.quant), "",
-           f"{C.GREEN}→{C.RESET} {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} · {sp.gpus_text(inst, inst.num_gpus)} "
-           f"per node · {label(deployed(opt, model, args))} · {sp.money(opt.price_usd_h)} "
-           f"({sp.monthly(opt.price_usd_h)}{origin})"]
-    out += sp.detail("Speed", speed_text(model, vram, opt, args), C)
-    out += sp.detail("Context", context_text(model, vram, opt, args), C)
-    out += sp.detail("Serving", serving_text(model, opt, forced), C)
-    out += sp.detail("Weights", weights_text(vram, opt, args), C)
-    out += sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
-    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
-    if untested:
-        out += sp.detail("Tip", untested, C)
-    cheaper = "" if forced else cheaper_line(model, opt, args, prices, C)
-    if cheaper:
-        out += ["", cheaper]
+    out = ["", sp.headline_line(model, args.quant, C), ""]
+    pick = [f"{C.GREEN}✓{C.RESET} {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} · {sp.gpus_text(inst, inst.num_gpus)} "
+            f"per node · {label(deployed(opt, model, args))} · {sp.money(opt.price_usd_h)} "
+            f"({sp.monthly(opt.price_usd_h)}{origin})"]
+    speed = speed_text(model, vram, opt, args)
+    pick += sp.detail("Speed", speed, C)
+    pick += sp.detail("Context", context_text(model, vram, opt, args), C)
+    pick += sp.detail("Serving", serving_text(model, opt, forced), C)
+    pick += sp.detail("Weights", weights_text(vram, opt, args), C)
+    warned = sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
+    out += sp.section("Recommendation", f"{load_words(args, None)} · {opt.nodes} nodes", pick + warned, C)
+    tips = [untested_group_text(model, opt, getattr(args, "untested_group", None), args), sizing_tip(args),
+            "" if forced else cheaper_line(model, opt, args, prices, C)]
+    tips = [t for t in tips if t]
+    if tips:
+        out.append("")
+        for t in tips:
+            out += sp.tip(t, C)
     _name, path, body, _ = build_yaml(model, vram, opt, args)
-    out += [""] + sp.manifest_lines(path, body, C)
-    out += ["", sp.deploy_line(_deploy_command(args, model.model_id), C)]
+    summary = sp.summary_line([f"{opt.nodes}× {inst.name}", sp.money(opt.price_usd_h),
+                               speed.split(" · ")[0].split(" (")[0]], sp.warning_count(warned), C)
+    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body))
     sp.print_lines(out)

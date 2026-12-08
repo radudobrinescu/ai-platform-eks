@@ -160,7 +160,7 @@ Replace `dev` with your environment name if you used a different tfvars file. Th
 # commits a BedrockModel CR, and litellm-sync registers it on the /v1 API.
 ./platformctl new-model --source bedrock nova-lite --deploy   # add -y to skip the confirm prompt
 ```
-Drop `--deploy` to preview the `BedrockModel` CR without pushing. Requires Bedrock
+Drop `--deploy` (and add `--show-manifest`) to preview the `BedrockModel` CR without pushing. Requires Bedrock
 model access enabled in-account (a one-time console toggle). For a partition the
 AWS Price List API doesn't cover (e.g. ESC), pass `--input-cost`/`--output-cost`
 to record accurate per-token pricing. Remove it later with
@@ -195,7 +195,7 @@ to record accurate per-token pricing. Remove it later with
 ./platformctl new-model --status qwen2-5-3b-instruct      # follow it again later, e.g. after Ctrl-C
 ```
 
-Drop `--deploy` to just print the recommendation and the ready-to-commit YAML for review (nothing is pushed). 
+Drop `--deploy` to just print the recommendation (nothing is pushed); add `--show-manifest` to print the ready-to-commit YAML too. With `--deploy`, the manifest is always shown before you confirm. 
 
 Size for your traffic with `--seq`, `--users`, or `--workload`, force a serving tier with `--tier`, or point at a private/gated model
 with `--hf-token`. See `./platformctl new-model --help` for all flags. 

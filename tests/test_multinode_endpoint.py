@@ -53,7 +53,7 @@ def _vllm(pod: dict) -> dict:
 
 
 def _flat(s: str) -> str:
-    return " ".join(s.split())
+    return " ".join(w for w in s.split() if w != "│")
 
 
 class TestSchema:

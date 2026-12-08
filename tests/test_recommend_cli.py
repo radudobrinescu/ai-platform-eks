@@ -9,11 +9,11 @@ import re
 import shlex
 
 import pytest
-import yaml
 
 import recommend_instance
 from recommend_instance import catalog, cli, render, scaling
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 
@@ -37,7 +37,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices",
                             lambda _region, _refresh, _verbose: (dict(prices or STATIC_PRICES), price_src))
         try:
-            code = cli.main(list(argv))
+            code = cli.main([*argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             if isinstance(e.code, int):
@@ -51,15 +51,13 @@ def new_model(monkeypatch, capsys):
 
 def _manifest(out: str) -> dict:
     """The manifest in the "You'll deploy this" box."""
-    box = [ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln]
-    assert box, "no manifest in the output"
-    return yaml.safe_load("\n".join(box))
+    return _show_manifest(out)
 
 
 def _fleet_headline(out: str) -> tuple[int, str]:
     """(replicas, type) of the pick: "→ 7× g6e.2xlarge" (most replicas of
     "→ 1–6× ..."), or --verbose's "RECOMMENDED FLEET: 7× g6e.2xlarge"."""
-    m = (re.search(r"^→ (?:\d+–)?(\d+)× (\S+)", out, flags=re.M)
+    m = (re.search(r"^(?:│  ✓|→) (?:\d+–)?(\d+)× (\S+)", out, flags=re.M)
          or re.search(r"RECOMMENDED FLEET[^:]*: (\d+)× (\S+)", out))
     assert m, "no fleet headline in the output"
     return int(m.group(1)), m.group(2)
@@ -67,7 +65,7 @@ def _fleet_headline(out: str) -> tuple[int, str]:
 
 def _pick(out: str) -> str:
     """The instance type the default output recommends ("→ g6.2xlarge · ...")."""
-    m = re.search(r"^→ (?:[\d–]+× )?(\S+)", out, flags=re.M)
+    m = re.search(r"^(?:│  ✓|→) (?:[\d–]+× )?(\S+)", out, flags=re.M)
     return m.group(1) if m else ""
 
 
@@ -169,7 +167,7 @@ class TestTypesTheNodePoolsRefuse:
         code, out, err = new_model(self.SMALL_FP16 + ["--instance-type", pinned], model=_model(3.0))
         assert code == 1
         assert f"--instance-type {pinned}" in err and "gpu-inference" in err and rule in err
-        assert "You'll deploy this" not in out and not _pick(out) and "Deploy:" not in out
+        assert "You'll deploy this" not in out and not _pick(out) and "deploy  " not in out
 
     def test_pinning_an_allowed_type_still_works(self, new_model):
         code, out, _err = new_model(self.SMALL_FP16 + ["--instance-type", "g5.2xlarge"], model=_model(3.0))
@@ -184,7 +182,7 @@ class TestTypesTheNodePoolsRefuse:
         monkeypatch.setattr(recommend, "INSTANCES", t4)
         code, out, _err = new_model(self.SMALL_FP16, model=_model(3.0))
         assert code == 0 and "g4dn.2xlarge" in out
-        text = " ".join(out.split())        # warnings wrap at 100 columns
+        text = " ".join(w for w in out.split() if w != "│")        # warnings wrap at 100 columns
         assert "cannot be launched by this cluster" in text and "instance-family NotIn" in text
 
 
@@ -317,7 +315,7 @@ class TestMinReplicasEdgeCases:
 
     def test_the_reason_for_a_scale_to_zero_model_is_scale_to_zero(self, new_model):
         _code, out, _err = new_model(["org/m", "--min-replicas", "0"], model=_model(3.0))
-        serving = next(ln for ln in out.splitlines() if ln.lstrip().startswith("Serving"))
+        serving = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("Serving"))
         assert "llm-d, scales to zero" in serving
         _code, out, _err = new_model(["org/m", "--min-replicas", "0", "--verbose"], model=_model(3.0))
         tier = next(ln for ln in out.splitlines() if ln.startswith("Serving tier:"))
@@ -328,7 +326,7 @@ class TestMinReplicasEdgeCases:
     def test_an_automatic_fleet_is_fixed_on_vllm(self, new_model):
         _code, out, _err = new_model(["org/m", "--users", "2000"])
         assert _fleet_headline(out)[0] >= 2
-        serving = next(ln for ln in out.splitlines() if ln.lstrip().startswith("Serving"))
+        serving = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("Serving"))
         assert re.search(r"vLLM, \d+ replicas", serving)
         _code, out, _err = new_model(["org/m", "--users", "2000", "--verbose"])
         tier = next(ln for ln in out.splitlines() if ln.startswith("Serving tier:"))
@@ -370,9 +368,9 @@ class TestMinReplicasEdgeCases:
 
 
 def _deploy_command(out: str) -> list[str]:
-    """The arguments of the printed "Deploy:" command, after `new-model`."""
-    line = next(ln for ln in out.splitlines() if ln.startswith(("Deploy:", "Deploy it:")))
-    words = shlex.split(line.split("./platformctl new-model", 1)[1].split("(details: --verbose)")[0])
+    """The arguments of the printed deploy command, after `new-model`."""
+    line = next(ln for ln in out.splitlines() if ln.startswith(("deploy  ", "Deploy it:")))
+    words = shlex.split(line.split("./platformctl new-model", 1)[1])
     assert words[-1] == "--deploy", line
     return words[:-1]
 

@@ -25,6 +25,7 @@ import yaml
 from recommend_instance import catalog, cli, recipes
 from recommend_instance.model import ModelSpec
 from recommend_instance.paths import is_valid_image_ref
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = {name: ROOT / f"platform/config/kro/{name}.yaml" for name in ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint")}
@@ -78,7 +79,7 @@ def _vllm_containers(rgd: dict) -> list[dict]:
 
 
 def _flat(expr: str) -> str:
-    return " ".join(expr.split())
+    return " ".join(w for w in expr.split() if w != "│")
 
 
 class TestServingTiers:
@@ -158,7 +159,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda _r, _f, _v: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -169,7 +170,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestImage:
@@ -252,7 +253,7 @@ class TestRecipes:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert spec["image"] == "vllm/vllm-openai:amazon-fmr-ergo" and spec["expertParallel"] is True
-        assert "no documented layout" in " ".join(out.split())
+        assert "no documented layout" in " ".join(w for w in out.split() if w != "│")
 
     def test_an_explicit_image_beats_the_recipe(self, new_model):
         spec = _manifest(new_model(["--vllm-image", "example.com/my/vllm:1"], ergo())[1])["spec"]

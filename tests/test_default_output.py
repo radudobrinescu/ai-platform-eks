@@ -1,15 +1,21 @@
-"""new-model's default output: short, the same shape on every path, and every
-number from the source --verbose and the manifest use (2026-12-07).
+"""new-model's default output: short, the same shape on every path, every
+number from the source --verbose and the manifest use (2026-12-07), laid out
+in sections with a rail on the left and copyable commands outside them
+(2026-12-08).
 
     <model> · <params> · <precision> · <window>
-    → <pick> · <GPUs> · <layout> · <price>
-        Speed / Context / Serving / Weights, then ⚠ lines only to act on
-        Tip lines: the other tiers this model can use
-         Instance ... $/hr  $/mo   (the pick and the alternatives, cheapest first)
-      →  <pick>                     recommended
-    Cheaper: ... (when there is a concrete one)
-    <manifest>
-    Deploy: ./platformctl new-model ... --deploy   (details: --verbose)
+    ┌─ Recommendation  for <load> ───
+    │  ✓ <pick> · <GPUs> · <layout> · <price>
+    │    Speed / Context / Serving / Weights, then ⚠ lines only to act on
+    └───
+    ┌─ Options  <n> fit · tok/s for one user ───
+    │     Instance ... $/hr  $/mo   (cheapest first)
+    │  →  <pick>                    [recommended]
+    └───
+    › tips: the other tiers, how to size for a load, a cheaper checkpoint
+    Summary: <pick> · <price> · <speed> · <n> warnings
+    deploy  ./platformctl new-model ... --deploy
+            --show-manifest ... · --verbose ...
 """
 from __future__ import annotations
 
@@ -36,8 +42,7 @@ def dense(params=8.2e9, mid="Qwen/Qwen3-8B", window=40960, **kw) -> ModelSpec:
                      architecture="Qwen3ForCausalLM", **kw)
 
 
-@pytest.fixture
-def new_model(monkeypatch, capsys):
+def _runner(monkeypatch, capsys, extra: tuple[str, ...]):
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("PLATFORM_MODEL_CACHE_BUCKET", raising=False)
 
@@ -47,7 +52,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "cache (us-west-2)"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            cli.main([spec.model_id, *argv])
+            cli.main([spec.model_id, *argv, *extra])
         except SystemExit as e:
             assert e.code in (0, None), capsys.readouterr()
         return capsys.readouterr().out
@@ -55,40 +60,102 @@ def new_model(monkeypatch, capsys):
     return run
 
 
+@pytest.fixture
+def new_model(monkeypatch, capsys):
+    """new-model's output with its manifest (--show-manifest), which most
+    tests read."""
+    return _runner(monkeypatch, capsys, ("--show-manifest",))
+
+
+@pytest.fixture
+def default_output(monkeypatch, capsys):
+    """new-model's output exactly as a plain run prints it."""
+    return _runner(monkeypatch, capsys, ())
+
+
+RAIL = "│  "
+
+
+def _plain(out: str) -> list[str]:
+    """The lines with a section's rail taken off."""
+    return [ln[len(RAIL):] if ln.startswith(RAIL) else ("" if ln == "│" else ln) for ln in out.splitlines()]
+
+
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    """The manifest --show-manifest prints between two rules."""
+    lines = out.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith("── workloads/"))
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("────"))
+    return yaml.safe_load("\n".join(lines[start + 1:end]))
 
 
 def _row(out: str, label: str) -> str:
-    """A detail row, its continuation lines joined."""
-    lines = out.splitlines()
-    i = next(i for i, ln in enumerate(lines) if ln.startswith(f"    {label}"))
-    text = [lines[i][4 + 9:]]
+    """A detail row under the pick, its continuation lines joined."""
+    lines = _plain(out)
+    i = next(i for i, ln in enumerate(lines) if ln.startswith(f"  {label}"))
+    text = [lines[i][2 + 9:]]
     for ln in lines[i + 1:]:
-        if not ln.startswith(" " * 13) or ln.strip().startswith("⚠"):
+        if not ln.startswith(" " * 11) or ln.strip().startswith("⚠"):
             break
         text.append(ln.strip())
     return " ".join(t.strip() for t in text)
 
 
 def _pick(out: str) -> str:
-    return next(ln for ln in out.splitlines() if ln.startswith("→"))
+    return next(ln for ln in _plain(out) if ln.startswith("✓ "))
+
+
+def _section(out: str, title: str) -> list[str]:
+    """The lines inside a section, rail taken off."""
+    lines = out.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith(f"┌─ {title}"))
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("└"))
+    return _plain("\n".join(lines[start + 1:end]))
 
 
 class TestShape:
-    def test_the_rows_come_in_order_and_the_manifest_last(self, new_model):
-        out = new_model([], ergo())
+    def test_the_sections_come_in_order_and_the_command_last(self, default_output):
+        out = default_output([], ergo())
         lines = out.splitlines()
-        order = [next(i for i, ln in enumerate(lines) if ln.startswith(f"    {r}")) for r in ROWS]
+        assert lines[1].startswith("Amazon-FMR/Ergo · ")
+        assert lines[3].startswith("┌─ Recommendation  for one user ")
+        inside = _section(out, "Recommendation")
+        assert inside[0].startswith("✓ p5e.48xlarge · ")
+        order = [next(i for i, ln in enumerate(inside) if ln.startswith(f"  {r}")) for r in ROWS]
         assert order == sorted(order)
-        assert lines[1].startswith("Amazon-FMR/Ergo · ") and lines[3].startswith("→ ")
-        assert lines[-1].startswith("Deploy: ./platformctl new-model Amazon-FMR/Ergo") and "--verbose" in lines[-1]
-        assert lines.index(next(ln for ln in lines if ln.startswith("workloads/"))) < len(lines) - 1
+        top = [i for i, ln in enumerate(lines) if ln.startswith("┌─ ")]
+        assert [lines[i].split()[1] for i in top] == ["Recommendation", "Options"]
+        summary = next(i for i, ln in enumerate(lines) if ln.startswith("Summary: "))
+        assert summary > top[-1]
+        assert lines[-2].startswith("deploy  ./platformctl new-model Amazon-FMR/Ergo") and lines[-2].endswith("--deploy")
+        assert "--show-manifest" in lines[-1] and "--verbose" in lines[-1]
 
-    def test_it_is_short(self, new_model):
-        out = new_model([], ergo())
-        before_manifest = out.split("workloads/", 1)[0].splitlines()
-        assert len(before_manifest) <= 18, "\n".join(before_manifest)
+    def test_the_manifest_is_not_printed_unless_asked(self, default_output):
+        out = default_output([], ergo())
+        assert "apiVersion:" not in out
+        shown = default_output(["--show-manifest"], ergo())
+        assert _manifest(shown)["kind"] == "VLLMEndpoint"
+        deploy = next(ln for ln in shown.splitlines() if ln.startswith("deploy  "))
+        assert "--show-manifest" not in deploy, "the deploy command must not carry --show-manifest"
+        assert "--show-manifest prints" not in shown.splitlines()[-1]
+
+    def test_copied_lines_carry_no_rail(self, new_model):
+        """The deploy command, the tips' commands and the manifest: what is
+        copied whole sits outside the sections."""
+        out = new_model(["--show-manifest"], ergo())
+        lines = out.splitlines()
+        first = next(i for i, ln in enumerate(lines) if ln.startswith("── workloads/"))
+        assert all(not ln.startswith("│") for ln in lines[first:])
+        assert all(not ln.startswith("│") for ln in lines if ln.lstrip().startswith("./platformctl "))
+
+    def test_a_command_in_a_tip_is_never_wrapped(self, default_output):
+        lines = default_output([], ergo()).splitlines()
+        cmd = next(ln for ln in lines if "--tier llm-d" in ln)
+        assert cmd.strip() == "./platformctl new-model Amazon-FMR/Ergo --tier llm-d --min-replicas 0"
+
+    def test_it_is_short(self, default_output):
+        out = default_output([], ergo())
+        assert len(out.splitlines()) <= 30, out
 
     def test_the_estimate_band_is_stated_once(self, new_model):
         out = new_model([], ergo())
@@ -96,31 +163,48 @@ class TestShape:
 
     @pytest.mark.parametrize("gone", ["Why:", "Next steps", "Throughput estimates", "Mixture of experts",
                                       "You'll deploy this", "RECOMMENDED"])
-    def test_the_detail_is_in_verbose(self, new_model, gone):
-        assert gone not in new_model([], ergo())
-        assert gone in new_model(["--verbose"], ergo())
+    def test_the_detail_is_in_verbose(self, default_output, gone):
+        assert gone not in default_output([], ergo())
+        assert gone in default_output(["--verbose"], ergo())
 
     def test_verbose_shows_the_same_manifest(self, new_model):
-        assert _manifest(new_model([], ergo())) == _manifest(new_model(["--verbose"], ergo()))
+        assert _manifest(new_model(["--show-manifest"], ergo())) == _manifest(new_model(["--verbose"], ergo()))
+
+    def test_with_deploy_the_deploy_itself_follows(self, new_model, monkeypatch):
+        from recommend_instance import gitops
+        calls = []
+        monkeypatch.setattr(gitops, "deploy_model", lambda *a, **k: calls.append(a) or 0)
+        out = new_model(["--deploy"], ergo())
+        assert calls and "Summary: " in out and "deploy  ./platformctl" not in out
+        assert "── workloads/" not in out, "--deploy shows the manifest itself, once"
+
+
+class TestTips:
+    def test_how_to_size_for_a_load(self, new_model):
+        assert "--users N --target-tok-s T" in new_model([], dense())
+
+    def test_users_without_a_speed(self, new_model):
+        out = new_model(["--users", "8"], dense())
+        assert "--users N" not in out and "--target-tok-s T" in out
+
+    @pytest.mark.parametrize("argv", [["--users", "8", "--target-tok-s", "30"], ["--target-tok-s", "30"],
+                                      ["--workload", "chat"]])
+    def test_no_sizing_tip_once_the_load_is_said(self, new_model, argv):
+        out = new_model(argv, dense())
+        assert "--users N" not in out
 
 
 def _options(out: str) -> list[list[str]]:
     """The options table's rows, split into cells (the → marker kept)."""
-    lines = out.splitlines()
-    start = next(i for i, ln in enumerate(lines) if ln.split()[:1] == ["Instance"])
-    rows = []
-    for ln in lines[start + 1:]:
-        if not ln.strip():
-            break
-        rows.append(re.split(r"\s{2,}", ln.strip()))
-    return rows
+    inside = _section(out, "Options")
+    return [re.split(r"\s{2,}", ln.strip()) for ln in inside[1:] if ln.strip()]
 
 
 class TestOptionsTable:
     def test_the_pick_is_in_the_table_and_marked(self, new_model):
         rows = _options(new_model([], dense()))
         picked = [r for r in rows if r[0] == "→"]
-        assert len(picked) == 1 and picked[0][-1] == "recommended"
+        assert len(picked) == 1 and picked[0][-1] == "[recommended]"
         assert picked[0][1] == _pick(new_model([], dense())).split()[1]
 
     @pytest.mark.parametrize("argv", [[], ["--users", "400", "--target-tok-s", "20"]])
@@ -140,8 +224,9 @@ class TestOptionsTable:
         from recommend_instance.ux import _AnsiPalette
         monkeypatch.setattr(render_summary, "_palette", lambda _on: _AnsiPalette)
         out = new_model([], dense())
-        row = next(ln for ln in out.splitlines() if "recommended" in ln)
-        assert row.startswith(_AnsiPalette.GREEN + _AnsiPalette.BOLD)
+        row = next(ln for ln in out.splitlines() if "[recommended]" in ln)
+        assert row.split("  ", 1)[1].lstrip().startswith(_AnsiPalette.GREEN + _AnsiPalette.BOLD + "→")
+        assert f"{_AnsiPalette.GREEN}[recommended]" in row
 
 
 class TestNumbers:
@@ -192,9 +277,9 @@ class TestServingAndWeights:
         assert "gpu-large pool" in _row(out, "Weights")
 
     def test_a_fleet_says_what_the_manifest_runs(self, new_model):
-        out = new_model(["--users", "400", "--target-tok-s", "20"], dense())
+        out = new_model(["--users", "400", "--target-tok-s", "20", "--show-manifest"], dense())
         spec = _manifest(out)["spec"]
-        assert re.match(rf"→ {spec['replicas']}× ", _pick(out))
+        assert re.match(rf"✓ {spec['replicas']}× ", _pick(out))
         assert f"vLLM, {spec['replicas']} replicas" in _row(out, "Serving")
         assert f"over {spec['replicas']} replicas" in _row(out, "Speed")
         assert f"for {spec['replicas']} replicas" in _row(out, "Cost")
@@ -204,23 +289,24 @@ class TestServingAndWeights:
         assert "llm-d, scales to zero" in _row(out, "Serving")
 
     def test_several_nodes(self, new_model):
-        out = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge"], dense(params=14.8e9, mid="Qwen/Qwen3-14B"))
-        assert re.match(r"→ 2× g6\.8xlarge · 1× L4 24 GB per node · PP2 · ", _pick(out))
+        out = new_model(["--nodes", "2", "--instance-type", "g6.8xlarge", "--show-manifest"],
+                        dense(params=14.8e9, mid="Qwen/Qwen3-14B"))
+        assert re.match(r"✓ 2× g6\.8xlarge · 1× L4 24 GB per node · PP2 · ", _pick(out))
         assert _row(out, "Serving").startswith("vLLM multi-node over 2 nodes")
         assert _manifest(out)["kind"] == "MultiNodeEndpoint"
 
 
 class TestWarnings:
     def test_a_gated_model_needs_the_token_secret(self, new_model):
-        out = " ".join(new_model([], dense(gated=True)).split())
+        out = " ".join(w for w in new_model([], dense(gated=True)).split() if w != "│")
         assert "⚠" in out and "hf-token Secret" in out
 
     def test_a_capacity_block(self, new_model):
-        out = " ".join(new_model(["--instance-type", "p6-b300.48xlarge"], ergo()).split())
+        out = " ".join(w for w in new_model(["--instance-type", "p6-b300.48xlarge"], ergo()).split() if w != "│")
         assert "often available only through a Capacity Block. If the node does not launch: ./platformctl capacity p6-b300.48xlarge" in out
 
     def test_a_large_model_not_cached(self, new_model):
-        out = " ".join(new_model([], ergo()).split())
+        out = " ".join(w for w in new_model([], ergo()).split() if w != "│")
         assert "./platformctl cache-model Amazon-FMR/Ergo" in out
 
     def test_nothing_to_warn_about(self, new_model):
@@ -229,15 +315,15 @@ class TestWarnings:
 
     def test_over_max_price_rows_are_flagged(self, new_model):
         out = new_model(["--max-price", "70"], ergo())
-        row = next(ln for ln in out.splitlines() if ln.lstrip().startswith("p6-b300.48xlarge"))
-        assert "over --max-price" in row
+        row = next(ln for ln in _section(out, "Options") if ln.lstrip().startswith("p6-b300.48xlarge"))
+        assert "[over --max-price]" in row
 
 
 class TestNoFit:
     def test_what_is_short_and_how_to_fit(self, new_model):
         huge = dense(params=40e12, mid="org/huge")
         out = new_model([], huge)
-        assert "✗ Fits no node" in out and "GiB of GPU memory" in out and "Deploy:" not in out
+        assert "✗ Fits no node" in out and "GiB of GPU memory" in out and "deploy  " not in out
 
 
 class TestBedrock:
@@ -248,10 +334,10 @@ class TestBedrock:
         monkeypatch.setattr(bedrock, "list_text_models", lambda r: [fm])
         monkeypatch.setattr(bedrock, "system_profiles_by_model", lambda r: {})
         monkeypatch.setattr(bedrock, "token_prices", lambda r, f: (6e-8, 2.4e-7))
-        assert cli.main(["--source", "bedrock", "nova-lite"]) == 0
+        assert cli.main(["--source", "bedrock", "nova-lite", "--show-manifest"]) == 0
         out = capsys.readouterr().out
         assert out.splitlines()[1].startswith("amazon.nova-lite-v1:0 · Amazon")
-        assert _pick(out).startswith("→ nova-lite · amazon.nova-lite-v1:0")
+        assert _pick(out).startswith("✓ nova-lite · amazon.nova-lite-v1:0")
         assert "$0.06 per 1M input tokens · $0.24 per 1M output tokens" in _row(out, "Price")
-        assert "Instance" not in out and out.splitlines()[-1].startswith("Deploy:")
+        assert "┌─ Options" not in out and out.splitlines()[-2].startswith("deploy  ./platformctl new-model --source bedrock")
         assert 'inputCostPerToken: "0.00000006"' in out

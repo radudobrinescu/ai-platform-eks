@@ -27,6 +27,7 @@ import yaml
 
 from recommend_instance import cache, catalog, cli
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = {name: ROOT / f"platform/config/kro/{name}.yaml" for name in ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint")}
@@ -52,7 +53,7 @@ def _containers(text: str) -> list[dict]:
 
 
 def _flat(expr: str) -> str:
-    return " ".join(expr.split())
+    return " ".join(w for w in expr.split() if w != "│")
 
 
 class TestServingTiers:
@@ -165,7 +166,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda _r, _f, _v: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -177,7 +178,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestNewModel:
@@ -192,7 +193,7 @@ class TestNewModel:
     def test_a_large_model_that_is_not_cached_gets_the_command_to_cache_it(self, new_model):
         _, out, _ = new_model([], big(), cached=False)
         assert "streamFromCache" not in _manifest(out)["spec"]
-        assert "./platformctl cache-model org/big" in " ".join(out.split())
+        assert "./platformctl cache-model org/big" in " ".join(w for w in out.split() if w != "│")
 
     def test_a_small_model_that_is_not_cached_gets_no_advice(self, new_model):
         _, out, _ = new_model([], small(), cached=False)

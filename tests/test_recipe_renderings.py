@@ -120,7 +120,7 @@ class TestNewModel:
         out = new_model([], dense())
         pick = next(r for r in _options(out) if r[0] == "→")
         assert pick[1] != "p5.4xlarge" and "recipe layout" not in pick[-1]
-        text = " ".join(out.split())
+        text = " ".join(w for w in out.split() if w != "│")
         assert "has no documented layout for 1×" in text and "it documents 1× H100 1 GPU" in text
         assert "gpuNames" not in _manifest(out)["spec"]
 

@@ -87,7 +87,7 @@ class TestQuotas:
         short = quotas.QuotaCheck("g", 8, 0, 0, 0, 0)
         monkeypatch.setattr(quotas, "check", lambda *a, **k: short)
         out = new_model([], dense())
-        assert "This account cannot launch" in " ".join(out.split())
+        assert "This account cannot launch" in " ".join(w for w in out.split() if w != "│")
         data = json.loads(new_model(["--json"], dense()))
         assert data["launch_check"]["launchable"] is False and data["launch_check"]["needed_vcpus"] == 8
 

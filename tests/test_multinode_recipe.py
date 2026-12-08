@@ -25,10 +25,10 @@ the site's multi-node strategies. Now:
 from __future__ import annotations
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli, vllm_recipes
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 MODEL_ID = "org/llama-8b"
 SITE = vllm_recipes.SITE
@@ -81,18 +81,18 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "fetch_model", lambda _id, _t: model())
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
-        cli.main([MODEL_ID, "--nodes", "2", *argv])
+        cli.main([MODEL_ID, "--nodes", "2", *argv, "--show-manifest"])
         return capsys.readouterr().out
 
     return run
 
 
 def _spec(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))["spec"]
+    return _show_manifest(out)["spec"]
 
 
 def _text(out: str) -> str:
-    return " ".join(out.split())
+    return " ".join(w for w in out.split() if w != "│")
 
 
 H100 = ["--instance-type", "p5.48xlarge"]
@@ -187,7 +187,7 @@ class TestTpAcrossNodes:
         monkeypatch.setattr(cli, "fetch_model", lambda _id, _t: spec24)
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
-        cli.main([MODEL_ID, "--nodes", "2", *H100])
+        cli.main([MODEL_ID, "--nodes", "2", *H100, "--show-manifest"])
         out = capsys.readouterr().out
         assert "tensorParallelSize" not in _spec(out)
         assert "24 attention heads do not split over 16 GPUs" in _text(out)
@@ -254,14 +254,14 @@ class TestPreferTheRecipesLayout:
         assert (spec["instanceType"], spec["nodes"], spec["gpuCount"]) == ("p5.48xlarge", 2, 8)
         text = _text(out)
         assert "untested for this model" not in text
-        tip = text.split("Tip ", 1)[1]
+        tip = text.split("› ", 1)[1]
         assert tip.startswith(f"2× {cheapest} (")
         assert "runs a layout the recipe does not document (untested)" in tip
         assert f"./platformctl new-model {MODEL_ID} --nodes 2 --instance-type {cheapest}" in tip
 
     def test_the_tips_group_is_cheaper_and_deploys_as_named(self, site, new_model):
         self._serve(site)
-        tip = _text(new_model([])).split("Tip ", 1)[1]
+        tip = _text(new_model([])).split("› ", 1)[1]
         nodes, itype = tip.split(" (", 1)[0].split("× ")
         price = float(tip.split(" at $", 1)[1].split("/hr", 1)[0].replace(",", ""))
         assert price < 2 * STATIC_PRICES["p5.48xlarge"]

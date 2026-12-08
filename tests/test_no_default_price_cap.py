@@ -18,11 +18,11 @@ OREGON = frozenset(i.name for i in catalog.INSTANCES if i.name != "p6-b200.48xla
 
 def _table(out: str) -> list[str]:
     """The instance column of the options table (the pick included), top to bottom."""
-    lines = out.splitlines()
+    lines = [ln.lstrip("│ ") for ln in out.splitlines()]
     start = next(i for i, ln in enumerate(lines) if ln.split()[:1] == ["Instance"])
     rows = []
     for ln in lines[start + 1:]:
-        if not ln.strip():
+        if not ln.strip() or ln.startswith("└"):
             break
         rows.append(ln.replace("→", "").split()[0])
     return rows
@@ -37,7 +37,7 @@ def test_without_max_price_every_fitting_type_is_listed(new_model):  # noqa: F81
 
 def test_max_price_still_flags_what_is_above_it(new_model):  # noqa: F811
     code, out, _ = new_model(["--max-price", "20"], ergo(), OREGON)
-    assert code == 0 and "exceeds --max-price $20.00/hr" in " ".join(out.split())
+    assert code == 0 and "exceeds --max-price $20.00/hr" in " ".join(w for w in out.split() if w != "│")
     assert "the default" not in out
 
 

@@ -312,7 +312,7 @@ def _deploy_command(args: argparse.Namespace, model_id: str) -> str:
             skip_value = True
         elif word.startswith("--hf-token="):
             shown.append(f"--hf-token={HF_TOKEN_PLACEHOLDER}")
-        else:
+        elif word != "--show-manifest":
             shown.append(word)
     return shlex.join(shown)
 
@@ -1527,9 +1527,10 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
               "LLMDEndpoint": "llmdendpoints", "LLMDDisaggEndpoint": "llmddisaggendpoints"}[kind]
 
     # Manifest preview — the "you'll deploy this" box.
-    print(f"\n{C.BOLD}You'll deploy this{C.RESET} {C.DIM}→ {yaml_path}{C.RESET}")
-    for ln in yaml_body.rstrip().splitlines():
-        print(f"  {C.DIM}│{C.RESET} {ln}")
+    from .summary_parts import manifest_block
+    print(f"\n{C.BOLD}You'll deploy this{C.RESET}")
+    for ln in manifest_block(yaml_path, yaml_body, C):
+        print(ln)
 
     # Primary path: the native one-liner (previews + confirms before it commits).
     print(f"\n{C.BOLD}Deploy it:{C.RESET}  "

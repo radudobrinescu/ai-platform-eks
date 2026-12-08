@@ -23,6 +23,7 @@ import yaml
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
 from recommend_instance.recipes import gpu_name
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint", "multinode-endpoint")
@@ -127,7 +128,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -138,7 +139,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 # eu-north-1, 2026-12-03: H200 (p5en, p5e) and B200 offered, no B300.
@@ -154,7 +155,7 @@ class TestNewModel:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         # One type: the recipe's flags depend on it (H200: Marlin; B300: DeepGEMM).
-        best = re.search(r"^→ (\S+)", out, flags=re.M).group(1)
+        best = re.search(r"^│  ✓ (\S+)", out, flags=re.M).group(1)
         assert spec["gpuNames"] == [gpu_name(next(i.gpu for i in catalog.INSTANCES if i.name == best))] == ["h200"]
         assert "instanceType" not in spec, "Karpenter still chooses the instance"
 
