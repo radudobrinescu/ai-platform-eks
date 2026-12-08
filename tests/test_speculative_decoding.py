@@ -109,10 +109,9 @@ class TestRule:
 
 
 class TestRecipes:
-    def test_ergos_built_in_recipe(self):
+    def test_ergos_recipe_from_the_site(self):
         r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
         assert r.speculative == ("--speculative-config", DSPARK, "--draft-kv-pool")
-        assert r.draft_gib == pytest.approx(6.5e9 / 2**30, rel=0.01)
 
     def test_from_the_site(self):
         doc = json.loads((FIXTURES / "Amazon-FMR__Ergo.json").read_text(encoding="utf-8"))

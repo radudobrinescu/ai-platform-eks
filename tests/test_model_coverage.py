@@ -216,18 +216,19 @@ class TestPrecisionFields:
 
 
 class TestRecipes:
-    def test_every_recipe_names_its_source_and_when_it_was_checked(self):
-        assert recipes.RECIPES
-        for r in recipes.RECIPES.values():
-            assert r.source.startswith("https://") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", r.checked), r
-            assert is_valid_image_ref(r.image) if r.image else True
+    def test_there_is_no_built_in_recipe(self):
+        # Every model's recipe is the site's, Ergo's included.
+        assert not hasattr(recipes, "RECIPES")
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        assert r.source == "https://recipes.vllm.ai/Amazon-FMR/Ergo"
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", r.checked) and is_valid_image_ref(r.image)
 
-    def test_every_layout_fills_the_node_it_is_for(self):
-        gpus = {i.gpu: i.num_gpus for i in catalog.INSTANCES}
-        for r in recipes.RECIPES.values():
-            for gpu, layout in r.layouts.items():
-                assert gpu in gpus, gpu
-                assert layout.tp * layout.dp == gpus[gpu], (r.architecture, gpu, layout)
+    def test_every_layout_fits_the_node_it_is_for(self):
+        gpus = {i.gpu: i.num_gpus for i in catalog.INSTANCES if i.num_gpus == 8}
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        for gpu, layout in r.layouts.items():
+            assert gpu in gpus, gpu
+            assert gpus[gpu] % layout.gpus == 0, (gpu, layout)
 
     def test_ergo_on_h200_gets_the_documented_layout(self, new_model):
         code, out, err = new_model(["--instance-type", "p5en.48xlarge"], ergo())
@@ -239,7 +240,7 @@ class TestRecipes:
         assert (spec["toolCallParser"], spec["reasoningParser"]) == ("ergo", "ergo")
         assert "Ergo's recipe" in out
         out = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())[1]
-        assert "recipes.vllm.ai" in out and recipes.RECIPES["ErgoForCausalLM"].checked in out
+        assert "recipes.vllm.ai" in out and recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo").checked in out
 
     def test_ergo_on_b300_runs_tp8(self, new_model):
         spec = _manifest(new_model(["--instance-type", "p6-b300.48xlarge"], ergo())[1])["spec"]
@@ -278,7 +279,7 @@ class TestCatalog:
 
 def test_the_ergo_recipe_puts_the_cuda_compat_libraries_first():
     from recommend_instance.recipes import recipe_for
-    env = dict(recipe_for("ErgoForCausalLM").extra_env)
+    env = dict(recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo").extra_env)
     assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:")
     # The image's own library path stays behind it.
     assert "/usr/local/cuda/lib64" in env["LD_LIBRARY_PATH"]

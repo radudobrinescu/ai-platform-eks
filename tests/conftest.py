@@ -24,6 +24,8 @@ for rel in (
         sys.path.insert(0, p)
 
 
+from pathlib import Path  # noqa: E402
+
 import pytest  # noqa: E402
 
 
@@ -45,19 +47,48 @@ def _no_ec2_offerings(monkeypatch):
     yield
 
 
+SITE_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "vllm_recipes" / "site"
+# Hugging Face's answers new-model needs beyond what a test's ModelSpec says.
+HF_FIXTURES = {
+    # The Ergo recipe's DSpark draft: one 6.5 GB safetensors file.
+    "https://huggingface.co/api/models/Amazon-FMR/Ergo-dspark?blobs=true":
+        {"siblings": [{"rfilename": "model.safetensors", "size": 6_500_000_000}]},
+}
+
+
+def _site_fixture(url: str):
+    """recipes.vllm.ai as saved under fixtures/vllm_recipes/site/ (the page at
+    <site>/<path>.json is site/<path>.json); anything else is a 404."""
+    import json
+    from recommend_instance.vllm_recipes import SITE
+    path = SITE_FIXTURES / url.removeprefix(SITE).lstrip("/")
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _hugging_face_fixture(url: str, token=None):
+    if url in HF_FIXTURES:
+        return HF_FIXTURES[url]
+    raise OSError(f"no network in tests: {url}")
+
+
 @pytest.fixture(autouse=True)
 def _no_recipe_site_or_vllm_registry(monkeypatch):
     """new-model reads a model's recipe from recipes.vllm.ai and the platform
     image's model registry from GitHub. No test reaches either by accident:
-    every test starts with "no recipe there" and "registry unknown" (the check
-    is skipped), and an empty per-model cache. A test that wants either stubs it."""
+    the site is the pages saved under fixtures/vllm_recipes/site/ (Ergo's: the
+    model the platform was proven with), every other model has no recipe
+    there, the registry is unknown (the check is skipped), and the per-model
+    cache starts empty. A test that wants something else stubs it."""
     try:
         from recommend_instance import vllm_recipes, vllm_support
     except ImportError:
         yield
         return
-    monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: None)
+    monkeypatch.setattr(vllm_recipes, "_fetch", _site_fixture)
     monkeypatch.setattr(vllm_support, "_fetch_registry", lambda tag: None)
+    # The draft model's size, which new-model reads from Hugging Face.
+    from recommend_instance import model
+    monkeypatch.setattr(model, "_http_get_json", _hugging_face_fixture)
     vllm_recipes.clear_cache()
     vllm_support.clear_cache()
     yield

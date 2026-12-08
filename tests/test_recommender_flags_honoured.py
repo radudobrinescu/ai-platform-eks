@@ -24,7 +24,7 @@ STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 
 
 def ergo(params: int = 300_000_000_000) -> ModelSpec:
-    return ModelSpec(model_id="Amazon-FMR/Ergo-test", params=params, num_layers=64, hidden_size=8192,
+    return ModelSpec(model_id="Amazon-FMR/Ergo", params=params, num_layers=64, hidden_size=8192,
                      num_heads=64, num_kv_heads=8, head_dim=128, vocab_size=262144, max_position=1048576,
                      architecture="ErgoForCausalLM", is_moe=True, num_experts=256, active_experts=8)
 

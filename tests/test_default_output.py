@@ -169,13 +169,13 @@ class TestNumbers:
         held = int(re.search(r"~([\d,]+) tokens", text).group(1).replace(",", ""))
         # the same function the verbose box uses, on the deployed option
         from recommend_instance.recommend import apply_deployed_layouts, find_options
-        from recommend_instance.recipes import RECIPES
+        from recommend_instance.recipes import recipe_for
         from recommend_instance.vram import estimate_vram
         spec = ergo()
         vram = estimate_vram(spec, "mxfp4", "fp16", 8192, 1, 1)
         opts = find_options(total_need_gb=vram.total_gb, num_heads=64, tp_pin=None, require_in_cluster=False,
                             safety_margin=0.1, prices=STATIC_PRICES, max_price=1e9, model=spec, weight_q="mxfp4")
-        o = next(o for o in apply_deployed_layouts(opts, RECIPES["ErgoForCausalLM"], spec, "mxfp4", "fp16", 1,
+        o = next(o for o in apply_deployed_layouts(opts, recipe_for(spec.architecture, spec.model_id), spec, "mxfp4", "fp16", 1,
                                                    vram=vram) if o.instance.name == "p5e.48xlarge")
         args = argparse.Namespace(max_model_len=-1, kv_quant="fp16", seq=8192)
         assert held == round(context_tokens(spec, vram, o, args), -2)

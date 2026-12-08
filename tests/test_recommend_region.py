@@ -75,9 +75,12 @@ class TestRecommendations:
         m = _manifest(out)
         assert m["kind"] == "MultiNodeEndpoint" and m["spec"]["instanceType"] in FRANKFURT
 
-    def test_a_group_for_a_model_whose_recipe_documents_no_group_is_flagged(self, new_model):
+    def test_a_group_for_a_model_whose_recipe_documents_no_group_it_runs_is_flagged(self, new_model):
+        # Ergo's recipe documents multi_node_dep only (data parallel across
+        # nodes), which MultiNodeEndpoint does not run.
         _, out, _ = new_model([], ergo(), FRANKFURT)
-        assert "documents no multi-node layout" in out
+        text = " ".join(out.split())
+        assert "documents only multi_node_dep" in text and "untested" in text
 
     def test_without_the_list_nothing_is_left_out(self, new_model):
         _, out, _ = new_model([], ergo(), None)

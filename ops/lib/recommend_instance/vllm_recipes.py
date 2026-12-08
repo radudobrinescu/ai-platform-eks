@@ -1,4 +1,4 @@
-"""A model's recipe from recipes.vllm.ai, for a model with no built-in recipe.
+"""A model's recipe from recipes.vllm.ai: the only source of recipes.
 
 recipes.vllm.ai publishes every recipe it renders as JSON at
 https://recipes.vllm.ai/<org>/<repo>.json (format: the site's SCHEMA.md and
@@ -150,7 +150,8 @@ def _read(model_id: str, architecture: str) -> tuple[Recipe | None, str]:
     if doc is None:
         return None, ""
     try:
-        recipe = from_json(doc, model_id, architecture, _renderings(doc, model_id))
+        page_id = str(doc.get("hf_id") or (doc.get("model") or {}).get("model_id") or model_id)
+        recipe = from_json(doc, model_id, architecture, _renderings(doc, model_id, _variant(doc, model_id, page_id)[0]))
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         return None, f"could not read the recipe for {model_id} on recipes.vllm.ai ({e}): no recipe applied"
     return _image_only_if_needed(recipe, architecture), ""
@@ -433,7 +434,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "",
                                    for g in _flag_groups(tuple(str(a) for a in ((f or {}).get("args") or ())))
                                    if _SPECULATIVE in ((f or {}).get("args") or ())}
     rc = doc.get("recommended_command") or {}
-    for hw, r in {**(renderings or {}), str(rc.get("hardware") or ""): rc}.items():
+    for hw, r in {str(rc.get("hardware") or ""): rc, **(renderings or {})}.items():
         found = _rendered_layout(r, variant_key, spec_flags) if hw in HARDWARE_GPU else None
         if found is not None:
             layouts[HARDWARE_GPU[hw]], ep = found
@@ -692,8 +693,6 @@ def multi_node_for(recipe: Recipe | None, model_id: str, gpu: str,
     recipe documents rather than claiming it documents nothing."""
     if recipe is None:
         return None, ""
-    if getattr(recipe, "platform_recipe", False):
-        return None, "the platform's built-in recipe documents no multi-node layout"
     strategies = tuple(getattr(recipe, "multi_node_strategies", ()) or ())
     if not strategies:
         return None, "the recipe documents no multi-node layout"
@@ -732,17 +731,58 @@ def _hw_doc(model_id: str, hw: str) -> dict:
     return _HW_CACHE[url]
 
 
-def _renderings(doc: dict, model_id: str) -> dict[str, dict]:
-    """The resolved command for every EC2 GPU type the site renders the model
-    on, besides the recommended one (which the recipe document holds), read
-    in parallel."""
+def _default_preset_strategy(doc: dict, hw: str, variant: str) -> str:
+    """The single-node strategy of `hw`'s default preset for the checkpoint's
+    variant ("" when it has none): the configuration that GPU serves with by
+    default (the site's SCHEMA.md, `presets`)."""
+    for p in (doc.get("presets") or {}).values():
+        if not isinstance(p, dict) or not p.get("default") or p.get("hardware") != hw:
+            continue
+        strategy, variants = str(p.get("strategy", "")), p.get("variants")
+        if strategy.startswith("single_node") and (not isinstance(variants, list) or variant in variants):
+            return strategy
+    return ""
+
+
+def _strategy_doc(model_id: str, hw: str, strategy: str, default_hardware: str) -> dict:
+    """The site's command for `strategy` on `hw` (the default hardware's sits
+    at the legacy /strategies/ path), read once; {} when there is none."""
+    urls = [f"{SITE}/{model_id}/hw/{hw}/strategies/{strategy}.json"]
+    if hw == default_hardware:
+        urls.append(f"{SITE}/{model_id}/strategies/{strategy}.json")
+    for url in urls:
+        if url not in _HW_CACHE:
+            try:
+                _HW_CACHE[url] = _fetch(url) or {}
+            except RecipeUnavailable:
+                _HW_CACHE[url] = {}
+        doc = _HW_CACHE[url]
+        if doc and doc.get("hardware") in (None, hw):
+            return doc
+    return {}
+
+
+def _renderings(doc: dict, model_id: str, variant: str = "default") -> dict[str, dict]:
+    """The command the site resolves for every EC2 GPU type it renders the
+    model on, read in parallel. A GPU type's page (/hw/<hw>.json) renders the
+    recipe's recommended strategy; when the GPU's default preset is of another
+    strategy (Ergo on H200: the page TP8, the default preset TP4 x DP2 with the
+    MoE kernel Ergo needs), that preset's rendering is the GPU's command."""
     from concurrent.futures import ThreadPoolExecutor
     rc = doc.get("recommended_command") or {}
-    hws = [h for h in (rc.get("by_hardware") or {}) if h in HARDWARE_GPU and h != rc.get("hardware")]
+    default = str(rc.get("hardware") or "")
+    hws = [h for h in dict.fromkeys([default, *(rc.get("by_hardware") or {})]) if h in HARDWARE_GPU]
+
+    def one(hw: str) -> dict:
+        page = rc if hw == default else _hw_doc(model_id, hw)
+        strategy = _default_preset_strategy(doc, hw, variant)
+        if strategy and page.get("strategy") != strategy:
+            return _strategy_doc(model_id, hw, strategy, default) or page
+        return page
     if not hws:
         return {}
     with ThreadPoolExecutor(max_workers=len(hws)) as pool:
-        return dict(zip(hws, pool.map(lambda h: _hw_doc(model_id, h), hws)))
+        return dict(zip(hws, pool.map(one, hws)))
 
 
 def multi_node_gpus(recipe: Recipe, model_id: str) -> list[str]:

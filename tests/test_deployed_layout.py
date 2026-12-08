@@ -23,7 +23,8 @@ from recommend_instance import catalog, cli
 from recommend_instance import throughput as th
 from recommend_instance.layout import Deployed, deployed_layout, per_gpu_need_gb, weights_per_gpu_gb
 from recommend_instance.model import ModelSpec
-from recommend_instance.recipes import RECIPES
+from recommend_instance import speculative
+from recommend_instance.recipes import recipe_for
 from recommend_instance.recommend import find_options
 from recommend_instance.scaling import _max_concurrency_for_option
 from recommend_instance.vram import estimate_vram
@@ -31,8 +32,12 @@ from test_recipe_gpu_types import ergo
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 INSTANCE = {i.name: i for i in catalog.INSTANCES}
-ERGO_RECIPE = RECIPES["ErgoForCausalLM"]
 EVERYWHERE = frozenset(i.name for i in catalog.INSTANCES)
+
+
+def _ergo_recipe():
+    """Ergo's recipe from the site (the saved pages, conftest)."""
+    return recipe_for(ergo().architecture, ergo().model_id)
 
 
 def qwen7b() -> ModelSpec:
@@ -74,21 +79,21 @@ def _manifest(out: str) -> dict:
 class TestTheLayout:
     def test_ergo_on_h200_is_the_recipes_tp4_dp2(self):
         o, _ = _option(ergo(), "p5e.48xlarge")
-        lay = deployed_layout(o, ERGO_RECIPE)
+        lay = deployed_layout(o, _ergo_recipe())
         assert (lay.tp, lay.dp, lay.pp, lay.label) == (4, 2, 1, "TP4 × DP2")
         assert (lay.max_seqs, lay.max_concurrent, lay.max_seqs_source) == (32, 64, "the recipe")
 
     def test_ergo_on_b300_is_tp8_with_64_sequences(self):
         o, _ = _option(ergo(), "p6-b300.48xlarge")
-        lay = deployed_layout(o, ERGO_RECIPE)
+        lay = deployed_layout(o, _ergo_recipe())
         assert (lay.label, lay.max_seqs, lay.max_concurrent) == ("TP8", 64, 64)
         assert lay.kv_quant == "fp8", "the B300 layout passes --kv-cache-dtype fp8"
 
     def test_it_is_idempotent(self):
         o, vram = _option(ergo(), "p5e.48xlarge")
         from recommend_instance.recommend import apply_deployed_layouts
-        (applied,) = apply_deployed_layouts([o], ERGO_RECIPE, ergo(), "mxfp4", "fp16", 1, vram=vram)
-        assert deployed_layout(applied, ERGO_RECIPE) == applied.layout == deployed_layout(o, ERGO_RECIPE)
+        (applied,) = apply_deployed_layouts([o], _ergo_recipe(), ergo(), "mxfp4", "fp16", 1, vram=vram)
+        assert deployed_layout(applied, _ergo_recipe()) == applied.layout == deployed_layout(o, _ergo_recipe())
         assert applied.total_gpus == 8 and applied.parallelism_label == "TP4 × DP2"
 
     def test_without_a_recipe_vllms_own_limit(self):
@@ -99,7 +104,7 @@ class TestTheLayout:
     def test_an_extra_arg_wins_over_the_recipe(self):
         o, _ = _option(ergo(), "p5e.48xlarge")
         for given in (["--max-num-seqs", "16"], ["--max-num-seqs=16"]):
-            lay = deployed_layout(o, ERGO_RECIPE, user_args=given)
+            lay = deployed_layout(o, _ergo_recipe(), user_args=given)
             assert (lay.max_seqs, lay.max_concurrent, lay.max_seqs_source) == (16, 32, "--extra-arg")
 
     def test_the_serving_kinds_set_no_limit_of_their_own(self):
@@ -155,7 +160,7 @@ class TestEverywhere:
         p = th.step_profile(INSTANCE[name], ergo(), "mxfp4", kv, tp=tp, dp=dp, context=1024, expert_parallel=True,
                             input_tokens=768, output_tokens=256)
         if o["speculative"]:
-            p = th.with_speculative(p, 8, ERGO_RECIPE.spec_accepted)
+            p = th.with_speculative(p, 8, speculative.accepted(_ergo_recipe()))
         assert o["per_user_tok_s_at_users"] == pytest.approx(th.per_user_tok_s(0, 1, p), abs=0.1)
 
 
@@ -167,7 +172,7 @@ class TestUsersAtOnce:
     def test_the_capacity_is_capped_by_max_num_seqs(self):
         from recommend_instance.recommend import apply_deployed_layouts
         o, vram = _option(ergo(), "p5e.48xlarge")
-        (applied,) = apply_deployed_layouts([o], ERGO_RECIPE, ergo(), "mxfp4", "fp16", 1, vram=vram)
+        (applied,) = apply_deployed_layouts([o], _ergo_recipe(), ergo(), "mxfp4", "fp16", 1, vram=vram)
         assert _max_concurrency_for_option(applied, vram, 0.1) <= 64
 
     def test_the_summary_says_the_most_it_runs_at_once(self, new_model):
