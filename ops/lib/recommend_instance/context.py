@@ -77,8 +77,11 @@ def kv_capacity_tokens(model, kv_q: str, total_vram_gb: float, *, weights_gb: fl
         per_token = kv_bytes(model, kv_q, 1)
         return int(free / per_token) if per_token > 0 else 0
     elem = KV_BYTES[kv_q] * attn.elems_per_layer       # one token in one layer
-    if attn.full_layers == 0:                          # only windows (or fixed state): any length fits
-        return model.max_position if attn.window_layers * attn.window * elem <= free else 0
+    if attn.full_layers == 0:                          # only windows (or fixed state): past a full window any length fits
+        if attn.window_layers == 0:
+            return model.max_position
+        tokens = int(free / (attn.window_layers * elem))
+        return model.max_position if tokens >= attn.window else tokens
     # Past the window: full layers grow per token, window layers stay at `window`.
     tokens = int((free - attn.window_layers * attn.window * elem) / (attn.full_layers * elem))
     if tokens < attn.window:                           # the windows are not full yet: every layer grows

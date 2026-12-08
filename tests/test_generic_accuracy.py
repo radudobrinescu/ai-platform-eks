@@ -195,3 +195,21 @@ def test_other_accelerators_environment_is_left_out():
     doc["model"]["base_env"] = {"HCCL_BUFFSIZE": "1024", "PYTORCH_NPU_ALLOC_CONF": "x", "TASK_QUEUE_ENABLE": "1",
                                 "VLLM_ROCM_USE_AITER": "1", "OMP_NUM_THREADS": "1", "VLLM_USE_V2": "1"}
     assert dict(vllm_recipes.from_json(doc, "org/m").extra_env) == {"OMP_NUM_THREADS": "1", "VLLM_USE_V2": "1"}
+
+
+class TestSlidingWindows:
+    """microsoft/Phi-4-mini-instruct: sliding_window 262144, wider than its
+    131,072-token context. Taken as a window on every layer, a node that does
+    not hold 262,144 tokens was said to hold 0 ("Context up to ~0 tokens")."""
+
+    def test_a_window_wider_than_the_context_is_full_attention(self):
+        a = arch.attention({**LLAMA, "sliding_window": 262144, "max_position_embeddings": 131072})
+        assert (a.full_layers, a.window_layers, a.window) == (32, 0, 0)
+
+    def test_windows_that_do_not_fill_hold_what_fits(self):
+        cfg = {**LLAMA, "sliding_window": 4_000_000, "max_position_embeddings": 10_000_000}
+        m = ModelSpec(model_id="org/m", params=int(8e9), num_layers=32, hidden_size=4096, num_heads=32,
+                      num_kv_heads=8, head_dim=128, vocab_size=128256, max_position=10_000_000,
+                      attn=arch.attention(cfg))
+        held = context.kv_capacity_tokens(m, "fp16", 24, weights_gb=8)
+        assert 0 < held < 4_000_000
