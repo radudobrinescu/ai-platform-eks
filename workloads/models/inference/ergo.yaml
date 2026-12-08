@@ -11,7 +11,7 @@ spec:
   expertParallel: true   # from the model's recipe
   streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
   maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
-  minVramPerGpuGiB: 113
+  minVramPerGpuGiB: 112
   workerMemory: "588Gi"
   workerCpu: "64"   # the S3 cache streamer's reads while loading; the node is the model's alone
   instanceType: p6-b300.48xlarge   # pinned via --instance-type
@@ -41,9 +41,6 @@ spec:
     - "8192"
     - "--attention-config"
     - "{\"disable_flashinfer_q_quantization\":true,\"use_trtllm_attention\":true,\"flashinfer_balanced_decode\":true,\"flash_attn_balanced_decode\":true}"
-    - "--speculative-config"
-    - "{\"method\":\"dspark\",\"model\":\"Amazon-FMR/Ergo-dspark\",\"num_speculative_tokens\":8,\"attention_backend\":\"FLASH_ATTN\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\"}"
-    - "--draft-kv-pool"
   extraEnv:   # environment of the vLLM container
     VLLM_USE_RUST_FRONTEND: "1"   # from the model's recipe
     LD_LIBRARY_PATH: "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib"   # from the model's recipe
