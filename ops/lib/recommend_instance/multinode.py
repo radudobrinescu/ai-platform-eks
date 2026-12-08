@@ -362,30 +362,31 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                          price_src: str = "") -> None:
     from .render import _deploy_command, print_alternatives, single_node_alternatives
     from .ux import _fmt_monthly, _palette, _should_use_colour
-    from .decision import WIDTH, _row, bullets
+    from .decision import _row, bullets
     from .throughput import per_user_tok_s
     if not getattr(args, "verbose", False):
         from .multinode_summary import print_summary
         print_summary(model, vram, opt, args, forced, prices, price_src)
         return
+    from . import summary_parts as sp
+    from .render import _captured, _dedent
+    from .render_summary import load_words, sizing_tip
     C = _palette(_should_use_colour(args))
     inst = opt.instance
     why = "as asked with --nodes" if forced else "no single node holds it"
-    ruler = f"  {C.DIM}{'─' * (WIDTH - 2)}{C.RESET}"
-    print()
-    print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}MULTI-NODE{C.RESET}{C.BOLD}: {opt.nodes}× {inst.name}{C.RESET} — "
-          f"one copy of the model across {opt.nodes} nodes ({why}), {opt.total_gpus}× NVIDIA {inst.gpu}")
-    print(ruler)
+    out = ["", sp.headline_line(model, args.quant, C), ""]
+    rec = [f"{C.GREEN}✓{C.RESET} {C.BOLD}{opt.nodes}× {inst.name}{C.RESET} — one copy of the model across "
+           f"{opt.nodes} nodes ({why}), {opt.total_gpus}× NVIDIA {inst.gpu}"]
     step = group_step(opt, model, args)
     speed = per_user_tok_s(0.0, max(1, getattr(args, "users", 1)), step)
     users = max(1, getattr(args, "users", 1))
-    rows = _row("Cost", f"${opt.price_usd_h:,.2f}/hr for the {opt.nodes} nodes · "
+    rec += _row("Cost", f"${opt.price_usd_h:,.2f}/hr for the {opt.nodes} nodes · "
                         f"~{_fmt_monthly(opt.price_usd_h)}/month", C)
     from .decision import _band
-    rows += _row("Speed", f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"per user with {users:,} users")
-                 + f" ({_band()})"
-                          + " (an estimate: layouts across nodes are the least measured)", C)
-    rows += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
+    rec += _row("Speed", f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"per user with {users:,} users")
+                + f" ({_band()})"
+                + " (an estimate: layouts across nodes are the least measured)", C)
+    rec += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
     if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
         from .multinode_summary import held_tokens
         held = held_tokens(model, vram, opt, args)
@@ -394,16 +395,13 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                     f"memory holds; vLLM sets the exact value at start)")
     else:
         ctx = f"{args.seq:,} tokens per request (--seq)"
-    rows += _row("Context", ctx, C)
-    rows += _row("GPUs", f"{inst.num_gpus}x {inst.gpu} per node x {opt.nodes} nodes · the model split: "
-                         + (f"tensor parallel across all {opt.total_gpus} GPUs of the {opt.nodes} nodes · "
-                            if tp_across_nodes(model, opt) is not None else
-                            f"{inst.num_gpus} GPUs per node (tensor parallel) x {opt.nodes} nodes (pipeline parallel) · ")
-                         + f"~{opt.per_node_gb:,.0f} of {inst.total_vram_gb:,} GB used per node · "
-                         f"{efa_interfaces(inst)} EFA interface(s) per node", C)
-    for line in rows:
-        print(line)
-    print(ruler)
+    rec += _row("Context", ctx, C)
+    rec += _row("GPUs", f"{inst.num_gpus}x {inst.gpu} per node x {opt.nodes} nodes · the model split: "
+                        + (f"tensor parallel across all {opt.total_gpus} GPUs of the {opt.nodes} nodes · "
+                           if tp_across_nodes(model, opt) is not None else
+                           f"{inst.num_gpus} GPUs per node (tensor parallel) x {opt.nodes} nodes (pipeline parallel) · ")
+                        + f"~{opt.per_node_gb:,.0f} of {inst.total_vram_gb:,} GB used per node · "
+                        f"{efa_interfaces(inst)} EFA interface(s) per node", C)
     warn: list[str] = []
     if opt.price_usd_h > args.max_price:
         warn.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: no group of "
@@ -425,32 +423,37 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         warn.append(f"Each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its disk, so tfvar "
                     f"gpu_node_volume_size_gib must hold it (default 200). Better: ./platformctl cache-model "
                     f"{model.model_id}, then run new-model again to stream it.")
-    for line in bullets(warn, C, C.YELLOW):
-        print(line)
-    from .multinode_summary import untested_group_text
-    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
-    if untested:
-        print(f"    {C.DIM}Tip: {untested}{C.RESET}")
+    rec += bullets(warn, C, C.YELLOW)
     if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()):
-        print(f"    {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
-              f"Karpenter picks the instance.{C.RESET}")
+        rec.append(f"  {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
+                   f"Karpenter picks the instance.{C.RESET}")
     if getattr(args, "stream_from_cache", False):
-        print(f"    {C.DIM}Weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
+        rec.append(f"  {C.DIM}Weights: streamed from the S3 model cache; each node reads its own pipeline stage.{C.RESET}")
     elif dedicated_nodepool(inst) == "gpu-large":
-        print(f"    {C.DIM}Weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
+        rec.append(f"  {C.DIM}Weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
+    out += sp.section("Recommendation", f"{load_words(args, None)} · {opt.nodes} nodes", rec, C)
     if not forced:
         # A smaller precision or context may fit one node, usually for less.
         shown = single_node_alternatives(model, args, prices)
         if shown:
-            print_alternatives(shown, model, C, heading="Or on one node:")
+            lines = _dedent(_captured(print_alternatives, shown, model, C, heading="Or on one node:"), 2)
+            out += [""] + sp.section("On one node", "a smaller precision or context", lines[1:], C)
+    from .multinode_summary import untested_group_text
+    tips = [untested_group_text(model, opt, getattr(args, "untested_group", None), args), sizing_tip(args)]
+    tips = [t for t in tips if t]
+    if tips:
+        out.append("")
+        for t in tips:
+            out += sp.tip(t, C)
     name, path, body, _ = build_yaml(model, vram, opt, args)
-    from .summary_parts import manifest_block
-    print(f"\n{C.BOLD}You'll deploy this{C.RESET}")
-    for ln in manifest_block(path, body, C):
-        print(ln)
-    print(f"\n{C.BOLD}Deploy it:{C.RESET}  "
-          f"{C.CYAN}./platformctl new-model {_deploy_command(args, model.model_id)} --deploy{C.RESET}")
-    print(f"  {C.DIM}Remove it later:  ./platformctl new-model --undeploy {name}{C.RESET}")
+    out += ["", sp.summary_line([f"{opt.nodes}× {inst.name}", sp.money(opt.price_usd_h),
+                                 f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"each at {users:,} users")],
+                                len(warn), C)]
+    if not getattr(args, "deploy", False):
+        out += [""] + sp.manifest_block(path, body, C)
+        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="")
+        out.append(f"        {C.DIM}remove it later: ./platformctl new-model --undeploy {name}{C.RESET}")
+    sp.print_lines(out)
 
 
 def group_step(opt: MultiNodeOption, model: ModelSpec, args: argparse.Namespace):

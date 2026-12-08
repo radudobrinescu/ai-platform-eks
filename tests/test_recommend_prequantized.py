@@ -249,8 +249,8 @@ class TestWhatWouldFit:
         _, out, _ = new_model(["--seq", "8192"], llama(params_b=1100))
         assert _kind(out) == "MultiNodeEndpoint"
         _, out, _ = new_model(["--seq", "8192", "--verbose"], llama(params_b=1100))
-        assert "MULTI-NODE" in out
-        tail = out.split("Or on one node:", 1)[1]
+        assert "one copy of the model across" in out
+        tail = out.split("┌─ On one node", 1)[1]
         first = next(ln for ln in tail.splitlines() if "✓" in ln)
         assert "--quant fp8" in first
 

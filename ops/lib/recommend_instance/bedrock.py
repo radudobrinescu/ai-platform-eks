@@ -417,7 +417,6 @@ def _list_available(region: str, args: argparse.Namespace) -> int:
 
 
 def _enroll(region: str, args: argparse.Namespace) -> int:
-    C = _palette(_should_use_colour(args))
     partition = partition_for(region)
     if not args.model:
         sys.stderr.write("error: a Bedrock model id/name is required "
@@ -446,35 +445,13 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
 
     name, yaml_path, yaml_body, commit_msg = build_yaml(
         alias, invocation_id, partition, region, in_cost, out_cost)
-    if not args.deploy and not getattr(args, "verbose", False):
-        _print_summary(fm, invocation_id, used_profile, alias, (in_cost, out_cost), (yaml_path, yaml_body),
-                       region, partition, args)
-        return 0
-    prof_note = "cross-region inference profile" if used_profile else "base foundation-model id"
-    print(f"\n{C.BOLD}Bedrock model:{C.RESET} {fm.get('modelId')} "
-          f"{C.DIM}({fm.get('providerName','')}){C.RESET}")
-    print(f"  {C.BOLD}Invocation id:{C.RESET} {invocation_id}  {C.DIM}({prof_note}){C.RESET}")
-    print(f"  {C.BOLD}LiteLLM alias:{C.RESET} {alias}")
-    if partition != "aws":
-        print(f"  {C.BOLD}Runtime endpoint:{C.RESET} {runtime_endpoint(region, partition)}")
-    price_line = (
-        f"in ${in_cost*1000:.5f}/1K, out ${out_cost*1000:.5f}/1K"
-        if (in_cost is not None and out_cost is not None)
-        else "not resolved (LiteLLM will use its built-in map; set --input-cost/--output-cost for accuracy)"
-    )
-    print(f"  {C.BOLD}Price:{C.RESET} {price_line}")
-    print(f"  {C.DIM}Requires Bedrock model access enabled for this model in the "
-          f"console; ./platformctl status --check validates the live call.{C.RESET}")
-
+    # One layout with and without --verbose (which also shows the manifest);
+    # with --deploy the summary comes first, then the deploy shows the manifest and asks.
+    if getattr(args, "verbose", False):
+        args.show_manifest = True
+    _print_summary(fm, invocation_id, used_profile, alias, (in_cost, out_cost), (yaml_path, yaml_body),
+                   region, partition, args)
     if not args.deploy:
-        from .summary_parts import manifest_block
-        print(f"\n{C.BOLD}You'll enroll this{C.RESET}")
-        for ln in manifest_block(yaml_path, yaml_body, C):
-            print(ln)
-        print(f"\n{C.BOLD}Enroll it:{C.RESET}  {C.CYAN}./platformctl new-model "
-              f"--source bedrock {args.model} --deploy{C.RESET}")
-        print(f"  {C.DIM}writes the CR, commits, pushes, and triggers ArgoCD — "
-              f"litellm-sync then registers it on the /v1 API.{C.RESET}")
         return 0
 
     # Bedrock has no HF weights — make sure the shared deploy path never tries to

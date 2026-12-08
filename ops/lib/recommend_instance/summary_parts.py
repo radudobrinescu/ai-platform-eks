@@ -179,7 +179,8 @@ def tone(note: str, C: type) -> str:
         return C.GREEN
     if "cannot launch" in n:
         return C.RED
-    if any(k in n for k in ("capacity block", "over --max-price", "under ", "no price", "no native kernels")):
+    if any(k in n for k in ("capacity block", "over --max-price", "under ", "no price", "no native kernels",
+                            "does not reach")):
         return C.YELLOW
     return C.BLUE
 

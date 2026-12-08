@@ -161,11 +161,24 @@ class TestShape:
         out = new_model([], ergo())
         assert out.count(f"±{SPEED_UNCERTAINTY:.0%}") == 1
 
-    @pytest.mark.parametrize("gone", ["Why:", "Next steps", "Throughput estimates", "Mixture of experts",
-                                      "You'll deploy this", "RECOMMENDED"])
+    @pytest.mark.parametrize("gone", ["Why:", "┌─ Model", "GPU memory it needs", "Mixture of experts",
+                                      "┌─ Serving", "estimates ±35%: validate"])
     def test_the_detail_is_in_verbose(self, default_output, gone):
         assert gone not in default_output([], ergo())
         assert gone in default_output(["--verbose"], ergo())
+
+    def test_verbose_prints_the_manifest_once(self, default_output):
+        out = default_output(["--verbose"], ergo())
+        assert out.count("apiVersion: kro.run/v1alpha1") == 1
+        assert "<<'EOF'" not in out
+
+    def test_verbose_uses_the_same_sections(self, default_output):
+        out = default_output(["--verbose"], ergo())
+        titles = [ln.split()[1] for ln in out.splitlines() if ln.startswith("┌─ ")]
+        assert titles == ["Recommendation", "Model", "Options", "Serving"]
+        assert " -> " not in out and "(checked " not in out
+        deploy = next(ln for ln in out.splitlines() if ln.startswith("deploy  "))
+        assert "--verbose" not in deploy, "a display flag is not part of the deploy command"
 
     def test_verbose_shows_the_same_manifest(self, new_model):
         assert _manifest(new_model(["--show-manifest"], ergo())) == _manifest(new_model(["--verbose"], ergo()))
