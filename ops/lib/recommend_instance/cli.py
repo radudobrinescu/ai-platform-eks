@@ -282,10 +282,13 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
         sys.exit(f"error: {problem}")
     found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
                               nodes=args.nodes, instance_type=args.instance_type)
-    args.gpu_names, args.gpu_note = (), ""
+    args.gpu_names, args.gpu_note, args.untested_group = (), "", None
     if not args.instance_type:
         found, args.gpu_names, args.gpu_note = restrict_to_documented(
             recipe_for(model.architecture or "", model.model_id), found, lambda o: o.instance.gpu)
+        # The recipe's own multi-node layout when some type that fits runs
+        # it; the cheaper, untested group becomes a Tip.
+        found, args.untested_group = multinode.prefer_recipe_layout(model, found)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
@@ -293,15 +296,16 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
     opt = found[0]
     if args.json:
         import json
+        lay = multinode.deployed(opt, model, args)
         print(json.dumps({"model": args.model,
                           "request": {"weight_quant": args.quant, "kv_quant": args.kv_quant, "seq_len": args.seq,
                                       "deploy_problem": deploy_problem(model, args.quant, args.kv_quant)},
                           "serving": {"tier": "vllm", "kind": "MultiNodeEndpoint", "min_replicas": None},
                           "multinode": {
             "instance_type": opt.instance.name, "nodes": opt.nodes, "gpus": opt.total_gpus,
-            "tp_degree": opt.instance.num_gpus, "pp_degree": opt.nodes,
-            "layout": multinode.label(multinode.deployed(opt, model, args)),
-            "max_num_seqs": multinode.deployed(opt, model, args).max_seqs,
+            "tp_degree": lay.tp, "pp_degree": lay.pp,
+            "layout": multinode.label(lay),
+            "max_num_seqs": lay.max_seqs,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
             "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
     else:

@@ -3,7 +3,9 @@
 A MultiNodeEndpoint (platform/config/kro/multinode-endpoint.yaml) runs one
 model on a group of 2 to 8 identical nodes: tensor parallel over a node's
 GPUs, pipeline parallel over the nodes. new-model uses it when no single
-instance type fits the model, or when asked with --nodes N.
+instance type fits the model, or when asked with --nodes N. Without
+--instance-type it picks the cheapest group that runs the recipe's own
+multi-node layout when one does (prefer_recipe_layout).
 
 When the model's recipe documents tensor parallel across nodes
 (multi_node_tp/tep on recipes.vllm.ai) and the group's type has the EFA
@@ -93,6 +95,39 @@ def expert_parallel(model: ModelSpec, opt: MultiNodeOption) -> bool:
         return mn.expert_parallel
     recipe = recipe_for(model.architecture or "", model.model_id)
     return bool(recipe and recipe.expert_parallel)
+
+
+def follows_recipe(model: ModelSpec, opt: MultiNodeOption) -> bool:
+    """Whether the group runs the recipe's own multi-node layout: its
+    multi_node_tp_pp with TP = the node's GPUs, or its multi_node_tp/tep as
+    tensor parallel across the group (tp_across_nodes). Every other group
+    gets recipe_layout_note's "untested" warning."""
+    mn, _ = multi_recipe(model, opt)
+    if mn is None:
+        return False
+    if mn.strategy == TP_PP:
+        return not mn.tp or mn.tp == opt.instance.num_gpus
+    return tp_across_nodes(model, opt) is not None
+
+
+def prefer_recipe_layout(model: ModelSpec, groups: list[MultiNodeOption]):
+    """(the groups that run the recipe's multi-node layout, the cheaper group
+    left out for it or None).
+
+    Groups are cheapest first. When the recipe renders a multi-node layout
+    the platform can follow on some GPU type that fits, only those groups
+    stay, as a recipe's documented GPU types do for one node
+    (recipes.restrict_to_documented); the output names the cheaper, untested
+    group and the command for it. Otherwise every group stays."""
+    from . import vllm_recipes
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    if recipe is None or not groups or not getattr(recipe, "multi_node_strategies", ()):
+        return groups, None
+    rendered = set(vllm_recipes.multi_node_gpus(recipe, model.model_id))
+    kept = [g for g in groups if g.instance.gpu in rendered and follows_recipe(model, g)]
+    if not kept:
+        return groups, None
+    return kept, (groups[0] if groups[0] is not kept[0] else None)
 
 
 def recipe_layout_note(model: ModelSpec, opt: MultiNodeOption, args: argparse.Namespace) -> str:
@@ -389,6 +424,10 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                     f"{model.model_id}, then run new-model again to stream it.")
     for line in bullets(warn, C, C.YELLOW):
         print(line)
+    from .multinode_summary import untested_group_text
+    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
+    if untested:
+        print(f"    {C.DIM}Tip: {untested}{C.RESET}")
     if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()):
         print(f"    {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
               f"Karpenter picks the instance.{C.RESET}")

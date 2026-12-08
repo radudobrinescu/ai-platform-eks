@@ -94,6 +94,20 @@ def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, p
     return out + [w for w in model.warnings if "multi-modal" not in w]
 
 
+def untested_group_text(model: ModelSpec, pick: MultiNodeOption, group: MultiNodeOption | None, args) -> str:
+    """The cheaper group multinode.prefer_recipe_layout left out for the
+    recipe's layout, and the command for it ("" when there is none)."""
+    from .render_summary import _switched_command
+    if group is None:
+        return ""
+    cmd = _switched_command(args, model.model_id, ("--nodes", str(group.nodes),
+                                                   "--instance-type", group.instance.name))
+    saving = 100 * (1 - group.price_usd_h / pick.price_usd_h)
+    return (f"{group.nodes}× {group.instance.name} ({label(deployed(group, model, args))}) at "
+            f"{sp.money(group.price_usd_h)}, {saving:.0f}% less, runs a layout the recipe does not document "
+            f"(untested): ./platformctl new-model {cmd}")
+
+
 def cheaper_line(model: ModelSpec, opt: MultiNodeOption, args, prices, C: type) -> str:
     """One node for less (a smaller precision or context): one this
     checkpoint deploys first."""
@@ -124,6 +138,9 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     out += sp.detail("Serving", serving_text(model, opt, forced), C)
     out += sp.detail("Weights", weights_text(vram, opt, args), C)
     out += sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
+    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
+    if untested:
+        out += sp.detail("Tip", untested, C)
     cheaper = "" if forced else cheaper_line(model, opt, args, prices, C)
     if cheaper:
         out += ["", cheaper]

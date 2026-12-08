@@ -18,7 +18,9 @@ the site's multi-node strategies. Now:
   warning says why;
 - multi_node_dep only: data parallel across nodes, which the RGD does not run;
 - a GPU type the recipe has no rendering for: the warning names the
-  strategies and the GPU types it does document.
+  strategies and the GPU types it does document;
+- without --instance-type, the cheapest group that runs the recipe's layout
+  is picked when some group does; the cheaper, untested group is a Tip.
 """
 from __future__ import annotations
 
@@ -222,3 +224,89 @@ def test_the_strategies_are_read_from_the_recipe():
     assert r.multi_node_strategies == ("multi_node_dep", "multi_node_tp", "multi_node_tp_pp")
     assert r.documented_hardware == ("h100", "h200")
     assert r.rendered_hardware == ("h200", "h100")
+
+
+class TestPreferTheRecipesLayout:
+    """Without --instance-type, the cheapest group that runs the recipe's own
+    multi-node layout, as the recipe's documented GPU types are for one node.
+    The cheaper group it passes over is a Tip with its command; with no group
+    on the recipe's layout every group stays, as before."""
+
+    def _cheapest(self, site, new_model) -> str:
+        """The group's type with no recipe at all: the cheapest that fits."""
+        site({})
+        return _spec(new_model([]))["instanceType"]
+
+    def _serve(self, site, strategy="multi_node_tp_pp", hardware="h100"):
+        doc = base_doc(strategy)
+        doc["recommended_command"]["by_hardware"] = {"h200": f"/{MODEL_ID}/hw/h200.json",
+                                                     hardware: f"/{MODEL_ID}/hw/{hardware}.json"}
+        site({f"/{MODEL_ID}.json": doc,
+              f"/{MODEL_ID}/hw/{hardware}.json": {"alternatives": {strategy: "x"}},
+              f"/{MODEL_ID}/hw/{hardware}/strategies/{strategy}.json": rendering(strategy, hardware)})
+
+    def test_the_recipes_layout_over_a_cheaper_untested_group(self, site, new_model):
+        cheapest = self._cheapest(site, new_model)
+        assert cheapest != "p5.48xlarge", "precondition: a cheaper group fits"
+        self._serve(site)
+        out = new_model([])
+        spec = _spec(out)
+        assert (spec["instanceType"], spec["nodes"], spec["gpuCount"]) == ("p5.48xlarge", 2, 8)
+        text = _text(out)
+        assert "untested for this model" not in text
+        tip = text.split("Tip ", 1)[1]
+        assert tip.startswith(f"2× {cheapest} (")
+        assert "runs a layout the recipe does not document (untested)" in tip
+        assert f"./platformctl new-model {MODEL_ID} --nodes 2 --instance-type {cheapest}" in tip
+
+    def test_the_tips_group_is_cheaper_and_deploys_as_named(self, site, new_model):
+        self._serve(site)
+        tip = _text(new_model([])).split("Tip ", 1)[1]
+        nodes, itype = tip.split(" (", 1)[0].split("× ")
+        price = float(tip.split(" at $", 1)[1].split("/hr", 1)[0].replace(",", ""))
+        assert price < 2 * STATIC_PRICES["p5.48xlarge"]
+        again = new_model(["--instance-type", itype])
+        assert (str(_spec(again)["nodes"]), _spec(again)["instanceType"]) == (nodes, itype)
+        assert "untested for this model" in _text(again)
+
+    def test_tensor_parallel_across_nodes_counts_as_the_recipes_layout(self, site, new_model):
+        self._serve(site, "multi_node_tp")
+        spec = _spec(new_model([]))
+        assert (spec["instanceType"], spec["tensorParallelSize"], spec["pipelineParallelSize"]) == \
+            ("p5.48xlarge", 16, 1)
+
+    def test_json_reports_the_deployed_layout(self, site, new_model):
+        import json
+        self._serve(site, "multi_node_tp")
+        mn = json.loads(new_model(["--json"]))["multinode"]
+        assert (mn["instance_type"], mn["tp_degree"], mn["pp_degree"], mn["layout"]) == ("p5.48xlarge", 16, 1, "TP16")
+
+    def test_no_group_runs_it_the_cheapest_stays(self, site, new_model):
+        # multi_node_tp rendered only on RTX PRO 6000, whose EFA is too slow
+        # for tensor parallel across nodes: nothing to prefer.
+        cheapest = self._cheapest(site, new_model)
+        self._serve(site, "multi_node_tp", "rtx_pro_6000")
+        out = new_model([])
+        assert _spec(out)["instanceType"] == cheapest
+        text = _text(out)
+        assert "untested for this model" in text and "runs a layout the recipe does not document" not in text
+
+    def test_no_multi_node_strategy_the_cheapest_stays(self, site, new_model):
+        cheapest = self._cheapest(site, new_model)
+        site({f"/{MODEL_ID}.json": base_doc()})
+        out = new_model([])
+        assert _spec(out)["instanceType"] == cheapest
+        assert "runs a layout the recipe does not document" not in _text(out)
+
+def test_a_rendering_is_read_once_whatever_the_node_count(monkeypatch):
+    calls = []
+    doc = rendering("multi_node_tp_pp", "h100")
+
+    def fetch(url):
+        calls.append(url)
+        return doc if url.endswith("/hw/h100/strategies/multi_node_tp_pp.json") else None
+    monkeypatch.setattr(vllm_recipes, "_fetch", fetch)
+    vllm_recipes.clear_cache()
+    for nodes in (2, 3, 4):
+        assert vllm_recipes.lookup_multi_node(MODEL_ID, "H100 80GB", nodes, default_hardware="h200") is not None
+    assert len(calls) == 1

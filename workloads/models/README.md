@@ -264,8 +264,19 @@ it with `--nodes N`:
 
 The group runs as a LeaderWorkerSet (the `lws` platform app) on EFA-capable
 types (the `efa-device-plugin` app). Every node of a group is the same type, so
-the manifest pins `instanceType`. A model whose recipe documents no multi-node
-layout gets a warning: tensor x pipeline parallel across nodes is untested for it.
+the manifest pins `instanceType`.
+
+When the model's recipe on recipes.vllm.ai renders a multi-node layout,
+`new-model` follows it. `multi_node_tp_pp` is the layout above.
+`multi_node_tp` and `multi_node_tep` put tensor parallelism across every GPU of
+the group (for example TP16 on two 8-GPU nodes). They are followed only on
+p5, p5e, p5en, p6-b200 and p6-b300, whose EFA carries an all-reduce on every
+layer, and only when the attention heads split over all the group's GPUs.
+Without `--instance-type`, the cheapest group that runs the recipe's layout is
+picked, even when a group on another GPU type costs less. That group is shown
+as a Tip with its command. A group that does not run the recipe's layout, or a
+model whose recipe documents none, gets a warning: the layout is untested for
+that model. `multi_node_dep` (data parallel across nodes) is not supported.
 
 ## Tool / function calling
 

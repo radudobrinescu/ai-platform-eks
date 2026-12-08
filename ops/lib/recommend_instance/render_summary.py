@@ -396,16 +396,19 @@ def multinode_alternative(model, vram, pick: Option, args, prices, opts: list[Op
         return None
     groups = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin)
     # As the automatic multi-node path: a recipe's documented GPU types only,
-    # and never one it marks unsupported.
+    # never one it marks unsupported, and the recipe's own multi-node layout
+    # when some group runs it (multinode.prefer_recipe_layout).
     recipe = recipe_for(model.architecture or "", model.model_id)
     documented = documented_gpus(recipe)
     unsupported = set(getattr(recipe, "unsupported_gpus", ()) or ())
+    groups = [g for g in groups if not (documented and gpu_name(g.instance.gpu) not in documented)
+              and gpu_name(g.instance.gpu) not in unsupported]
+    groups, _ = multinode.prefer_recipe_layout(model, groups)
     hard = _hard_to_get(pick)
     easy_single = min((o.price_usd_h for o in opts if not _hard_to_get(o)), default=math.inf)
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     for g in groups:
-        name = gpu_name(g.instance.gpu)
-        if g.instance.name == pick.instance.name or (documented and name not in documented) or name in unsupported:
+        if g.instance.name == pick.instance.name:
             continue
         cheaper = g.price_usd_h <= pick.price_usd_h * (1 - MULTINODE_ALT_SAVING)
         easier = hard and not g.instance.needs_capacity_block and g.price_usd_h < easy_single

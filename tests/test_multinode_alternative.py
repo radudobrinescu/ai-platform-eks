@@ -11,7 +11,8 @@ deploys it, when:
   and the group is easy to get and cheaper than every easy single node;
 - it reaches the speed floor at the users asked (pipeline stages over the
   network are slower per user);
-- it runs on a GPU type the model's recipe documents;
+- it runs on a GPU type the model's recipe documents, and on the recipe's
+  multi-node layout when some group runs it (as --nodes chooses);
 - the tier is vLLM (the llm-d tiers run one node per replica).
 
 It is never the pick: the group has a fixed size, no autoscaling, no scale to
@@ -134,3 +135,49 @@ class TestNotListed:
         groups = multinode.options(spec, vram, prices=prices, safety_margin=0.1)
         assert any(g.instance.gpu == "RTX PRO 6000" for g in groups), "precondition: such a group fits"
         assert "multi-node" not in new_model([], spec)
+
+
+def _moe_recipe(*strategies: str, rendered: str = "") -> dict[str, dict]:
+    """recipes.vllm.ai for moe(): its GPU types (RTX PRO 6000 among them), the
+    multi-node `strategies`, and a rendering of them on `rendered`."""
+    mid = moe().model_id
+    doc = {"hf_id": mid, "meta": {"hardware": {"b200": "verified", "h200": "verified", "h100": "verified",
+                                               "rtx_pro_6000": "verified"}},
+           "recommended_command": {"hardware": "b200", "strategy": "single_node_tp",
+                                   "alternatives": {s: f"/{mid}/strategies/{s}.json" for s in strategies},
+                                   **({"by_hardware": {rendered: f"/{mid}/hw/{rendered}.json"}} if rendered else {})},
+           "model": {"model_id": mid, "base_args": [], "base_env": {}},
+           "features": {}, "opt_in_features": [], "variants": {"default": {}}, "hardware_overrides": {},
+           "presets": {}}
+    docs = {f"/{mid}.json": doc}
+    for s in strategies if rendered else ():
+        docs[f"/{mid}/hw/{rendered}.json"] = {"alternatives": {s: "x" for s in strategies}}
+        docs[f"/{mid}/hw/{rendered}/strategies/{s}.json"] = {
+            "strategy": s, "hardware": rendered, "node_count": 2, "deploy_type": "multi_node", "env": {},
+            "head_argv": ["vllm", "serve", mid, "--tensor-parallel-size", "8", "--pipeline-parallel-size", "2"]}
+    return docs
+
+
+class TestTheRecipesMultiNodeLayout:
+    """The row is chosen as --nodes chooses its group: among the groups that
+    run the recipe's multi-node layout when some do
+    (multinode.prefer_recipe_layout)."""
+
+    @pytest.fixture
+    def site(self, monkeypatch):
+        from recommend_instance import vllm_recipes
+
+        def serve(docs):
+            monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: docs.get(url.removeprefix(vllm_recipes.SITE)))
+            vllm_recipes.clear_cache()
+        return serve
+
+    def test_a_cheaper_group_off_the_recipes_layout_is_not_a_row(self, site, new_model):
+        # Rendered on H100 only: no H100 group is 25% cheaper than the pick, or
+        # cheaper than the easy H200 node, so the RTX PRO 6000 group goes.
+        site(_moe_recipe("multi_node_tp_pp"))
+        (row,) = _group_rows(new_model([], moe()))
+        assert "RTX PRO 6000" in row[1], "precondition: with no rendering the cheap group is a row"
+        site(_moe_recipe("multi_node_tp_pp", rendered="h100"))
+        out = new_model([], moe())
+        assert not _group_rows(out) and "multi-node" not in out

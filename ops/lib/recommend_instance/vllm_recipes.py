@@ -92,7 +92,7 @@ class RecipeUnavailable(Exception):
 
 _CACHE: dict[str, tuple[Recipe | None, str]] = {}
 _DISAGG_CACHE: dict[tuple[str, str], tuple[Disaggregated | None, str]] = {}
-_MULTI_CACHE: dict[tuple[str, str, int, str], tuple[MultiNodeRecipe | None, str]] = {}
+_MULTI_CACHE: dict[tuple[str, str, str], tuple[MultiNodeRecipe | None, str]] = {}
 
 
 def clear_cache() -> None:
@@ -570,18 +570,20 @@ def _multi_node_from_json(doc: dict, model_id: str, source: str = "") -> MultiNo
 def lookup_multi_node(model_id: str, gpu: str, nodes: int = 2,
                       default_hardware: str = "", strategy: str = "multi_node_tp_pp") -> MultiNodeRecipe | None:
     """The recipe's multi-node rendering for `gpu` and `strategy`, read once
-    per model/GPU/node count; None when the site does not offer one."""
+    per model/GPU/strategy (the site renders one node count per strategy:
+    the same document whatever `nodes` is); None when the site does not
+    offer one."""
     if not _HF_MODEL_ID.match(model_id or "") or gpu not in CATALOG_HARDWARE \
             or strategy not in _MN_STRATEGIES:
         return None
-    key = (model_id, gpu, nodes, strategy)
+    key = (model_id, gpu, strategy)
     if key not in _MULTI_CACHE:
         _MULTI_CACHE[key] = _read_multi_node(model_id, gpu, nodes, default_hardware, strategy)
     return _MULTI_CACHE[key][0]
 
 
 def lookup_multi_node_note(model_id: str, gpu: str, nodes: int = 2, strategy: str = "multi_node_tp_pp") -> str:
-    return _MULTI_CACHE.get((model_id, gpu, nodes, strategy), (None, ""))[1]
+    return _MULTI_CACHE.get((model_id, gpu, strategy), (None, ""))[1]
 
 
 def _read_multi_node(model_id: str, gpu: str, nodes: int, default_hardware: str,
