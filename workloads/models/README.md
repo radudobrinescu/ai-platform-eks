@@ -105,7 +105,7 @@ never makes a recommendation more expensive. `new-model` prints what to expect,
 for example for Ergo on 8x H200:
 
 ```text
-context: about 706,043 of the model's 1,048,576 tokens (what the KV cache holds; vLLM fits maxModelLen to it at start ...)
+│    Context  up to ~678,400 tokens per request
 ```
 
 The estimate counts every layer as full attention, so a model with sliding-window

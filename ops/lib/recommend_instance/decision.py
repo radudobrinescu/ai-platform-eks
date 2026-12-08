@@ -9,8 +9,10 @@ before the reasoning:
     Context  how long a request can be
     GPUs     how many GPUs, how the model is split, how full they are
 
-Warnings follow as bullets, each with what to do. The reasoning, tables, recipe
-details and the manifest come after the box (render.py).
+Warnings follow as bullets, each with what to do. These lines sit inside the
+Recommendation section of --verbose (summary_parts.section); the reasoning,
+tables, recipe details and the manifest follow in their own sections
+(render.py).
 """
 
 from __future__ import annotations
@@ -23,21 +25,23 @@ from .throughput import per_user_tok_s
 
 WIDTH = 100
 LABEL = 10                     # width of the row labels
+INDENT = 2                     # inside a section, after its rail
+RAIL = 3
 
 
 def _row(label: str, text: str, C: type) -> list[str]:
     """One row, wrapped at WIDTH with the continuation under the text."""
-    lead = f"    {C.BOLD}{label:<{LABEL}}{C.RESET}"
-    wrapped = textwrap.wrap(text, width=WIDTH - 4 - LABEL, break_on_hyphens=False) or [""]
-    return [lead + wrapped[0]] + [" " * (4 + LABEL) + w for w in wrapped[1:]]
+    lead = " " * INDENT + f"{C.BLUE}{label:<{LABEL}}{C.RESET}"
+    wrapped = textwrap.wrap(text, width=WIDTH - RAIL - INDENT - LABEL, break_on_hyphens=False) or [""]
+    return [lead + wrapped[0]] + [" " * (INDENT + LABEL) + w for w in wrapped[1:]]
 
 
 def bullets(lines: list[str], C: type, tone: str = "") -> list[str]:
     out = []
     for text in lines:
-        wrapped = textwrap.wrap(text, width=WIDTH - 6, break_on_hyphens=False) or [""]
-        out.append(f"    {tone}⚠ {wrapped[0]}{C.RESET}")
-        out += [f"      {tone}{w}{C.RESET}" for w in wrapped[1:]]
+        wrapped = textwrap.wrap(text, width=WIDTH - RAIL - INDENT - 2, break_on_hyphens=False) or [""]
+        out.append(" " * INDENT + f"{tone}⚠ {wrapped[0]}{C.RESET}")
+        out += [" " * (INDENT + 2) + f"{tone}{w}{C.RESET}" for w in wrapped[1:]]
     return out
 
 
@@ -97,47 +101,39 @@ def _band() -> str:
     return f"estimated, ±{SPEED_UNCERTAINTY:.0%}"
 
 
-def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) -> None:
-    """The headline and the five rows."""
+def decision_lines(model, vram, best, args, scaling, C, *, warnings: list[str]) -> list[str]:
+    """The pick, the five rows and the warnings, for the Recommendation section."""
     fleet = scaling[0] if scaling and args.target_users is not None else None
     opt = fleet.option if fleet else best
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     pinned = " (pinned with --instance-type)" if getattr(args, "instance_type", None) else ""
-    ruler = f"  {C.DIM}{'─' * (WIDTH - 2)}{C.RESET}"
-    print()
     if fleet:
-        tone = C.YELLOW if fleet.slo_unmet else C.GREEN
-        mark = "⚠" if fleet.slo_unmet else "✓"
-        verdict = "FLEET DOES NOT REACH THE TARGET" if fleet.slo_unmet else "RECOMMENDED FLEET"
-        print(f"  {tone}{mark}{C.RESET} {C.BOLD}{tone}{verdict}{C.RESET}{C.BOLD}: {fleet.replicas}× "
-              f"{opt.instance.name}{C.RESET}{pinned} — {opt.total_gpus}× NVIDIA {opt.instance.gpu} per replica")
+        tone, mark = (C.YELLOW, "⚠") if fleet.slo_unmet else (C.GREEN, "✓")
+        verdict = " · does not reach the target" if fleet.slo_unmet else ""
+        out = [f"{tone}{mark}{C.RESET} {C.BOLD}{fleet.replicas}× {opt.instance.name}{C.RESET}{pinned} — "
+               f"{opt.total_gpus}× NVIDIA {opt.instance.gpu} per replica{tone}{verdict}{C.RESET}"]
     else:
-        print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}RECOMMENDED{C.RESET}{C.BOLD}: {opt.instance.name}{C.RESET}"
-              f"{pinned} — {opt.total_gpus}× NVIDIA {opt.instance.gpu}, {opt.instance.vram_gb} GB per GPU")
-    print(ruler)
-    rows: list[str] = []
+        out = [f"{C.GREEN}✓{C.RESET} {C.BOLD}{opt.instance.name}{C.RESET}{pinned} — {opt.total_gpus}× NVIDIA "
+               f"{opt.instance.gpu}, {opt.instance.vram_gb} GB per GPU"]
     if fleet:
         r_word = "replica" if fleet.replicas == 1 else "replicas"
-        rows += _row("Cost", f"${fleet.fleet_cost_usd_h:,.2f}/hr for {fleet.replicas} {r_word} "
-                             f"(${opt.price_usd_h:,.2f}/hr each) · ~${fleet.fleet_monthly_usd:,.0f}/month", C)
+        out += _row("Cost", f"${fleet.fleet_cost_usd_h:,.2f}/hr for {fleet.replicas} {r_word} "
+                            f"(${opt.price_usd_h:,.2f}/hr each) · ~${fleet.fleet_monthly_usd:,.0f}/month", C)
         target = (f"target {args.target_tok_s:.0f}" if args.target_tok_s > 0
                   else f"at least {MIN_USABLE_TOK_S:.0f}, a usable speed")
-        rows += _row("Speed", f"~{fleet.estimated_tok_s_per_user:.0f} tok/s per user with {fleet.target_users:,} "
-                              f"users ({target}; {_band()})", C)
-        rows += _row("Users", f"{fleet.target_users:,} asked · {fleet.replicas} × {fleet.effective_capacity} = "
-                              f"{fleet.replicas * fleet.effective_capacity:,} at that speed", C)
+        out += _row("Speed", f"~{fleet.estimated_tok_s_per_user:.0f} tok/s per user with {fleet.target_users:,} "
+                             f"users ({target}; {_band()})", C)
+        out += _row("Users", f"{fleet.target_users:,} asked · {fleet.replicas} × {fleet.effective_capacity} = "
+                             f"{fleet.replicas * fleet.effective_capacity:,} at that speed", C)
     else:
-        rows += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
+        out += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
         users = max(1, args.users)
         speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step)
         who = "for one user" if users == 1 else f"per user with {users:,} users"
-        rows += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
-        rows += _row("Users", f"{users:,} asked · {users_text(opt, vram, args, floor or MIN_USABLE_TOK_S)}", C)
-    rows += _row("Context", context_text(model, vram, opt, args), C)
-    rows += _row("GPUs", gpus_text(opt, vram.total_gb), C)
-    for line in rows:
-        print(line)
-    print(ruler)
+        out += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
+        out += _row("Users", f"{users:,} asked · {users_text(opt, vram, args, floor or MIN_USABLE_TOK_S)}", C)
+    out += _row("Context", context_text(model, vram, opt, args), C)
+    out += _row("GPUs", gpus_text(opt, vram.total_gb), C)
     if warnings:
-        for line in bullets(warnings, C, C.YELLOW):
-            print(line)
+        out += bullets(warnings, C, C.YELLOW)
+    return out

@@ -101,8 +101,8 @@ class TestPinnedInstanceTypeFleet:
         assert "g7e.2xlarge" not in out
         _code, out, _err = new_model(self.ARGV + ["--verbose"])
         replicas, _ = _fleet_headline(out)
-        assert f"Selected: {replicas}× g6.2xlarge" in out
-        assert "g7e.2xlarge" not in out.split("Cost levers")[0]
+        assert f"✓ {replicas}× g6.2xlarge" in out
+        assert "g7e.2xlarge" not in out.split("› cost lever")[0]
 
     def test_json_agrees(self, new_model):
         import json
@@ -142,9 +142,9 @@ class TestTypesTheNodePoolsRefuse:
 
     def test_the_table_marks_it_out_of_cluster(self, new_model):
         _code, out, _err = new_model(self.SMALL_FP16 + ["--verbose", "--limit", "40"], model=_model(3.0))
-        rows = [ln for ln in out.splitlines() if re.match(r"\s+(g4dn|p4de?)\.", ln)]
-        assert rows and all("out-of-cluster" in ln for ln in rows), rows
-        assert not [ln for ln in out.splitlines() if re.match(r"\s+g6\.xlarge ", ln) and "out-of-cluster" in ln]
+        rows = [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?(g4dn|p4de?)\.", ln)]
+        assert rows and all("cannot launch it" in ln for ln in rows), rows
+        assert not [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?g6\.xlarge ", ln) and "cannot launch" in ln]
 
     def test_in_cluster_only_hides_it(self, new_model):
         _code, out, _err = new_model(self.SMALL_FP16 + ["--in-cluster-only", "--verbose", "--limit", "40"],
@@ -154,8 +154,8 @@ class TestTypesTheNodePoolsRefuse:
 
     def test_the_fleet_table_marks_it_out_of_cluster(self, new_model):
         _code, out, _err = new_model(["org/m", "--users", "200", "--limit", "40", "--verbose"])
-        rows = [ln for ln in out.splitlines() if re.match(r"\s+(g4dn|p4de?)\.", ln)]
-        assert rows and all("out-of-cluster" in ln for ln in rows), rows
+        rows = [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?(g4dn|p4de?)\.", ln)]
+        assert rows and all("cannot launch it" in ln for ln in rows), rows
 
     @pytest.mark.parametrize("pinned,rule", [
         ("g4dn.2xlarge", "instance-family NotIn"),
@@ -212,15 +212,15 @@ class TestTypesWithoutARegionalPrice:
 
     def test_it_is_flagged_in_the_table(self, new_model):
         _code, out, _err = self._run(new_model, ["org/m", "--verbose", "--limit", "40"], "g6", model=_model(3.0))
-        g6 = [ln for ln in out.splitlines() if re.match(r"\s+g6\.", ln)]
+        g6 = [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?g6\.", ln)]
         assert g6 and all(self.FLAG in ln for ln in g6), g6
-        assert not [ln for ln in out.splitlines() if re.match(r"\s+g5\.", ln) and self.FLAG in ln]
+        assert not [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?g5\.", ln) and self.FLAG in ln]
 
     def test_it_is_not_the_fleet_pick_and_is_flagged_in_the_fleet_table(self, new_model):
         # g7e.2xlarge is the cheapest fleet for 200 users at its us-east-1 price
         _code, out, _err = self._run(new_model, ["org/m", "--users", "200", "--limit", "40", "--verbose"], "g7e")
         assert not _fleet_headline(out)[1].startswith("g7e.")
-        g7e = [ln for ln in out.splitlines() if re.match(r"\s+g7e\.", ln)]
+        g7e = [ln for ln in out.splitlines() if re.match(r"│\s+(?:→\s+)?g7e\.", ln)]
         assert g7e and all(self.FLAG in ln for ln in g7e), g7e
 
     def test_it_is_recommended_with_a_warning_when_nothing_priced_fits(self, new_model):
@@ -318,7 +318,7 @@ class TestMinReplicasEdgeCases:
         serving = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("Serving"))
         assert "llm-d, scales to zero" in serving
         _code, out, _err = new_model(["org/m", "--min-replicas", "0", "--verbose"], model=_model(3.0))
-        tier = next(ln for ln in out.splitlines() if ln.startswith("Serving tier:"))
+        tier = next(ln for ln in out.splitlines() if ln.startswith("┌─ Serving"))
         assert "LLMDEndpoint" in tier and "scale to zero" in tier and "llm-d" in tier
         assert "fleet of 2+ replicas" not in tier
         assert _manifest(out)["spec"]["minReplicas"] == 0
@@ -329,7 +329,7 @@ class TestMinReplicasEdgeCases:
         serving = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("Serving"))
         assert re.search(r"vLLM, \d+ replicas", serving)
         _code, out, _err = new_model(["org/m", "--users", "2000", "--verbose"])
-        tier = next(ln for ln in out.splitlines() if ln.startswith("Serving tier:"))
+        tier = next(ln for ln in out.splitlines() if ln.startswith("┌─ Serving"))
         assert "VLLMEndpoint" in tier and "fixed replica" in tier
         assert "scale to zero" in out
 
