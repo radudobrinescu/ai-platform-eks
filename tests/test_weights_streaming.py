@@ -244,6 +244,31 @@ def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
     assert "BUCKET=dev-123-model-cache" in r.stdout
 
 
+def test_an_unreachable_cluster_is_said_not_taken_for_no_cache(tmp_path):
+    """Live (2026-12-08): the env's cluster was gone (kubectl: "no such host"),
+    the lookup's error was swallowed, and new-model said Ergo would download
+    from Hugging Face and should be cached, while its cache bucket held it."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "kubectl").write_text(
+        '#!/bin/sh\necho "Unable to connect to the server: dial tcp: lookup x.eks.amazonaws.com: no such host" >&2\n'
+        'exit 1\n')
+    (bin_dir / "kubectl").chmod(0o755)
+    fake = tmp_path / "recommend-instance.py"
+    fake.write_text('import os\nprint("RAN BUCKET=" + os.environ.get("PLATFORM_MODEL_CACHE_BUCKET", ""))\n')
+    script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
+              f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
+              'resolve_env(){ echo dev; }\ntfvar_kubernetes_version(){ :; }\ncluster_of(){ echo ai-platform-dev; }\n'
+              'pin_region(){ :; }\n_context_is_cluster(){ return 0; }\n'
+              + _function("model_cache_bucket") + _function("env_source") + 'warn(){ echo "WARN $*" >&2; }\n'
+              + _function("cmd_new_model") + "cmd_new_model org/m\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env.pop("PLATFORM_MODEL_CACHE_BUCKET", None)
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and "RAN BUCKET=" in r.stdout, r.stdout + r.stderr
+    assert "WARN cannot reach" in r.stderr and "ai-platform-dev" in r.stderr and "no such host" in r.stderr, r.stderr
+
+
 class TestEngineStartTimeout:
     """vLLM's front end waits VLLM_ENGINE_READY_TIMEOUT_S (600 s) for its engine
     processes, which load the weights first; a large model loading longer

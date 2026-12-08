@@ -1220,8 +1220,19 @@ model_cache_bucket() {
   local env="$1"
   command -v kubectl >/dev/null 2>&1 || return 0
   _context_is_cluster "$env" "$(cluster_of "$env")" || return 0
-  kubectl --context "$env" get configmap platform-config -n inference \
-    -o jsonpath='{.data.modelCacheBucket}' --request-timeout=10s 2>/dev/null || true
+  # An unreachable cluster is not "no cache": say so (the model may well be
+  # cached), and go on without the bucket.
+  local out err rc=0
+  err="$(mktemp)"
+  out="$(kubectl --context "$env" get configmap platform-config -n inference \
+      -o jsonpath='{.data.modelCacheBucket}' --request-timeout=10s 2>"$err")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    warn "cannot reach the cluster $(cluster_of "$env") (kubectl context '${env}'): going on without its model cache,
+  so a cached model shows as not cached. kubectl: $(tail -1 "$err")"
+    out=""
+  fi
+  rm -f "$err"
+  printf '%s' "$out"
 }
 
 cmd_new_model() {
