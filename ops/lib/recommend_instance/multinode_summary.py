@@ -25,8 +25,9 @@ def _floor(args) -> float:
 
 def held_tokens(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> int:
     """Tokens of KV cache the group holds for one request."""
-    return kv_capacity_tokens(model, deployed(opt, model, args).kv_quant, opt.nodes * opt.instance.total_vram_gb,
-                              weights_gb=vram.weights_gb)
+    lay = deployed(opt, model, args)
+    return kv_capacity_tokens(model, lay.kv_quant, opt.nodes * opt.instance.total_vram_gb,
+                              weights_gb=vram.weights_gb, tp=lay.tp)
 
 
 def speed_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:

@@ -131,12 +131,6 @@ SPEED_UNCERTAINTY = 0.35
 PREFILL_MFU = 0.5            # prefill is one large GEMM per layer: closer to peak
 
 
-def _parallelism_efficiency(tp: int, pp: int, has_nvlink: bool) -> float:
-    """The pipeline-parallel share of the roofline (display only). Tensor
-    parallelism's cost is per layer now: see step_profile."""
-    return PP_OVERHEAD.get(pp, 0.80)
-
-
 def max_num_seqs(inst: Instance) -> int:
     """vLLM's default limit of sequences one engine runs at once (v0.33,
     engine/arg_utils.py): 1024 on GPUs of 70 GiB or more other than A100,
@@ -200,9 +194,8 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
         ratio = model.active_experts / model.num_experts
     else:
         experts, ratio = 0.0, 0.0
-    moe_model = model.is_moe and model.num_experts > 0 and model.active_experts > 0
     flops = (GPU_DENSE_BF16_TFLOPS.get(inst.gpu, 100) * 1e12 * max(1, tp)
-             * (DECODE_MFU_MOE if moe_model else DECODE_MFU))
+             * (DECODE_MFU_MOE if moe else DECODE_MFU))
     comm = 0.0
     if tp > 1 and nodes > 1:
         comm = model.num_layers * INTER_NODE_TP_LAYER_LATENCY_S
@@ -267,45 +260,6 @@ def with_speculative(p: StepProfile, drafted: int, accepted: float) -> StepProfi
     return replace(p, spec_tokens=max(0, drafted), spec_yield=1.0 + max(0.0, min(accepted, drafted)))
 
 
-# Concurrency curve: per-user tok/s = single_stream × decay(N).
-#
-# Below the saturation batch B_sat, throughput-per-user is roughly FLAT — vLLM's
-# continuous batching amortizes weight reads across the entire batch "for free"
-# in the bandwidth-bound regime. Empirically (gemma-3-27b INT4 on L40S, seq=4K)
-# per-user tok/s drops only ~5% from N=1 to N=16, then ~10% by N=32, ~35% by N=64.
-#
-# Above B_sat, decay is sub-linear at 1/sqrt(N/B_sat) — continuous batching
-# still provides amortization even at high concurrency, so degradation is
-# gentler than the naive 1/N model. The formula is continuous at the crossover.
-#
-# B_sat=24 calibrated against scenarios A/B/D — measured per-user tok/s holds
-# essentially flat through N=16, very gentle drop through N=32, then degrades
-# above. Was 16 (predicted-was-too-pessimistic at N=32 across all scenarios).
-SATURATION_BATCH = 24
-
-
-def _active_param_bytes(model: ModelSpec, weight_q: str) -> float:
-    """Bytes of model parameters streamed per decoded token.
-
-    For dense models, this is the full parameter set in the chosen weight dtype.
-    For MoE models, only the active experts are streamed per token, so this is
-    correspondingly smaller (e.g. Mixtral 8x7B: 2/8 of FFN params per token).
-    """
-    # Bytes per parameter as stored: for a pre-quantized checkpoint its real
-    # size, which includes the scales and any layers kept at higher precision.
-    bytes_per = weight_bytes(model, weight_q) / model.params if model.params else WEIGHT_BYTES[weight_q]
-    if model.is_moe and model.num_experts > 0 and model.active_experts > 0:
-        # Conservative approximation: ~85% of params live in FFN/expert layers
-        # for typical MoE models; the 15% non-expert (attention, embed, norms)
-        # is always streamed. This avoids the trap of assuming the full active
-        # ratio applies to every byte of the model.
-        active_ratio = model.active_experts / model.num_experts
-        non_expert_share = 0.15
-        effective_ratio = non_expert_share + (1.0 - non_expert_share) * active_ratio
-        return model.params * bytes_per * effective_ratio
-    return model.params * bytes_per
-
-
 def single_stream_decode_tok_s(
     inst:        Instance,
     model:       ModelSpec,
@@ -331,18 +285,6 @@ def single_stream_decode_tok_s(
     return p.pp_factor / step_time(p, 1)
 
 
-# MoE under load. Each token reads its own top-k experts, so a batch of B tokens
-# on one engine reads the experts the batch touches together, and per-user
-# speed falls as that set grows. With independent routing a batch touches a
-# fraction 1 - (1 - k/E)^B of the experts. Tokens of one prompt share experts,
-# so the batch behaves like a smaller one: B_eff = min(B, 2.5 * sqrt(B)).
-# Calibrated on Amazon-FMR/Ergo (256 experts, top-8, MXFP4) on 8x H200,
-# TP4 x DP2, 2026-12-03: per-user tok/s at 8 / 32 / 64 users measured 0.72 /
-# 0.49 / 0.39 of a single stream; this gives 0.70 / 0.46 / 0.39 (the
-# independent-routing formula alone 0.70 / 0.36 / 0.26). One measurement:
-# refine with more MoE models. This curve (MoeProfile, for callers that know
-# only a single-stream figure) keeps it; the step model's own is below.
-MOE_LEGACY_BATCH_SCALE = 2.5
 # The step model's: a batch of B sequences touches experts like
 # min(B, 0.5 * sqrt(B)) independent tokens, jointly fitted with the MoE terms
 # above (gpt-oss-120b: 64 users read ~a fifth of what independent routing
@@ -351,57 +293,21 @@ MOE_LEGACY_BATCH_SCALE = 2.5
 MOE_EFFECTIVE_BATCH_SCALE = 0.5
 
 
-@dataclass(frozen=True)
-class MoeProfile:
-    active_ratio:     float          # experts per token / experts
-    non_expert_share: float = 0.15   # as _active_param_bytes
-    dp:               int = 1        # data-parallel engines the users spread over
-
-
-def moe_profile(model: ModelSpec | None, dp: int = 1) -> MoeProfile | None:
-    if model is None or not (model.is_moe and model.num_experts > 0 and model.active_experts > 0):
-        return None
-    return MoeProfile(model.active_experts / model.num_experts, dp=max(1, dp))
-
-
-def _touched_experts(active_ratio: float, batch: int) -> float:
-    """Share of the experts a batch of `batch` tokens reads (see above)."""
-    b_eff = min(batch, MOE_LEGACY_BATCH_SCALE * math.sqrt(batch))
-    return 1.0 - (1.0 - active_ratio) ** b_eff
-
-
-def _moe_load_ratio(moe: MoeProfile, per_engine: int) -> float:
-    """Per-user speed at `per_engine` concurrent tokens, as a share of one."""
-    touched = _touched_experts(moe.active_ratio, per_engine)
-    s = moe.non_expert_share
-    return (s + (1 - s) * moe.active_ratio) / (s + (1 - s) * touched)
-
-
-def per_user_tok_s(single_stream: float, concurrency: int, moe: "MoeProfile | StepProfile | None" = None) -> float:
-    """Per-user decode tok/s with `concurrency` users.
-
-    With a StepProfile: the users spread over its data-parallel engines, and
-    each engine's step (step_time) grows with the KV its sequences read, the
-    experts they touch and, at large batches, compute; above vLLM's
-    running-sequence limit the rest wait. Without one (callers that only know a
-    single-stream figure): the earlier curve, flat to SATURATION_BATCH, then
-    1/sqrt(N / SATURATION_BATCH), and an MoE's experts as below."""
-    if isinstance(moe, StepProfile):
-        per_engine = math.ceil(max(1, concurrency) / moe.dp)
-        running = min(per_engine, moe.max_seqs)
-        speed = moe.pp_factor * moe.spec_yield / step_time(moe, running, 1 + moe.spec_tokens)
-        if moe.prefill_s and moe.output_tokens:
-            # Prompts take their share of the engine: each request's prefill
-            # pauses every running sequence for its duration.
-            turn = moe.output_tokens / speed + moe.prefill_s
-            busy = min(0.95, per_engine * moe.prefill_s / turn)
-            speed *= 1.0 - busy
-        return speed * running / per_engine           # the queued ones get a share of the time
-    if concurrency <= 1 or single_stream <= 0:
+def per_user_tok_s(single_stream: float, concurrency: int, step: StepProfile | None = None) -> float:
+    """Per-user decode tok/s with `concurrency` users: they spread over the
+    step's data-parallel engines, and each engine's step (step_time) grows with
+    the KV its sequences read, the experts they touch and, at large batches,
+    compute; above vLLM's running-sequence limit the rest wait. Without a step
+    (no model to profile) the single-stream figure is all there is."""
+    if step is None:
         return single_stream
-    per_engine = math.ceil(concurrency / moe.dp) if moe else concurrency
-    dense = (single_stream if per_engine <= SATURATION_BATCH
-             else single_stream / math.sqrt(per_engine / SATURATION_BATCH))
-    if moe is None:
-        return dense
-    return min(dense, single_stream * _moe_load_ratio(moe, per_engine))
+    per_engine = math.ceil(max(1, concurrency) / step.dp)
+    running = min(per_engine, step.max_seqs)
+    speed = step.pp_factor * step.spec_yield / step_time(step, running, 1 + step.spec_tokens)
+    if step.prefill_s and step.output_tokens:
+        # Prompts take their share of the engine: each request's prefill
+        # pauses every running sequence for its duration.
+        turn = step.output_tokens / speed + step.prefill_s
+        busy = min(0.95, per_engine * step.prefill_s / turn)
+        speed *= 1.0 - busy
+    return speed * running / per_engine           # the queued ones get a share of the time

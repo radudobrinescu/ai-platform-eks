@@ -10,16 +10,20 @@ model's guide states and the platform can apply:
 - the tool-call and reasoning parsers (`features.tool_calling`, `.reasoning`);
 - the flags and environment always needed (`model.base_args`, `.base_env`, the
   Rust front end when it is the recipe's default);
-- per EC2 GPU type: a single-node layout from `presets` (TP x DP, its flags and
-  environment) and the flags of `hardware_overrides` (by GPU, else by GPU
-  generation);
+- per EC2 GPU type: a single-node layout from its default `presets` entry for
+  this checkpoint's variant (TP x DP, its flags and environment; opt-in
+  presets are benchmark lanes) and the flags of `hardware_overrides` (by GPU,
+  else by GPU generation);
 - the GPU types the recipe marks unsupported.
 
 - speculative decoding (a draft model), kept apart: new-model uses it only
-  where it pays, and counts the draft in the GPU memory (speculative.py).
+  where it pays, and counts the draft in the GPU memory (speculative.py). A
+  speculative config it cannot use (a placeholder path) is left out with a
+  note; the rest of the recipe still applies.
 
-Left out, with a note: opt-in features, multi-node presets, and the flags the
-platform sets itself (model length, parallelism, parsers, ports).
+Left out, with a note: opt-in features, multi-node presets, the flags the
+platform sets itself (model length, parallelism, parsers, ports), and the
+environment of other accelerator stacks (Ascend, ROCm).
 
 The site is read once per model and new-model run, with a short timeout. A
 model without a recipe there, or a site that cannot be reached, simply has no
@@ -84,6 +88,9 @@ _PARSER_NAME = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 _ENV_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MOVING_TAGS = ("nightly", "latest")
+# Environment of other accelerator stacks (Huawei Ascend / HCCL, AMD ROCm).
+_OTHER_ACCELERATOR_ENV = ("HCCL_", "ASCEND_", "VLLM_ASCEND_", "PYTORCH_NPU_", "TASK_QUEUE_ENABLE",
+                          "VLLM_ROCM_", "ROCM_", "HIP_", "HSA_")
 
 
 class RecipeUnavailable(Exception):
@@ -200,6 +207,9 @@ def _strs(value, what: str) -> tuple[str, ...]:
 
 
 def _env(value, what: str) -> dict[str, str]:
+    """A recipe's environment, checked, without the variables of other
+    accelerator stacks (Ascend, ROCm): some recipes put them in base_env, and
+    on EC2's NVIDIA GPUs they do nothing but clutter the manifest."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -210,7 +220,8 @@ def _env(value, what: str) -> dict[str, str]:
             raise ValueError(f"{what}: not an environment variable name: {k!r}")
         if not isinstance(v, (str, int, float, bool)) or _CONTROL.search(str(v)):
             raise ValueError(f"{what}.{k}: not a plain value")
-        env[k] = str(v)
+        if not k.startswith(_OTHER_ACCELERATOR_ENV):
+            env[k] = str(v)
     return env
 
 
@@ -255,7 +266,12 @@ def _image(model: dict) -> str:
 
 def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str], tuple[str, ...]]:
     """(tool-call parser, reasoning parser, other default-on flags, notes,
-    speculative decoding flags)."""
+    speculative decoding flags).
+
+    Speculative decoding is kept apart, opt-in or not: new-model uses it only
+    where it pays (speculative.py). A speculative config the platform cannot
+    use (a placeholder path, no method or draft) is left out with a note: it
+    must not cost the model the rest of its recipe."""
     features = doc.get("features") or {}
     opt_in = set(doc.get("opt_in_features") or ())
     tool = reasoning = ""
@@ -264,44 +280,53 @@ def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str], tuple[st
     notes: list[str] = []
     for name, feat in features.items():
         args = _strs((feat or {}).get("args"), f"features.{name}.args")
-        if name == "tool_calling":
+        if _SPECULATIVE in args:
+            try:
+                spec = speculative.checked(args)
+            except ValueError as e:
+                notes.append(f"The recipe's speculative decoding is not used ({e}).")
+        elif name == "tool_calling":
             tool = _parser(_flag_value(args, "--tool-call-parser"), "tool-call parser")
             extra += _keep(args)
         elif name == "reasoning":
             reasoning = _parser(_flag_value(args, "--reasoning-parser"), "reasoning parser")
             extra += _keep(args)
-        elif _SPECULATIVE in args:
-            spec = speculative.checked(args)
         elif name not in opt_in:
             extra += _keep(args)
     return tool, reasoning, extra, notes, spec
 
 
-def _variant(doc: dict, model_id: str, page_id: str) -> dict:
-    for v in (doc.get("variants") or {}).values():
+def _variant(doc: dict, model_id: str, page_id: str) -> tuple[str, dict]:
+    """(key, entry) of the recipe variant that is this checkpoint ("default", {} if none)."""
+    for key, v in (doc.get("variants") or {}).items():
         if isinstance(v, dict) and (v.get("model_id") or page_id) == model_id:
-            return v
-    return {}
+            return str(key), v
+    return "default", {}
 
 
-def _layouts(doc: dict) -> dict[str, Layout]:
-    """One single-node layout per EC2 GPU type: its default preset, else its first."""
+def _layouts(doc: dict, variant: str = "default") -> dict[str, Layout]:
+    """One single-node layout per EC2 GPU type: its default preset for this
+    checkpoint's variant. Other presets are benchmark lanes the recipe does
+    not serve with by default (the site's SCHEMA.md, `presets`)."""
     chosen: dict[str, dict] = {}
     for preset in (doc.get("presets") or {}).values():
-        gpu = HARDWARE_GPU.get(str((preset or {}).get("hardware", "")))
-        if gpu is None or str(preset.get("strategy", "")) in ("pd_cluster",) \
-                or str(preset.get("strategy", "")).startswith("multi_node"):
+        if not isinstance(preset, dict) or not preset.get("default"):
             continue
-        if gpu not in chosen or (preset.get("default") and not chosen[gpu].get("default")):
-            chosen[gpu] = preset
+        gpu = HARDWARE_GPU.get(str(preset.get("hardware", "")))
+        strategy = str(preset.get("strategy", ""))
+        variants = preset.get("variants")
+        if gpu is None or strategy == "pd_cluster" or strategy.startswith("multi_node") \
+                or (isinstance(variants, list) and variant not in variants):
+            continue
+        chosen.setdefault(gpu, preset)
     layouts = {}
     for gpu, preset in chosen.items():
         args = _strs(preset.get("args"), "preset args")
-        tp = _flag_value(args, "--tensor-parallel-size")
-        if not tp.isdigit():
+        tp = _positive(preset.get("tp")) or _positive(_flag_value(args, "--tensor-parallel-size"))
+        if not tp:
             continue
-        dp = _flag_value(args, "--data-parallel-size")
-        layouts[gpu] = Layout(tp=int(tp), dp=int(dp) if dp.isdigit() else 1,
+        dp = _positive(_flag_value(args, "--data-parallel-size")) or 1
+        layouts[gpu] = Layout(tp=tp, dp=dp,
                               extra_args=_keep(args) + _json_args(preset.get("json_args")),
                               env=tuple(_env(preset.get("env"), "preset env").items()))
     return layouts
@@ -352,7 +377,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
     page_id = str(doc.get("hf_id") or model.get("model_id") or model_id)
     image = _image(model)
     tool, reasoning, feature_args, notes, spec = _features(doc)
-    variant = _variant(doc, model_id, page_id)
+    variant_key, variant = _variant(doc, model_id, page_id)
 
     env = _env(model.get("base_env"), "model.base_env")
     if model.get("default_frontend") == "rust" and model.get("rust_frontend") != "unsupported":
@@ -383,7 +408,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         extra_args=_keep(_strs(model.get("base_args"), "model.base_args")) + feature_args
                    + _keep(_strs(variant.get("extra_args"), "variant extra_args")),
         extra_env=tuple(env.items()),
-        layouts=MappingProxyType(_layouts(doc)),
+        layouts=MappingProxyType(_layouts(doc, variant_key)),
         gpu_args=MappingProxyType(gpu_args),
         gpu_env=MappingProxyType(gpu_env),
         unsupported_gpus=tuple(sorted(gpu_name(HARDWARE_GPU[h]) for h, s in hardware.items()
@@ -411,7 +436,6 @@ _PLATFORM_DISAGG_ENV = frozenset({
     "CUDA_VISIBLE_DEVICES", "VLLM_NIXL_SIDE_CHANNEL_HOST", "VLLM_NIXL_SIDE_CHANNEL_PORT",
     "VLLM_HOST_IP", "UCX_TLS",
 })
-_DISAGG_ENV_PREFIXES = ("HCCL_",)
 
 
 def _positive(value) -> int:
@@ -427,7 +451,7 @@ def _role_env(value, what: str) -> tuple[tuple[str, str], ...]:
     unresolved $PLACEHOLDER (the site's multi-node launcher's)."""
     env = _env(value, what)
     return tuple((k, v) for k, v in env.items()
-                 if k not in _PLATFORM_DISAGG_ENV and not k.startswith(_DISAGG_ENV_PREFIXES)
+                 if k not in _PLATFORM_DISAGG_ENV
                  and "$" not in v)
 
 

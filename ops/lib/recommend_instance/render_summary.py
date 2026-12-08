@@ -29,7 +29,7 @@ from .ux import _palette, _should_use_colour
 
 
 def _speed(o: Option, users: int) -> float:
-    return per_user_tok_s(o.single_stream_tok_s, max(1, users), o.step or o.moe)
+    return per_user_tok_s(o.single_stream_tok_s, max(1, users), o.step)
 
 
 def _floor(args: argparse.Namespace) -> float:

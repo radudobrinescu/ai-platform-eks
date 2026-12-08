@@ -121,17 +121,17 @@ def _explain_recommendation(
                     f"(+{100 * (nxt.fleet_cost_usd_h / fleet.fleet_cost_usd_h - 1):.0f}%).")
         return why[0].upper() + why[1:]
     users = max(1, args.users)
-    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step or best.moe)
+    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step)
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     why = ("The cheapest type that holds the model" + (" at a usable speed." if floor else "."))
     if floor and best is not all_opts[0]:
         cheap = all_opts[0]
         why = (f"The cheapest type that gives a usable speed: {cheap.instance.name} costs less but gives "
-               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step or cheap.moe):.0f} tok/s.")
+               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step):.0f} tok/s.")
     faster = next((o for o in all_opts if o.price_usd_h > best.price_usd_h
-                   and per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe) >= 1.5 * speed), None)
+                   and per_user_tok_s(o.single_stream_tok_s, users, o.step) >= 1.5 * speed), None)
     if faster and faster.price_usd_h <= 2 * best.price_usd_h:
-        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step or faster.moe)
+        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step)
         why += (f" Faster: {faster.instance.name}, ~{f_speed:.0f} tok/s for "
                 f"${faster.price_usd_h - best.price_usd_h:,.2f}/hr more "
                 f"(+{100 * (faster.price_usd_h / best.price_usd_h - 1):.0f}%).")
@@ -460,7 +460,7 @@ def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
         useful: list[Option] = []
         fastest = 0.0
         for o in within:
-            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
+            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step)
             if speed > fastest or o is best:
                 useful.append(o)
                 fastest = max(fastest, speed)
@@ -504,7 +504,7 @@ def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str
                      chosen: bool = False) -> None:
     strategy = o.parallelism_label or "1 GPU"
     usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe):.0f}"
+    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step):.0f}"
               if o.single_stream_tok_s > 0 else "?")
     price  = f"${o.price_usd_h:.2f}"
     month  = _fmt_monthly(o.price_usd_h)

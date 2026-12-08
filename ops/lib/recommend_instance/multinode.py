@@ -29,7 +29,7 @@ from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
-from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
+from .context import AUTO_MAX_MODEL_LEN
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
@@ -387,7 +387,8 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                           + " (an estimate: layouts across nodes are the least measured)", C)
     rows += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
     if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
-        held = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
+        from .multinode_summary import held_tokens
+        held = held_tokens(model, vram, opt, args)
         ctx = (f"the model's full window, {model.max_position:,} tokens per request" if held >= model.max_position
                else f"about {held:,} of the model's {model.max_position:,} tokens per request (what the GPU "
                     f"memory holds; vLLM sets the exact value at start)")

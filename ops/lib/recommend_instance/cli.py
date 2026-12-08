@@ -634,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         # none given, a usable speed) at this load?
         if args.speed_floor > 0:
             slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step or best.moe,
+                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step,
             )
             effective_cap = min(effective_cap, slo_cap)
 

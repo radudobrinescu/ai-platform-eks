@@ -18,8 +18,7 @@ from .catalog import (
 from .catalog import region_offers
 from .model import ModelSpec
 from .precision import weight_bytes
-from .throughput import (MoeProfile, StepProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s,
-                         step_profile)
+from .throughput import StepProfile, per_user_tok_s, single_stream_decode_tok_s, step_profile
 
 
 if TYPE_CHECKING:
@@ -52,8 +51,6 @@ class Option:
     # static us-east-1 price.
     no_regional_price:  bool = False
     notes:              list[str] = field(default_factory=list)
-    # MoE models: how per-user speed falls with load (throughput.MoeProfile).
-    moe:                MoeProfile | None = None
     # A recipe layout's data parallelism (1 = none): engines of tp_degree GPUs.
     dp_degree:          int = 1
     # The cost of one decode step (throughput.step_profile): per-user speed at
@@ -88,10 +85,6 @@ class Option:
         return self.nodepool != "out-of-cluster"
 
     @property
-    def effective_price_usd_h(self) -> float:
-        return self.price_usd_h
-
-    @property
     def amortised_price_usd_h(self) -> float | None:
         if self.shared_eligible and self.total_gpus == 1:
             return self.price_usd_h / TIME_SLICE_REPLICAS
@@ -110,7 +103,7 @@ class Option:
             self.no_regional_price,
             self.quant_warning is not None,
             self.over_price_ceiling,
-            self.effective_price_usd_h,
+            self.price_usd_h,
             self.total_gpus,
         )
 
@@ -211,46 +204,22 @@ def _best_config_for_instance(
     configs:    list[tuple[int, int]],
     users:      int,
 ) -> tuple[int, int] | None:
-    """Pick the (tp, pp) config that maximizes per-user throughput at the
-    target concurrency.
-
-    This makes v2 a true throughput optimizer — it now decides between TP,
-    PP, and TP×PP based on the calibrated throughput model rather than a
-    hardcoded interconnect rule. For NVLink instances this typically picks
-    max-TP (the old heuristic was right). For PCIe instances the choice
-    depends on the model size and concurrency target — sometimes TP=4 PCIe
-    with its 0.25× efficiency factor still beats PP=4 because PP doesn't
-    aggregate bandwidth at all for single-stream.
-
-    Tiebreak: prefer the lower TP × PP product (less coordination overhead),
-    then prefer max TP (NVLink-style) when ties remain. None ⇒ no valid
-    configs.
-    """
+    """The (tp, pp) config with the best per-user speed at the target
+    concurrency (the step model decides between TP and PP, not an
+    interconnect rule). Ties: fewer coordinating ranks, then the larger TP.
+    None when there is no valid config."""
     if not configs:
         return None
     if len(configs) == 1:
         return configs[0]
 
-    scored: list[tuple[float, int, int]] = []
-    for tp, pp in configs:
-        ss = single_stream_decode_tok_s(
-            inst, model, weight_q, tp * pp,
-            shared_mode=False, kv_q=kv_q,
-            tp_degree=tp, pp_degree=pp,
-        )
-        score = per_user_tok_s(ss, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp))
-        # Tiebreaker: smaller (tp+pp) wins (less coordination), then larger TP wins.
-        scored.append((score, -(tp + pp), tp))
-    scored.sort(reverse=True)
-    best_idx = scored[0]
-    # Find back the actual (tp, pp) tuple corresponding to the winner.
-    best_tp = best_idx[2]
-    for tp, pp in configs:
-        if tp == best_tp and per_user_tok_s(
-            0.0, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp),
-        ) == best_idx[0]:
-            return (tp, pp)
-    return configs[0]
+    def score(cfg: tuple[int, int]) -> tuple[float, int, int]:
+        tp, pp = cfg
+        ss = single_stream_decode_tok_s(inst, model, weight_q, tp * pp, shared_mode=False, kv_q=kv_q,
+                                        tp_degree=tp, pp_degree=pp)
+        speed = per_user_tok_s(ss, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp))
+        return speed, -(tp + pp), tp            # ties: less coordination, then the larger TP
+    return max(configs, key=score)
 
 
 def host_memory_required_gib(model: ModelSpec, weight_q: str) -> int:
@@ -374,7 +343,6 @@ def find_options(
             notes.append(f"⚠ {quant_warn}")
 
         options.append(Option(
-            moe=moe_profile(model),
             step=step,
             instance=inst,
             tp_degree=tp,
@@ -430,12 +398,6 @@ def apply_deployed_layouts(opts: list[Option], recipe, model: ModelSpec, weight_
     return out
 
 
-def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
-                         users: int, tp_pin: int | None = None) -> list[Option]:
-    """apply_deployed_layouts without --extra-arg (kept for callers)."""
-    return apply_deployed_layouts(opts, recipe, model, weight_q, kv_q, users, tp_pin)
-
-
 def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram,
               expert_override: bool | None = None) -> Option:
     """One option on its deployed layout: speed, memory per GPU, sequence limit."""
@@ -448,7 +410,7 @@ def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: in
     ep = (bool(getattr(recipe, "expert_parallel", False)) if expert_override is None else expert_override) \
         and lay.gpus > 1
     base = o.step
-    ss, step, moe, per_gpu = o.single_stream_tok_s, base, o.moe, o.per_gpu_need_gb
+    ss, step, per_gpu = o.single_stream_tok_s, base, o.per_gpu_need_gb
     if (lay.recipe_layout is not None or ep != o.expert_parallel) and model is not None:
         ss = single_stream_decode_tok_s(o.instance, model, weight_q, lay.tp, shared_mode=False, kv_q=lay.kv_quant,
                                         tp_degree=lay.tp, pp_degree=lay.pp, expert_parallel=ep)
@@ -456,12 +418,11 @@ def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: in
                             context=base.context if base else 1024, expert_parallel=ep,
                             input_tokens=base.input_tokens if base else 0,
                             output_tokens=base.output_tokens if base else 0)
-        moe = moe_profile(model, dp=lay.dp)
         if vram is not None:
             per_gpu = per_gpu_need_gb(vram.total_gb, vram.weights_gb, model, lay, ep)
     if step is not None:
         step = replace(step, max_seqs=lay.max_seqs)
-    speed = per_user_tok_s(ss, max(1, users), step or moe) if model is not None else o.per_user_tok_s_at_users
+    speed = per_user_tok_s(ss, max(1, users), step) if model is not None else o.per_user_tok_s_at_users
     return replace(o, tp_degree=lay.tp, dp_degree=lay.dp, pp_degree=lay.pp, single_stream_tok_s=ss, step=step,
-                   moe=moe, expert_parallel=ep, deployed=lay, per_gpu_need_gb=per_gpu,
+                   expert_parallel=ep, deployed=lay, per_gpu_need_gb=per_gpu,
                    headroom_gb=o.instance.vram_gb - per_gpu, per_user_tok_s_at_users=speed)
