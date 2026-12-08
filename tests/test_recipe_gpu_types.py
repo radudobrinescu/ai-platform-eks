@@ -207,17 +207,6 @@ def test_a_group_of_a_recipes_gpu_type_gets_that_types_flags(new_model):
     assert m["spec"]["extraEnv"]["NCCL_CUMEM_ENABLE"] == "1"
 
 
-def test_a_gpu_without_a_layout_gets_the_recipes_fallback_kernel(new_model):
-    # Ergo on 5x g6.48xlarge (L4): no layout in the guide; the MoE kernel must
-    # still be one Ergo's routing accepts.
-    from recommend_instance import catalog as cat
-    offered = frozenset(i.name for i in cat.INSTANCES)
-    code, out, err = new_model(["--nodes", "5", "--instance-type", "g6.48xlarge"], ergo(), offered)
-    assert code == 0, out + err
-    extra = _manifest(out)["spec"]["extraArgs"]
-    assert extra[extra.index("--moe-backend") + 1] == "marlin"
-
-
 def test_a_documented_layout_keeps_its_own_kernel(new_model):
     from recommend_instance import catalog as cat
     _, out, _ = new_model(["--instance-type", "p6-b300.48xlarge"], ergo(), frozenset(i.name for i in cat.INSTANCES))

@@ -55,15 +55,15 @@ def drafted_tokens(args: tuple[str, ...]) -> int:
 
 
 def accepted(recipe) -> float:
-    """Tokens accepted per step: the recipe's measured value, else this draft's
-    measured value, else the default; never more than are drafted."""
+    """Tokens accepted per step: this draft's measured value, else the
+    default; never more than are drafted."""
     drafted = drafted_tokens(recipe.speculative)
-    measured = getattr(recipe, "spec_accepted", 0.0) or ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
+    measured = ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
     return min(drafted, measured or ACCEPTED_DEFAULT)
 
 
 def is_measured(recipe) -> bool:
-    return bool(getattr(recipe, "spec_accepted", 0.0) or draft_model(recipe.speculative) in ACCEPTED_MEASURED)
+    return draft_model(recipe.speculative) in ACCEPTED_MEASURED
 
 
 def enabled(recipe, mode: str) -> bool:

@@ -404,8 +404,8 @@ def _speculative_decision(recipe, vram, args):
         if recipe is not None and recipe.speculative else ""
     if not args.speculative_on:
         return vram
-    draft_gib = recipe.draft_gib
-    if not draft_gib and speculative.draft_model(recipe.speculative):
+    draft_gib = 0.0
+    if speculative.draft_model(recipe.speculative):
         from .model import _checkpoint_bytes
         try:
             draft_gib = _checkpoint_bytes(speculative.draft_model(recipe.speculative), args.hf_token) / 2**30

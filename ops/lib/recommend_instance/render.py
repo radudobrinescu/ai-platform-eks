@@ -1017,7 +1017,7 @@ def _deployed_for(best, recipe, model, args, user_args: list[str]):
 
 def _disaggregated_for(model, recipe, gpu: str) -> Disaggregated | None:
     """The recipe's prefill/decode pools for `gpu`, when the site documents
-    them (and any built-in recipe's own)."""
+    them."""
     from . import vllm_recipes
     return vllm_recipes.disaggregated_for(recipe, getattr(model, "model_id", ""), gpu)
 
