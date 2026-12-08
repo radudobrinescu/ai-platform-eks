@@ -18,12 +18,12 @@ from .catalog import (
 from .catalog import region_offers
 from .model import ModelSpec
 from .precision import weight_bytes
-from .throughput import (MoeProfile, StepProfile, moe_profile, per_user_tok_s, single_stream_decode_tok_s,
-                         step_profile)
+from .throughput import StepProfile, per_user_tok_s, single_stream_decode_tok_s, step_profile
 
 
 if TYPE_CHECKING:
     from .layout import Deployed
+    from .vram import VramEstimate
 
 # --------------------------------------------------------------------------- #
 # Recommendation                                                              #
@@ -52,8 +52,6 @@ class Option:
     # static us-east-1 price.
     no_regional_price:  bool = False
     notes:              list[str] = field(default_factory=list)
-    # MoE models: how per-user speed falls with load (throughput.MoeProfile).
-    moe:                MoeProfile | None = None
     # A recipe layout's data parallelism (1 = none): engines of tp_degree GPUs.
     dp_degree:          int = 1
     # The cost of one decode step (throughput.step_profile): per-user speed at
@@ -63,6 +61,10 @@ class Option:
     # manifest carries (layout.deployed_layout; None: the fields above as is).
     expert_parallel:    bool = False
     deployed:           "Deployed | None" = None
+    # What it was sized for (vram.VramEstimate) and the GPU memory left unused,
+    # so a recipe's layout is applied only where it fits (layout.recipe_layout).
+    vram:               "VramEstimate | None" = None
+    safety_margin:      float = 0.10
 
     @property
     def total_gpus(self) -> int:
@@ -88,10 +90,6 @@ class Option:
         return self.nodepool != "out-of-cluster"
 
     @property
-    def effective_price_usd_h(self) -> float:
-        return self.price_usd_h
-
-    @property
     def amortised_price_usd_h(self) -> float | None:
         if self.shared_eligible and self.total_gpus == 1:
             return self.price_usd_h / TIME_SLICE_REPLICAS
@@ -110,7 +108,7 @@ class Option:
             self.no_regional_price,
             self.quant_warning is not None,
             self.over_price_ceiling,
-            self.effective_price_usd_h,
+            self.price_usd_h,
             self.total_gpus,
         )
 
@@ -211,46 +209,22 @@ def _best_config_for_instance(
     configs:    list[tuple[int, int]],
     users:      int,
 ) -> tuple[int, int] | None:
-    """Pick the (tp, pp) config that maximizes per-user throughput at the
-    target concurrency.
-
-    This makes v2 a true throughput optimizer — it now decides between TP,
-    PP, and TP×PP based on the calibrated throughput model rather than a
-    hardcoded interconnect rule. For NVLink instances this typically picks
-    max-TP (the old heuristic was right). For PCIe instances the choice
-    depends on the model size and concurrency target — sometimes TP=4 PCIe
-    with its 0.25× efficiency factor still beats PP=4 because PP doesn't
-    aggregate bandwidth at all for single-stream.
-
-    Tiebreak: prefer the lower TP × PP product (less coordination overhead),
-    then prefer max TP (NVLink-style) when ties remain. None ⇒ no valid
-    configs.
-    """
+    """The (tp, pp) config with the best per-user speed at the target
+    concurrency (the step model decides between TP and PP, not an
+    interconnect rule). Ties: fewer coordinating ranks, then the larger TP.
+    None when there is no valid config."""
     if not configs:
         return None
     if len(configs) == 1:
         return configs[0]
 
-    scored: list[tuple[float, int, int]] = []
-    for tp, pp in configs:
-        ss = single_stream_decode_tok_s(
-            inst, model, weight_q, tp * pp,
-            shared_mode=False, kv_q=kv_q,
-            tp_degree=tp, pp_degree=pp,
-        )
-        score = per_user_tok_s(ss, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp))
-        # Tiebreaker: smaller (tp+pp) wins (less coordination), then larger TP wins.
-        scored.append((score, -(tp + pp), tp))
-    scored.sort(reverse=True)
-    best_idx = scored[0]
-    # Find back the actual (tp, pp) tuple corresponding to the winner.
-    best_tp = best_idx[2]
-    for tp, pp in configs:
-        if tp == best_tp and per_user_tok_s(
-            0.0, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp),
-        ) == best_idx[0]:
-            return (tp, pp)
-    return configs[0]
+    def score(cfg: tuple[int, int]) -> tuple[float, int, int]:
+        tp, pp = cfg
+        ss = single_stream_decode_tok_s(inst, model, weight_q, tp * pp, shared_mode=False, kv_q=kv_q,
+                                        tp_degree=tp, pp_degree=pp)
+        speed = per_user_tok_s(ss, max(1, users), step_profile(inst, model, weight_q, kv_q, tp=tp, pp=pp))
+        return speed, -(tp + pp), tp            # ties: less coordination, then the larger TP
+    return max(configs, key=score)
 
 
 def host_memory_required_gib(model: ModelSpec, weight_q: str) -> int:
@@ -276,7 +250,11 @@ def find_options(
     context:            int = 1024,       # tokens of KV per running sequence (the workload's average)
     input_tokens:       int = 0,          # prompt / answer per request (prefill load; 0: not counted)
     output_tokens:      int = 0,
+    vram:               "VramEstimate | None" = None,   # the estimate total_need_gb comes from
+    pod_cpu:            int | None = None,   # cores the serving kind requests (default: VLLMEndpoint's)
 ) -> list[Option]:
+    from . import cpu
+    pod_cpu = cpu.KIND_DEFAULT_CPU["VLLMEndpoint"] if pod_cpu is None else pod_cpu
     options: list[Option] = []
 
     for inst in INSTANCES:
@@ -315,6 +293,12 @@ def find_options(
         # workerMemory request.
         if model is not None and inst.mem_gb < host_memory_required_gib(model, weight_q):
             continue   # instance can't host the worker pod even before scheduling overhead
+        # The pod requests its kind's workerCpu (the RGD default, 4 for a
+        # VLLMEndpoint); a node that cannot give it that many cores never runs
+        # it (a 4-vCPU g6.xlarge has 3.9 allocatable; Karpenter launched an
+        # 8-vCPU g7.2xlarge instead, 2026-12-08).
+        if model is not None and cpu.pod_cpu_cap(inst.vcpu) < pod_cpu:
+            continue
 
         nodepool, shared_eligible = _classify_nodepool(
             inst, tp, per_gpu, safety_margin,
@@ -374,7 +358,6 @@ def find_options(
             notes.append(f"⚠ {quant_warn}")
 
         options.append(Option(
-            moe=moe_profile(model),
             step=step,
             instance=inst,
             tp_degree=tp,
@@ -390,6 +373,8 @@ def find_options(
             quant_warning=quant_warn,
             no_regional_price=no_regional_price,
             notes=notes,
+            vram=vram,
+            safety_margin=safety_margin,
         ))
 
     options.sort(key=lambda o: o.sort_key)
@@ -398,35 +383,51 @@ def find_options(
 
 def apply_deployed_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
                            users: int, tp_pin: int | None = None, *, user_args: tuple[str, ...] = (),
-                           vram=None) -> list[Option]:
+                           vram=None, kind: str | None = None) -> list[Option]:
     """Options as the manifest serves them (layout.deployed_layout): the
     recipe's layout for their GPU type when it applies, one engine of `tp`
     GPUs per data-parallel rank, and every engine's running-sequence limit
     (--max-num-seqs). A single stream runs on one engine, so it gets that
     engine's bandwidth, not the node's (Ergo on 8x H200, TP4 x DP2: TP8
-    overstated it about 1.7x); the users beyond the limit queue."""
+    overstated it about 1.7x); the users beyond the limit queue.
+
+    For `kind="LLMDDisaggEndpoint"`, the decode pool's rendered layout is the
+    one that answers users (it holds the sessions); the manifest carries both
+    roles' layouts."""
+    from . import vllm_recipes
     from .layout import deployed_layout, kv_field_is_set
     kv_set = kv_field_is_set(model, weight_q, kv_q, user_args)
-    return [_deployed(o, deployed_layout(o, recipe, tp_pin, user_args, kv_q, kv_set), recipe, model, weight_q,
-                      users, vram) for o in opts]
+    out = []
+    for o in opts:
+        role_layout = None
+        role_ep = None
+        if kind == "LLMDDisaggEndpoint":
+            disagg = vllm_recipes.disaggregated_for(recipe, model.model_id, o.instance.gpu)
+            fits = (disagg is not None
+                    and (tp_pin is None or (disagg.prefill.tp == tp_pin
+                                            and disagg.decode.tp == tp_pin))
+                    and max(disagg.prefill.gpus, disagg.decode.gpus) <= o.instance.num_gpus)
+            if fits:
+                role_layout = disagg.decode
+                role_ep = disagg.decode_expert_parallel
+        lay = deployed_layout(o, recipe, tp_pin, user_args, kv_q, kv_set, layout_override=role_layout)
+        out.append(_deployed(o, lay, recipe, model, weight_q, users, vram, expert_override=role_ep))
+    return out
 
 
-def apply_recipe_layouts(opts: list[Option], recipe, model: ModelSpec, weight_q: str, kv_q: str,
-                         users: int, tp_pin: int | None = None) -> list[Option]:
-    """apply_deployed_layouts without --extra-arg (kept for callers)."""
-    return apply_deployed_layouts(opts, recipe, model, weight_q, kv_q, users, tp_pin)
-
-
-def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram) -> Option:
+def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: int, vram,
+              expert_override: bool | None = None) -> Option:
     """One option on its deployed layout: speed, memory per GPU, sequence limit."""
     from dataclasses import replace
 
     from .layout import per_gpu_need_gb
     # The manifest sets expertParallel from the recipe on more than one GPU,
-    # with or without a documented layout (render.build_endpoint_yaml).
-    ep = bool(getattr(recipe, "expert_parallel", False)) and lay.gpus > 1
+    # with or without a documented layout (render.build_endpoint_yaml). A
+    # disaggregated role carries its own.
+    ep = (bool(getattr(recipe, "expert_parallel", False)) if expert_override is None else expert_override) \
+        and lay.gpus > 1
     base = o.step
-    ss, step, moe, per_gpu = o.single_stream_tok_s, base, o.moe, o.per_gpu_need_gb
+    ss, step, per_gpu = o.single_stream_tok_s, base, o.per_gpu_need_gb
     if (lay.recipe_layout is not None or ep != o.expert_parallel) and model is not None:
         ss = single_stream_decode_tok_s(o.instance, model, weight_q, lay.tp, shared_mode=False, kv_q=lay.kv_quant,
                                         tp_degree=lay.tp, pp_degree=lay.pp, expert_parallel=ep)
@@ -434,12 +435,11 @@ def _deployed(o: Option, lay, recipe, model: ModelSpec, weight_q: str, users: in
                             context=base.context if base else 1024, expert_parallel=ep,
                             input_tokens=base.input_tokens if base else 0,
                             output_tokens=base.output_tokens if base else 0)
-        moe = moe_profile(model, dp=lay.dp)
         if vram is not None:
             per_gpu = per_gpu_need_gb(vram.total_gb, vram.weights_gb, model, lay, ep)
     if step is not None:
         step = replace(step, max_seqs=lay.max_seqs)
-    speed = per_user_tok_s(ss, max(1, users), step or moe) if model is not None else o.per_user_tok_s_at_users
+    speed = per_user_tok_s(ss, max(1, users), step) if model is not None else o.per_user_tok_s_at_users
     return replace(o, tp_degree=lay.tp, dp_degree=lay.dp, pp_degree=lay.pp, single_stream_tok_s=ss, step=step,
-                   moe=moe, expert_parallel=ep, deployed=lay, per_gpu_need_gb=per_gpu,
+                   expert_parallel=ep, deployed=lay, per_gpu_need_gb=per_gpu,
                    headroom_gb=o.instance.vram_gb - per_gpu, per_user_tok_s_at_users=speed)

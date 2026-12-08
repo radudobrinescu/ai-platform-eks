@@ -41,6 +41,18 @@ LAYOUT_PIECES = [
     '+ (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])',
     '+ (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])',
 ]
+# LLMDDisaggEndpoint can give prefill and decode their own layout, flags and
+# environment (from the recipe's pd_cluster rendering); the common fields are
+# the fallback. These are the role pieces each pool's args carry.
+ROLE_LAYOUT_PIECES = []
+for _role in ("prefill", "decode"):
+    ROLE_LAYOUT_PIECES += [
+        f'+ ((schema.spec.{_role}DataParallelSize > 0 ? schema.spec.{_role}DataParallelSize : schema.spec.dataParallelSize) > 1 ? '
+        f'["--data-parallel-size", string(schema.spec.{_role}DataParallelSize > 0 ? schema.spec.{_role}DataParallelSize : schema.spec.dataParallelSize)] : [])',
+        f'+ ((schema.spec.{_role}ExpertParallel || schema.spec.expertParallel) ? ["--enable-expert-parallel"] : [])',
+        f'+ schema.spec.?{_role}ExtraArgs.orValue([])',
+    ]
+TP_PIECE = re.compile(r'"--tensor-parallel-size", string\(.*?\), "--max-model-len"')
 NEW_FIELDS = {
     "image": "string",
     "dataParallelSize": "integer | default=1 minimum=1",
@@ -91,8 +103,19 @@ class TestServingTiers:
     def test_each_layout_field_adds_its_flag_only_when_set(self, name):
         for c in _vllm_containers(_rgd(name)):
             args = _flat(c["args"])
-            for piece in LAYOUT_PIECES:
-                assert piece in args, piece
+            if name == "llmd-disagg-endpoint":
+                # The common fields are the fallback; each pool's own layout
+                # and flags are appended by the role fields.
+                for piece in LAYOUT_PIECES[2:]:
+                    assert piece in args, piece
+                role = "prefill" if "schema.spec.prefillTensorParallelSize" in args else "decode"
+                assert f"schema.spec.{role}TensorParallelSize" in args
+                for piece in ROLE_LAYOUT_PIECES:
+                    if f".{role}" in piece or f"?{role}" in piece:
+                        assert piece in args, piece
+            else:
+                for piece in LAYOUT_PIECES:
+                    assert piece in args, piece
             # Raw extraArgs come last, so a flag the user passes there is the one vLLM keeps.
             assert args.rstrip("}").endswith('+ schema.spec.?extraArgs.orValue([])')
 
@@ -103,9 +126,14 @@ class TestServingTiers:
         for new_c, old_c in zip(_vllm_containers(_rgd(name)), _vllm_containers(old), strict=True):
             from test_weights_streaming import LOAD_FORMAT_PIECE, MODEL_PATH_EXPR
             stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
-            for piece in [*LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            old_args = _flat(old_c["args"])
+            # The disaggregated pools use role-specific tensor parallelism;
+            # compare the rest of the command with the old common expression.
+            stripped = TP_PIECE.sub('"--max-model-len"', stripped)
+            old_args = TP_PIECE.sub('"--max-model-len"', old_args)
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
                 stripped = stripped.replace(" " + piece, "")
-            assert stripped == _flat(old_c["args"])
+            assert stripped == old_args
 
 
 def ergo() -> ModelSpec:

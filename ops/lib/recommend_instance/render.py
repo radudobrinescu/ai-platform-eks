@@ -13,13 +13,12 @@ import textwrap
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
+from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines, with_platform_env
 from .decision import print_decision
 from . import cpu, speculative
 from .context import AUTO_MAX_MODEL_LEN
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
-                      recipe_extra_args,
-                      recipe_for)
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, Disaggregated, Layout, flag_names,
+                      gpu_name, layout_extra_args, recipe_env, recipe_extra_args, recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -122,17 +121,17 @@ def _explain_recommendation(
                     f"(+{100 * (nxt.fleet_cost_usd_h / fleet.fleet_cost_usd_h - 1):.0f}%).")
         return why[0].upper() + why[1:]
     users = max(1, args.users)
-    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step or best.moe)
+    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step)
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     why = ("The cheapest type that holds the model" + (" at a usable speed." if floor else "."))
     if floor and best is not all_opts[0]:
         cheap = all_opts[0]
         why = (f"The cheapest type that gives a usable speed: {cheap.instance.name} costs less but gives "
-               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step or cheap.moe):.0f} tok/s.")
+               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step):.0f} tok/s.")
     faster = next((o for o in all_opts if o.price_usd_h > best.price_usd_h
-                   and per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe) >= 1.5 * speed), None)
+                   and per_user_tok_s(o.single_stream_tok_s, users, o.step) >= 1.5 * speed), None)
     if faster and faster.price_usd_h <= 2 * best.price_usd_h:
-        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step or faster.moe)
+        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step)
         why += (f" Faster: {faster.instance.name}, ~{f_speed:.0f} tok/s for "
                 f"${faster.price_usd_h - best.price_usd_h:,.2f}/hr more "
                 f"(+{100 * (faster.price_usd_h / best.price_usd_h - 1):.0f}%).")
@@ -461,7 +460,7 @@ def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
         useful: list[Option] = []
         fastest = 0.0
         for o in within:
-            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
+            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step)
             if speed > fastest or o is best:
                 useful.append(o)
                 fastest = max(fastest, speed)
@@ -498,6 +497,8 @@ def _decision_warnings(best: Option, banner_opt: Option, args: argparse.Namespac
         out.append(f"{banner_opt.instance.name} cannot be launched by this cluster (the gpu-inference NodePool "
                    f"requires {nodepool_refusal(banner_opt.instance, 'gpu-inference')}) and no type it allows "
                    f"fits: the pod would stay Pending.")
+    if getattr(args, "quota_note", ""):
+        out.append(args.quota_note)
     return out
 
 
@@ -505,7 +506,7 @@ def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str
                      chosen: bool = False) -> None:
     strategy = o.parallelism_label or "1 GPU"
     usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe):.0f}"
+    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step):.0f}"
               if o.single_stream_tok_s > 0 else "?")
     price  = f"${o.price_usd_h:.2f}"
     month  = _fmt_monthly(o.price_usd_h)
@@ -750,20 +751,17 @@ ROUTING_PROFILE_BY_WORKLOAD = {
 
 
 def pick_tier(args, best, scaling) -> str:
-    """Choose the serving CRD. Explicit --tier wins; otherwise a fleet (2+
-    replicas) goes to the llm-d scale tier for KV/prefix/load-aware routing, and
-    a single replica goes to plain vLLM. Pipeline parallelism forces vLLM (the
-    LLMDEndpoint RGD is single-node tensor-parallel only)."""
+    """The serving tier: the user's explicit choice, else the simple default.
+
+    auto is VLLMEndpoint for every model that fits one node (a fixed replica
+    count when --users asks for a fleet). llm-d is the scale-out/scale-to-zero
+    tier, and llm-d-disagg the recipe-backed prefill/decode tier; both are
+    chosen explicitly. Pipeline parallelism forces vLLM."""
     t = (getattr(args, "tier", "auto") or "auto")
     if t != "auto":
         return t
     if getattr(args, "min_replicas", None) is not None:
         return "llm-d"   # --min-replicas (scale to zero) exists on the llm-d tier only
-    # The layout that goes into the manifest: the fleet's when there is one.
-    chosen = scaling[0].option if scaling else best
-    pp = getattr(chosen, "pp_degree", 1) or 1
-    if scaling and scaling[0].replicas >= 2 and pp <= 1:
-        return "llm-d"
     return "vllm"
 
 
@@ -839,8 +837,8 @@ def disagg_maxima(args, scaling) -> tuple[int, int]:
 
 # Long prompts make prefill (compute-bound) contend with decode (bandwidth-bound)
 # on the same replicas, hurting TTFT. Prefill/decode disaggregation splits them
-# into separate pools. We recommend it above this typical-context threshold.
-DISAGG_CONTEXT_THRESHOLD = 8192
+# into separate pools. The operator asks for it with --tier llm-d-disagg; it is
+# not chosen automatically (the recipe must provide the two pools' settings).
 
 
 # Heterogeneous prefill/decode nodepools only pay off at scale: a large model
@@ -855,18 +853,10 @@ def disagg_context(args) -> int:
     return getattr(args, "avg_context", None) or (getattr(args, "seq", 0) // 4)
 
 
-def should_disaggregate(args) -> bool:
-    return disagg_context(args) >= DISAGG_CONTEXT_THRESHOLD
-
-
 def resolve_kind(tier: str, args, scaling) -> str:
-    """Map the chosen tier to a CRD kind. The llm-d tier auto-splits into
-    aggregated (LLMDEndpoint) vs disaggregated (LLMDDisaggEndpoint): a
-    long-context fleet benefits from prefill/decode disaggregation."""
-    if tier == "llm-d":
-        if getattr(args, "min_replicas", None) is not None:
-            return "LLMDEndpoint"   # minReplicas / scale to zero: aggregated tier only
-        return "LLMDDisaggEndpoint" if (scaling and should_disaggregate(args)) else "LLMDEndpoint"
+    """The CRD for the chosen tier. Tiers are explicit now: auto is vllm,
+    --tier llm-d is LLMDEndpoint (also for a long-context fleet), and
+    --tier llm-d-disagg is LLMDDisaggEndpoint."""
     return TIER_KIND[tier]
 
 
@@ -1025,6 +1015,92 @@ def _deployed_for(best, recipe, model, args, user_args: list[str]):
     return deployed_layout(best, recipe, getattr(args, "tp", None), user_args, args.kv_quant, kv_set)
 
 
+def _disaggregated_for(model, recipe, gpu: str) -> Disaggregated | None:
+    """The recipe's prefill/decode pools for `gpu`, when the site documents
+    them (and any built-in recipe's own)."""
+    from . import vllm_recipes
+    return vllm_recipes.disaggregated_for(recipe, getattr(model, "model_id", ""), gpu)
+
+
+def _disagg_role_layouts(disagg: Disaggregated | None, tp_pin: int | None,
+                         instance_gpus: int | None = None) -> dict[str, Layout]:
+    """The roles' layouts as the recipe states them. An explicit --tp wins
+    over both (the caller then uses the recommender's own layout). A role
+    wider than the node cannot be scheduled there."""
+    if disagg is None:
+        return {}
+    if tp_pin is not None and (disagg.prefill.tp != tp_pin or disagg.decode.tp != tp_pin):
+        return {}
+    if instance_gpus is not None and (disagg.prefill.gpus > instance_gpus
+                                      or disagg.decode.gpus > instance_gpus):
+        return {}
+    return {"prefill": disagg.prefill, "decode": disagg.decode}
+
+
+def require_disaggregated(model, recipe, best, args) -> tuple[Disaggregated, dict[str, Layout]]:
+    """The PD recipe and role layouts a disaggregated deployment needs.
+
+    Disaggregation is not a generic fallback: its two pools need the recipe's
+    own parallelism, flags and environment. Refuse to emit a manifest when
+    the site has no pd_cluster rendering for the chosen GPU, or when that
+    rendering cannot run on it."""
+    from . import vllm_recipes
+    inst = getattr(best, "instance", None)
+    if inst is None:
+        raise SystemExit("error: no GPU instance is selected for the disaggregated model")
+    disagg = _disaggregated_for(model, recipe, inst.gpu)
+    if disagg is None:
+        note = vllm_recipes.lookup_disaggregated_note(model.model_id, inst.gpu)
+        detail = f" ({note})" if note else ""
+        raise SystemExit(
+            f"error: {model.model_id} has no disaggregated recipe for {inst.gpu}{detail}; "
+            f"use --tier vllm or --tier llm-d")
+    roles = _disagg_role_layouts(disagg, getattr(args, "tp", None), inst.num_gpus)
+    if not roles:
+        raise SystemExit(
+            f"error: the disaggregated recipe for {model.model_id} cannot be used on "
+            f"{inst.name} with these flags; use --tier vllm or --tier llm-d")
+    return disagg, roles
+
+
+def _split_role_env(prefill: dict[str, str], decode: dict[str, str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """(common, prefill-only, decode-only), preserving the roles' order. A key
+    whose value differs between roles is not common: the role ConfigMaps are
+    applied after the common one."""
+    common_keys = {k for k in prefill.keys() & decode.keys() if prefill[k] == decode[k]}
+    common = {k: v for k, v in prefill.items() if k in common_keys}
+    p_only = {k: v for k, v in prefill.items() if k not in common_keys}
+    d_only = {k: v for k, v in decode.items() if k not in common_keys}
+    return common, p_only, d_only
+
+
+def _env_field_lines(field: str, env: dict[str, str], comment: str) -> list[str]:
+    if not env:
+        return []
+    return [f"  {field}:   # {comment}"] + [f"    {k}: {_yaml_scalar(v)}" for k, v in env.items()]
+
+
+def restrict_to_disaggregated(model, recipe, opts: list[Option],
+                              tp_pin: int | None = None) -> tuple[list[Option], str]:
+    """For a disaggregated deployment, keep the GPU types for which the
+    recipe actually has a pd_cluster rendering. Otherwise the recommender
+    could pick a cheaper type that silently falls back to the aggregated
+    recipe. If the recipe documents PD for no GPU type, leave every option
+    and let the caller warn."""
+    supported: list[Option] = []
+    if recipe is None:
+        return opts, ""
+    for o in opts:
+        disagg = _disaggregated_for(model, recipe, o.instance.gpu)
+        if _disagg_role_layouts(disagg, tp_pin, o.instance.num_gpus):
+            supported.append(o)
+    if not supported or len(supported) == len(opts):
+        return opts, ""
+    names = sorted({gpu_name(o.instance.gpu) for o in supported})
+    return supported, (f"the recipe's disaggregated rendering covers {', '.join(names)}; "
+                       f"the other GPU types are left out.")
+
+
 def build_endpoint_yaml(
     kind: str,
     model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1105,12 +1181,30 @@ def build_endpoint_yaml(
     inst = getattr(best, "instance", None)
     deployed = _deployed_for(best, recipe, model, args, extra)
     layout = deployed.recipe_layout
+    # A disaggregated endpoint is not the aggregated recipe with two pools:
+    # the site's pd_cluster rendering gives prefill and decode their own
+    # parallelism, vLLM flags and environment. It must exist for the GPU type
+    # being deployed, or the manifest is not emitted.
+    if is_disagg:
+        disagg, roles = require_disaggregated(model, recipe, best, args)
+    else:
+        disagg, roles = None, {}
     if deployed.tp > 1:
         lines.append(f"  tensorParallelSize: {deployed.tp}")
     if deployed.dp > 1:
         lines.append(f"  dataParallelSize: {deployed.dp}" + ("   # from the model's recipe" if layout else ""))
+    if roles:
+        # The common fields above remain the fallback for existing manifests;
+        # the role fields are authoritative for this new disaggregated one.
+        for role in ("prefill", "decode"):
+            lay = roles[role]
+            lines.append(f"  {role}GpuCount: {lay.gpus}   # from the recipe's pd_cluster rendering")
+            lines.append(f"  {role}TensorParallelSize: {lay.tp}")
+            lines.append(f"  {role}DataParallelSize: {lay.dp}")
+            lines.append(f"  {role}ExpertParallel: {str(getattr(disagg, role + '_expert_parallel')).lower()}")
     # Expert parallelism spreads experts over GPUs: meaningless on one GPU.
-    if (recipe and recipe.expert_parallel and best.total_gpus > 1
+    # With role layouts, each pool's flag above is authoritative.
+    if (not roles and recipe and recipe.expert_parallel and best.total_gpus > 1
             and EXPERT_PARALLEL_FLAG not in user_flags):
         lines.append("  expertParallel: true   # from the model's recipe")
     if getattr(args, "stream_from_cache", False):
@@ -1254,15 +1348,38 @@ def build_endpoint_yaml(
             lines.append(f"  {fname}: {value}")
             emitted.add(FIELD_FLAGS[fname])
     gpu = inst.gpu if inst is not None else ""
-    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout, gpu)]
-    if getattr(args, "speculative_on", False) and speculative.SPECULATIVE_FLAG not in user_flags:
+    # Aggregated tiers: the common recipe's flags. Disaggregated tiers: each
+    # role's own rendered flags, so decode-only flags (e.g. FULL_DECODE_ONLY)
+    # are not silently applied to prefill, and vice versa.
+    extra = [*extra, *([] if roles else recipe_extra_args(recipe, user_flags | emitted, layout, gpu))]
+    if (not roles and getattr(args, "speculative_on", False)
+            and speculative.SPECULATIVE_FLAG not in user_flags):
         extra += list(recipe.speculative)
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
-                             streamed=bool(getattr(args, "stream_from_cache", False)))
+    if roles:
+        for role in ("prefill", "decode"):
+            role_extra = layout_extra_args(roles[role], user_flags | emitted)
+            if (getattr(args, "speculative_on", False) and recipe
+                    and speculative.SPECULATIVE_FLAG not in user_flags
+                    and speculative.SPECULATIVE_FLAG not in flag_names(role_extra)):
+                role_extra += list(recipe.speculative)
+            if role_extra:
+                lines.append(f"  {role}ExtraArgs:   # the recipe's {role} pool flags")
+                for a in role_extra:
+                    lines.append(f"    - {_yaml_scalar(a)}")
+        streamed = bool(getattr(args, "stream_from_cache", False))
+        prefill_env = with_platform_env(vram.weights_gb, roles["prefill"].env, streamed=streamed)
+        decode_env = with_platform_env(vram.weights_gb, roles["decode"].env, streamed=streamed)
+        common_env, prefill_only, decode_only = _split_role_env(prefill_env, decode_env)
+        lines += extra_env_lines(vram.weights_gb, tuple(common_env.items()), streamed=streamed)
+        lines += _env_field_lines("prefillExtraEnv", prefill_only, "the recipe's prefill pool environment")
+        lines += _env_field_lines("decodeExtraEnv", decode_only, "the recipe's decode pool environment")
+    else:
+        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
+                                 streamed=bool(getattr(args, "stream_from_cache", False)))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1274,8 +1391,10 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
         # May well be a single replica: the tier is chosen for scale to zero.
         return ("scale to zero (--min-replicas 0) -> needs the llm-d scale tier "
                 "(the vLLM tier has a fixed replica count)")
-    return {"LLMDDisaggEndpoint": "long-context fleet -> disaggregated llm-d (prefill/decode split + KV/prefix routing)",
-            "LLMDEndpoint": "fleet of 2+ replicas -> llm-d scale tier (KV/prefix/load-aware routing)",
+    if kind == "VLLMEndpoint" and getattr(args, "target_users", None) is not None:
+        return "fixed replica count -> plain vLLM (use --tier llm-d for autoscaling or scale to zero)"
+    return {"LLMDDisaggEndpoint": "prefill/decode split -> disaggregated llm-d (recipe-backed)",
+            "LLMDEndpoint": "autoscaling -> llm-d scale tier (KV/prefix/load-aware routing)",
             "VLLMEndpoint": "single replica -> plain vLLM (simplest, no router)"}.get(kind, kind)
 
 
@@ -1291,18 +1410,29 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
         return
     chosen = scaling[0].option if scaling else best
     print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source} (checked {recipe.checked}).{C.RESET}")
-    applied = [f"image {recipe.image}" if recipe.image else "",
-               "expert parallelism" if recipe.expert_parallel else "",
-               f"parsers {'/'.join(p for p in (recipe.tool_call_parser, recipe.reasoning_parser) if p)}"
-               if recipe.tool_call_parser or recipe.reasoning_parser else "",
-               " ".join(recipe.extra_args)]
-    print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
+    kind = resolve_kind(pick_tier(args, best, scaling), args, scaling) if args is not None else ""
+    disagg = (_disaggregated_for(model, recipe, chosen.instance.gpu)
+              if kind == "LLMDDisaggEndpoint" and chosen.instance is not None else None)
+    roles = (_disagg_role_layouts(disagg, getattr(args, "tp", None), chosen.instance.num_gpus)
+             if disagg else {})
+    if roles:
+        print(f"{C.DIM}    disaggregated: prefill {roles['prefill'].label}, "
+              f"decode {roles['decode'].label} — {disagg.source}.{C.RESET}")
+    else:
+        applied = [f"image {recipe.image}" if recipe.image else "",
+                   "expert parallelism" if recipe.expert_parallel else "",
+                   f"parsers {'/'.join(p for p in (recipe.tool_call_parser, recipe.reasoning_parser) if p)}"
+                   if recipe.tool_call_parser or recipe.reasoning_parser else "",
+                   " ".join(recipe.extra_args)]
+        print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
     if getattr(args, "speculative_note", ""):
         for line in textwrap.wrap(args.speculative_note, width=94):
             print(f"{C.DIM}    {line}{C.RESET}")
     deployed = _deployed_for(chosen, recipe, model, args, _expand_extra_args(list(getattr(args, "extra_arg", None) or [])))
     layout = deployed.recipe_layout
-    if layout is not None:
+    if roles:
+        pass
+    elif layout is not None:
         print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}.{C.RESET}")
     elif not recipe.layouts:
         print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
@@ -1567,4 +1697,6 @@ def print_json(
                 for s in scaling[: args.limit]
             ],
         }
+    from .quotas import as_json
+    payload["launch_check"] = as_json(getattr(args, "quota", None))
     print(json.dumps(payload, indent=2))

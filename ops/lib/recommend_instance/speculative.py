@@ -94,7 +94,11 @@ def checked(args: tuple[str, ...]) -> tuple[str, ...]:
         conf = json.loads(args[args.index(SPECULATIVE_FLAG) + 1])
     except json.JSONDecodeError as e:
         raise ValueError(f"speculative config is not JSON: {e}") from None
-    if not isinstance(conf, dict) or not isinstance(conf.get("method"), str):
+    if not isinstance(conf, dict):
+        raise ValueError("speculative config is not a JSON object")
+    # vLLM infers the method from the draft when only the draft is named
+    # (the Gemma 4 recipes); a config with neither cannot run.
+    if not isinstance(conf.get("method"), str) and not isinstance(conf.get("model"), str):
         raise ValueError("speculative config has no method")
     if "model" in conf and not (isinstance(conf["model"], str) and _HF_ID.match(conf["model"])):
         raise ValueError(f"speculative config: not a Hugging Face model id: {conf.get('model')!r}")

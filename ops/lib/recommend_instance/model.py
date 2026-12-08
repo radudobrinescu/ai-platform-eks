@@ -84,10 +84,22 @@ def _bits_label(bits: int, is_float: bool) -> str:
     return ""
 
 
+def _modelopt_label(algo: str) -> str:
+    """The size class of an NVIDIA ModelOpt `quant_algo` (FP8, NVFP4, W4A8_AWQ, ...)."""
+    a = algo.upper()
+    if "FP4" in a or a.startswith(("W4", "INT4")):
+        return "int4"
+    if "FP8" in a:
+        return "fp8"
+    return "int8" if "INT8" in a else ""
+
+
 def checkpoint_quant_from_config(cfg: dict[str, Any]) -> tuple[str, str]:
     """(size class, quant_method) of a checkpoint's own quantization, from its
-    config.json `quantization_config`. ("", "") for an unquantized checkpoint;
-    ("", method) for a method whose bit width cannot be read."""
+    config.json `quantization_config` (or, for NVIDIA ModelOpt checkpoints, the
+    one fetch_model reads from hf_quant_config.json). ("", "") for an
+    unquantized checkpoint; ("", method) for a method whose bit width cannot be
+    read."""
     qc = cfg.get("quantization_config")
     if not isinstance(qc, dict):
         return "", ""
@@ -103,16 +115,30 @@ def checkpoint_quant_from_config(cfg: dict[str, Any]) -> tuple[str, str]:
     bits = qc.get("bits") or qc.get("w_bit")
     if method in ("awq", "gptq") and bits in (4, 8):
         return ({"awq": "awq4", "gptq": "gptq4"}[method] if bits == 4 else "int8"), method
-    if method == "compressed-tensors":
-        for group in (qc.get("config_groups") or {}).values():
-            weights = (group or {}).get("weights") or {}
-            label = _bits_label(int(weights.get("num_bits") or 0), weights.get("type") == "float")
-            if label:
-                return label, method
-        return "", method
+    # compressed-tensors, and ModelOpt checkpoints written in its format, name
+    # the weights' width per group.
+    for group in (qc.get("config_groups") or {}).values():
+        weights = (group or {}).get("weights") or {}
+        label = _bits_label(int(weights.get("num_bits") or 0), weights.get("type") == "float")
+        if label:
+            return label, method
+    if qc.get("quant_algo"):
+        return _modelopt_label(str(qc["quant_algo"])), method
     if isinstance(bits, int):
         return _bits_label(bits, False), method
     return "", method
+
+
+def _modelopt_quantization(model_id: str, token: str | None) -> dict[str, Any] | None:
+    """An NVIDIA ModelOpt checkpoint's quantization from hf_quant_config.json
+    (vLLM reads it there when config.json has none), as a quantization_config."""
+    try:
+        q = (_http_get_json(HF_RAW_FILE.format(model_id, "hf_quant_config.json"), token) or {}).get("quantization")
+    except Exception:
+        return None
+    if not isinstance(q, dict) or not q.get("quant_algo"):
+        return None
+    return {"quant_method": "modelopt", "quant_algo": str(q["quant_algo"])}
 
 
 def _checkpoint_bytes(model_id: str, token: str | None) -> int:
@@ -123,9 +149,13 @@ def _checkpoint_bytes(model_id: str, token: str | None) -> int:
     try:
         info = _http_get_json(HF_API.format(model_id) + "?blobs=true", token)
         # Only the files at the top of the repo: vLLM loads those (gpt-oss also
-        # ships its weights again under original/).
-        files = sum(int(s.get("size") or 0) for s in info.get("siblings") or []
-                    if str(s.get("rfilename", "")).endswith(".safetensors") and "/" not in str(s.get("rfilename")))
+        # ships its weights again under original/). A Mistral repo holds the
+        # weights twice, as consolidated*.safetensors (Mistral's format) and as
+        # Hugging Face shards: vLLM loads one of the two.
+        tops = [s for s in info.get("siblings") or []
+                if str(s.get("rfilename", "")).endswith(".safetensors") and "/" not in str(s.get("rfilename"))]
+        shards = [s for s in tops if not str(s["rfilename"]).startswith("consolidated")]
+        files = sum(int(s.get("size") or 0) for s in (shards or tops))
         if files > 0:
             return files
     except Exception:
@@ -194,21 +224,21 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         warnings.append("multi-modal model; using text_config for sizing")
         cfg = {**cfg, **cfg["text_config"]}
 
-    try:
-        num_layers   = int(cfg.get("num_hidden_layers") or cfg["n_layer"])
-        hidden_size  = int(cfg.get("hidden_size")       or cfg["n_embd"])
-        num_heads    = int(cfg.get("num_attention_heads") or cfg["n_head"])
-        vocab_size   = int(cfg.get("vocab_size", 32000))
-    except (KeyError, TypeError, ValueError):
+    # arch._int: the first key with a positive number (configs write null or
+    # leave keys out; both mean "not stated").
+    num_layers   = arch.num_layers(cfg)
+    hidden_size  = arch._int(cfg, "hidden_size", "n_embd")
+    num_heads    = arch._int(cfg, "num_attention_heads", "n_head")
+    if not (num_layers and hidden_size and num_heads):
         arch_name = (cfg.get("architectures") or ["unknown"])[0]
         sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
                  f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
                  f"models such as Mamba are not supported by its sizing.")
-
-    num_kv_heads = int(cfg.get("num_key_value_heads", num_heads))
-    head_dim     = int(cfg.get("head_dim", hidden_size // num_heads))
+    vocab_size   = arch._int(cfg, "vocab_size", default=32000)
+    num_kv_heads = arch._int(cfg, "num_key_value_heads", default=num_heads)
+    head_dim     = arch._int(cfg, "head_dim", default=hidden_size // num_heads)
     max_position = arch.context_window(cfg)
-    intermediate = int(cfg.get("intermediate_size", 4 * hidden_size))
+    intermediate = arch._int(cfg, "intermediate_size", default=4 * hidden_size)
     architecture = (cfg.get("architectures") or [""])[0]
 
     # MoE detection (arch.moe knows each family's names, DeepSeek's n_routed_experts too).
@@ -222,6 +252,11 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     try:
         info = _http_get_json(HF_API.format(model_id), token)
         gated = info.get("gated") not in (None, False, "false", "")
+        files = {str(s.get("rfilename", "")) for s in info.get("siblings") or []}
+        if not isinstance(cfg.get("quantization_config"), dict) and "hf_quant_config.json" in files:
+            qc = _modelopt_quantization(model_id, token)
+            if qc:
+                cfg = {**cfg, "quantization_config": qc}
         st = info.get("safetensors") or {}
         # Prefer the per-dtype parameter sum when present — it's typically
         # more reliable than `total`. Some models (e.g. Qwen/WebWorld-32B

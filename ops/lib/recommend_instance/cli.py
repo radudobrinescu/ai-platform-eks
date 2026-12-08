@@ -9,7 +9,7 @@ import re
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, multinode, speculative
+from . import cache, multinode, quotas, speculative
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -84,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--users", type=int, default=None,
                    help="Total concurrent users to serve (default: 1). "
                         "If one instance can handle all users, recommends a single instance. "
-                        "Otherwise, auto-scales to a fleet of replicas.")
+                        "Otherwise, sizes a fixed-replica VLLMEndpoint; use --tier llm-d for autoscaling.")
     p.add_argument("--tp", type=int, choices=TP_DEGREES,
                    help="Pin tensor-parallel degree (1|2|4|8). Default: consider all.")
     p.add_argument("--instance-type", default=None, metavar="TYPE",
@@ -167,9 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Default: only when no single instance type holds the model.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
-                        "(scale tier), llm-d-disagg=LLMDDisaggEndpoint (prefill/decode split). "
-                        "Default auto: single->vllm, fleet->llm-d, "
-                        "long-context fleet->llm-d-disagg.")
+                        "(autoscaling / scale to zero), llm-d-disagg=LLMDDisaggEndpoint "
+                        "(prefill/decode split, requires the model's pd_cluster recipe). "
+                        "Default auto: VLLMEndpoint; llm-d and llm-d-disagg are explicit choices.")
     p.add_argument("--min-replicas", type=int, default=None, metavar="N",
                    help="llm-d tier only (implies --tier llm-d): the fewest replicas "
                         "KEDA keeps running. 0 = scale to zero: after 10 minutes "
@@ -189,6 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "is not required with --undeploy.")
     p.add_argument("--yes", "-y", action="store_true",
                    help="Skip the confirmation prompt for --deploy/--undeploy.")
+    p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
+                   help="With --deploy: follow the rollout (ArgoCD, the GPU node, the image, the weights) until "
+                        "the model answers a test request, or say why it is stuck and what to do. Default: in a "
+                        "terminal. --no-wait returns after the push. Exit code 3: stuck, 4: still starting.")
+    p.add_argument("--status", metavar="NAME", default=None,
+                   help="Follow a deployed model (its manifest's name) until it answers, or say why it is "
+                        "stuck. No model lookup; the positional model is not needed.")
 
     # --- Amazon Bedrock enrollment (--source bedrock) ------------------------ #
     # A Bedrock model runs in AWS — no GPU sizing. These flags drive a separate
@@ -282,28 +289,34 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
         sys.exit(f"error: {problem}")
     found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
                               nodes=args.nodes, instance_type=args.instance_type)
-    args.gpu_names, args.gpu_note = (), ""
+    args.gpu_names, args.gpu_note, args.untested_group = (), "", None
     if not args.instance_type:
         found, args.gpu_names, args.gpu_note = restrict_to_documented(
             recipe_for(model.architecture or "", model.model_id), found, lambda o: o.instance.gpu)
+        # The recipe's own multi-node layout when some type that fits runs
+        # it; the cheaper, untested group becomes a Tip.
+        found, args.untested_group = multinode.prefer_recipe_layout(model, found)
     if not found:
         where = f" on {args.instance_type}" if args.instance_type else ""
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
                  f"(it needs ~{vram.total_gb:,.0f} GiB). Use more nodes or larger nodes.")
     opt = found[0]
+    _launch_check(args, opt.instance, opt.nodes)
     if args.json:
         import json
+        lay = multinode.deployed(opt, model, args)
         print(json.dumps({"model": args.model,
                           "request": {"weight_quant": args.quant, "kv_quant": args.kv_quant, "seq_len": args.seq,
                                       "deploy_problem": deploy_problem(model, args.quant, args.kv_quant)},
                           "serving": {"tier": "vllm", "kind": "MultiNodeEndpoint", "min_replicas": None},
                           "multinode": {
             "instance_type": opt.instance.name, "nodes": opt.nodes, "gpus": opt.total_gpus,
-            "tp_degree": opt.instance.num_gpus, "pp_degree": opt.nodes,
-            "layout": multinode.label(multinode.deployed(opt, model, args)),
-            "max_num_seqs": multinode.deployed(opt, model, args).max_seqs,
+            "tp_degree": lay.tp, "pp_degree": lay.pp,
+            "layout": multinode.label(lay),
+            "max_num_seqs": lay.max_seqs,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
-            "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
+            "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)},
+                          "launch_check": quotas.as_json(args.quota)}, indent=2))
     else:
         multinode.print_recommendation(model, vram, opt, args, forced, prices, price_src)
     if args.deploy:
@@ -311,6 +324,24 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
         name, path, body, msg = multinode.build_yaml(model, vram, opt, args)
         return deploy_model(name, path, body, msg, args)
     return 0
+
+
+def _kind_cpu(args) -> int:
+    """Cores the serving kind's pod requests by default (cpu.KIND_DEFAULT_CPU):
+    the llm-d tiers when asked for (or --min-replicas), else a VLLMEndpoint."""
+    from .cpu import KIND_DEFAULT_CPU
+    if args.tier == "llm-d-disagg":
+        return KIND_DEFAULT_CPU["LLMDDisaggEndpoint"]
+    if args.tier == "llm-d" or args.min_replicas is not None:
+        return KIND_DEFAULT_CPU["LLMDEndpoint"]
+    return KIND_DEFAULT_CPU["VLLMEndpoint"]
+
+
+def _launch_check(args, inst, count: int) -> None:
+    """Sets args.quota and args.quota_note: whether the account's EC2 vCPU
+    quotas leave room for `count` nodes of `inst` (quotas.py)."""
+    args.quota = quotas.check(inst, count, args.region, verbose=args.verbose)
+    args.quota_note = quotas.warning(args.quota, inst, count, args.region)
 
 
 def _cache_decision(model, vram, args) -> tuple[bool, str]:
@@ -407,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.undeploy is not None:
         from .gitops import undeploy_model
         return undeploy_model(args.undeploy, args)
+    if args.status is not None:
+        from .gitops import status_model
+        return status_model(args.status, args)
 
     # --source bedrock: enroll or list Amazon Bedrock models. Handled entirely by
     # the bedrock module; short-circuit BEFORE any HF fetch / VRAM sizing /
@@ -417,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Every other path needs a model to size/recommend.
     if not args.model:
-        p.error("the 'model' argument is required (unless using --undeploy)")
+        p.error("the 'model' argument is required (unless using --undeploy or --status)")
     if not is_valid_hf_model_id(args.model):
         sys.exit(f"error: {args.model!r} is not a Hugging Face model id (expected org/name, e.g. "
                  f"Qwen/Qwen2.5-7B-Instruct).")
@@ -531,6 +565,9 @@ def main(argv: list[str] | None = None) -> int:
                           avg_context_len=args.avg_context)
     vram = _speculative_decision(recipe, vram, args)
     args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
+    from .render import cold_start_seconds
+    args.expected_start_s = cold_start_seconds(vram.weights_gb, bool(args.stream_from_cache))
+    args.quota, args.quota_note = None, ""
     if args.nodes is not None:
         return _serve_multinode(model, vram, args, prices, forced=True, price_src=price_src)
     opts  = find_options(
@@ -548,18 +585,33 @@ def main(argv: list[str] | None = None) -> int:
         context=args.avg_context or min(1024, args.seq),
         input_tokens=args.input_tokens,
         output_tokens=args.output_tokens,
+        vram=vram,
+        pod_cpu=_kind_cpu(args),
     )
-    # A model with a recipe runs on the GPU types it documents (Karpenter then
-    # chooses among them); an explicit --instance-type wins.
+    # A disaggregated tier is only as good as its PD rendering: do not pick a
+    # cheaper GPU type for which the site has no pd_cluster recipe and then
+    # silently serve the aggregated flags to both pools. Only an explicit
+    # --tier llm-d-disagg asks for it; auto stays on VLLMEndpoint.
+    from .render import restrict_to_disaggregated
+    wants_pd = getattr(args, "tier", "auto") == "llm-d-disagg"
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
-        opts, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or "", model.model_id), opts, lambda o: o.instance.gpu)
+        # PD support first: the aggregate recipe's documented GPU types must
+        # not hide the types that have a disaggregated rendering.
+        if wants_pd:
+            opts, pd_note = restrict_to_disaggregated(model, recipe, opts, tp_pin=args.tp)
+            if pd_note:
+                args.gpu_note = pd_note
+        opts, args.gpu_names, documented_note = restrict_to_documented(
+            recipe, opts, lambda o: o.instance.gpu)
+        args.gpu_note = " ".join(x for x in (args.gpu_note, documented_note) if x)
     # The throughput of the layout the manifest will carry, not of plain TP,
     # and the sequences each engine runs at once (--max-num-seqs).
     from .render import _expand_extra_args
     opts = apply_deployed_layouts(opts, recipe, model, args.quant, args.kv_quant, args.users, args.tp,
-                                  user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram)
+                                  user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram,
+                                  kind=("LLMDDisaggEndpoint"
+                                        if getattr(args, "tier", "auto") == "llm-d-disagg" else None))
     opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
     best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
     _settle_speculative(best, recipe_for(model.architecture or "", model.model_id), args)
@@ -617,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
         # none given, a usable speed) at this load?
         if args.speed_floor > 0:
             slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step or best.moe,
+                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step,
             )
             effective_cap = min(effective_cap, slo_cap)
 
@@ -665,6 +717,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"({chosen.parallelism_label}). Deploy on the vllm tier (--tier vllm, "
                 f"without --min-replicas), or make the model fit a tensor-parallel "
                 f"layout (--tp N, or a smaller --quant such as int4).")
+
+    if best is not None:
+        from .render import pick_tier, resolve_kind
+        from .render_summary import replicas_of
+        chosen = scaling[0].option if scaling else best
+        kind = resolve_kind(pick_tier(args, best, scaling), args, scaling)
+        _launch_check(args, chosen.instance, replicas_of(kind, args, scaling)[1])
+
+    # Disaggregation needs the recipe's pd_cluster rendering; do not let a
+    # no-recipe model fall back to the common flags in two pools.
+    if getattr(args, "tier", "auto") == "llm-d-disagg" and best is not None:
+        from .render import require_disaggregated
+        require_disaggregated(model, recipe, best, args)
 
     if args.json:
         print_json(model, vram, opts, best, args, price_src, scaling)

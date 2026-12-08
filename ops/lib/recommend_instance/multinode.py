@@ -3,7 +3,15 @@
 A MultiNodeEndpoint (platform/config/kro/multinode-endpoint.yaml) runs one
 model on a group of 2 to 8 identical nodes: tensor parallel over a node's
 GPUs, pipeline parallel over the nodes. new-model uses it when no single
-instance type fits the model, or when asked with --nodes N.
+instance type fits the model, or when asked with --nodes N. Without
+--instance-type it picks the cheapest group that runs the recipe's own
+multi-node layout when one does (prefer_recipe_layout).
+
+When the model's recipe documents tensor parallel across nodes
+(multi_node_tp/tep on recipes.vllm.ai) and the group's type has the EFA
+bandwidth for an all-reduce on every layer (catalog.TP_ACROSS_NODES_TYPES),
+the group follows the recipe instead: tensorParallelSize = every GPU of the
+group, pipelineParallelSize 1 (tp_across_nodes).
 
 Only EFA-capable types are offered (catalog.efa_interfaces): between nodes the
 pipeline stages exchange activations over the network, and without EFA that
@@ -21,7 +29,7 @@ from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
 from .catalog import INSTANCES, Instance, dedicated_nodepool, efa_interfaces, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, serving_fields
-from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
+from .context import AUTO_MAX_MODEL_LEN
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
                       recipe_extra_args, recipe_for)
 from .vram import VramEstimate
@@ -51,6 +59,107 @@ class MultiNodeOption:
         return self.instance.num_gpus * self.nodes
 
 
+def multi_recipe(model: ModelSpec, opt: MultiNodeOption):
+    """(the recipe's multi-node rendering for this group, why there is none)."""
+    from . import vllm_recipes
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    return vllm_recipes.multi_node_for(recipe, model.model_id, opt.instance.gpu, opt.nodes)
+
+
+TP_PP = "multi_node_tp_pp"     # the site's strategy that is MultiNodeEndpoint's own layout
+TP_ACROSS = ("multi_node_tp", "multi_node_tep")   # tensor parallel across every GPU of the group
+
+
+def tp_across_nodes(model: ModelSpec, opt: MultiNodeOption):
+    """The recipe's multi_node_tp/tep rendering when the group follows it
+    (tensor parallel across every GPU of every node, no pipeline stages),
+    else None. Only on a type whose EFA carries an all-reduce per layer
+    (catalog.TP_ACROSS_NODES_TYPES), and only when the model's attention
+    heads split evenly over all the group's GPUs. A recipe's TP+PP rendering
+    wins over it: that is the platform's own layout."""
+    from .catalog import TP_ACROSS_NODES_TYPES
+    mn, _ = multi_recipe(model, opt)
+    if mn is None or mn.strategy not in TP_ACROSS:
+        return None
+    if opt.instance.name not in TP_ACROSS_NODES_TYPES or model.num_heads % opt.total_gpus:
+        return None
+    return mn
+
+
+def expert_parallel(model: ModelSpec, opt: MultiNodeOption) -> bool:
+    """Whether the group runs expert parallelism: the recipe's multi-node
+    rendering says so when the group follows its layout; else the recipe's
+    single-node strategies."""
+    mn, _ = multi_recipe(model, opt)
+    if mn is not None and (mn.strategy == TP_PP or tp_across_nodes(model, opt) is not None):
+        return mn.expert_parallel
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    return bool(recipe and recipe.expert_parallel)
+
+
+def follows_recipe(model: ModelSpec, opt: MultiNodeOption) -> bool:
+    """Whether the group runs the recipe's own multi-node layout: its
+    multi_node_tp_pp with TP = the node's GPUs, or its multi_node_tp/tep as
+    tensor parallel across the group (tp_across_nodes). Every other group
+    gets recipe_layout_note's "untested" warning."""
+    mn, _ = multi_recipe(model, opt)
+    if mn is None:
+        return False
+    if mn.strategy == TP_PP:
+        return not mn.tp or mn.tp == opt.instance.num_gpus
+    return tp_across_nodes(model, opt) is not None
+
+
+def prefer_recipe_layout(model: ModelSpec, groups: list[MultiNodeOption]):
+    """(the groups that run the recipe's multi-node layout, the cheaper group
+    left out for it or None).
+
+    Groups are cheapest first. When the recipe renders a multi-node layout
+    the platform can follow on some GPU type that fits, only those groups
+    stay, as a recipe's documented GPU types do for one node
+    (recipes.restrict_to_documented); the output names the cheaper, untested
+    group and the command for it. Otherwise every group stays."""
+    from . import vllm_recipes
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    if recipe is None or not groups or not getattr(recipe, "multi_node_strategies", ()):
+        return groups, None
+    rendered = set(vllm_recipes.multi_node_gpus(recipe, model.model_id))
+    kept = [g for g in groups if g.instance.gpu in rendered and follows_recipe(model, g)]
+    if not kept:
+        return groups, None
+    return kept, (groups[0] if groups[0] is not kept[0] else None)
+
+
+def recipe_layout_note(model: ModelSpec, opt: MultiNodeOption, args: argparse.Namespace) -> str:
+    """What the operator should know about the group's layout against the
+    model's recipe ("" when the recipe's TP+PP layout is the one deployed, or
+    the model has no recipe)."""
+    from .catalog import TP_ACROSS_NODES_TYPES
+    if recipe_for(model.architecture or "", model.model_id) is None:
+        return ""
+    mn, why = multi_recipe(model, opt)
+    ours = label(deployed(opt, model, args))
+    if mn is None:
+        return f"{why}: {ours} across nodes is untested for this model."
+    if tp_across_nodes(model, opt) is not None:
+        return (f"tensor parallel across {opt.nodes} nodes, as the recipe's {mn.strategy}: every layer's "
+                f"all-reduce crosses EFA, and its speed is an estimate not measured on this platform.")
+    if mn.strategy in TP_ACROSS:
+        if opt.instance.name not in TP_ACROSS_NODES_TYPES:
+            why_not = (f"{opt.instance.name}'s EFA is too slow for an all-reduce on every layer (types that "
+                       f"carry it: {', '.join(sorted(TP_ACROSS_NODES_TYPES))})")
+        else:
+            why_not = (f"the model's {model.num_heads} attention heads do not split over "
+                       f"{opt.total_gpus} GPUs")
+        return (f"the recipe's multi-node layout is {mn.strategy} (tensor parallel across every GPU of the "
+                f"group), but {why_not}: MultiNodeEndpoint runs {ours} (TP inside a node, PP across nodes) "
+                f"with the recipe's flags, untested for this model.")
+    if mn.tp and mn.tp != opt.instance.num_gpus:
+        return (f"the recipe's {TP_PP} layout runs TP{mn.tp} per node; {ours} on "
+                f"{opt.instance.num_gpus} GPUs per node is untested for this model.")
+    return ""
+
+
 def options(model: ModelSpec, vram: VramEstimate, *, prices: dict, safety_margin: float,
             nodes: int | None = None, instance_type: str | None = None) -> list[MultiNodeOption]:
     """Groups that fit, cheapest first (fewer nodes first at the same price)."""
@@ -74,23 +183,42 @@ def deployed(opt: MultiNodeOption, model: ModelSpec, args: argparse.Namespace):
     """The group's layout (layout.Deployed): tensor parallel over a node's GPUs,
     pipeline parallel over the nodes, and the sequences it runs at once
     (--max-num-seqs from the flags the manifest passes, else vLLM's default)."""
-    from .layout import MAX_NUM_SEQS_FLAG, Deployed, _int, flag_value
+    from .layout import KV_CACHE_DTYPE_FLAG, MAX_NUM_SEQS_FLAG, Deployed, _int, flag_value
     from .render import _expand_extra_args
     from .throughput import max_num_seqs
+    from .recipes import Layout, flag_names, layout_extra_args
+    from .catalog import KV_BYTES
     inst = opt.instance
     recipe = recipe_for(model.architecture or "", model.model_id)
     user = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
-    passed = user + recipe_extra_args(recipe, flag_names(user), recipe.layouts.get(inst.gpu) if recipe else None,
-                                      inst.gpu)
+    mn, _note = multi_recipe(model, opt)
+    if mn is not None:
+        passed = user + layout_extra_args(Layout(tp=inst.num_gpus, extra_args=mn.extra_args, env=mn.env),
+                                          flag_names(user))
+        source = "the multi-node recipe"
+    else:
+        passed = user + recipe_extra_args(recipe, flag_names(user),
+                                          recipe.layouts.get(inst.gpu) if recipe else None, inst.gpu)
+        source = "the manifest's flags"
     seqs = _int(flag_value(passed, MAX_NUM_SEQS_FLAG))
-    return Deployed(tp=inst.num_gpus, pp=opt.nodes, max_seqs=seqs or max_num_seqs(inst),
-                    max_seqs_source="vLLM's default" if seqs is None else "the manifest's flags",
-                    kv_quant=args.kv_quant)
+    kv = args.kv_quant
+    flagged = flag_value(passed, KV_CACHE_DTYPE_FLAG)
+    if flagged in KV_BYTES:
+        kv = flagged
+    # Tensor parallel across every GPU of the group (the recipe's
+    # multi_node_tp/tep, see tp_across_nodes), else TP inside a node and PP
+    # across nodes.
+    across = tp_across_nodes(model, opt) is not None
+    return Deployed(tp=opt.total_gpus if across else inst.num_gpus, pp=1 if across else opt.nodes,
+                    max_seqs=seqs or max_num_seqs(inst),
+                    max_seqs_source=source if seqs else "vLLM's default",
+                    kv_quant=kv)
 
 
 def label(lay) -> str:
-    """Across nodes the pipeline comes first: "PP2 × TP8", "PP2"."""
-    return " × ".join([f"PP{lay.pp}"] + ([f"TP{lay.tp}"] if lay.tp > 1 else []))
+    """Across nodes the pipeline comes first: "PP2 × TP8", "PP2"; tensor
+    parallel across the nodes without pipeline stages: "TP16"."""
+    return " × ".join(([f"PP{lay.pp}"] if lay.pp > 1 else []) + ([f"TP{lay.tp}"] if lay.tp > 1 else [])) or "1 GPU"
 
 
 def check_request(args: argparse.Namespace) -> str | None:
@@ -139,6 +267,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         sys.exit(f"error: refusing to emit a manifest for {model.model_id!r} (not a safe model id / name).")
     inst = opt.instance
     recipe = recipe_for(model.architecture or "", model.model_id)
+    mn, _mn_note = multi_recipe(model, opt)
+    across = tp_across_nodes(model, opt)
     per_gpu = opt.per_node_gb / inst.num_gpus
     lines = [
         "apiVersion: kro.run/v1alpha1",
@@ -154,8 +284,12 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         origin = "set via --vllm-image" if getattr(args, "vllm_image", None) else "from the model's recipe"
         lines.append(f'  image: "{image}"   # {origin}')
     lines += [
-        f"  nodes: {opt.nodes}              # one pod per node; pipeline parallel across them",
-        f"  gpuCount: {inst.num_gpus}           # GPUs per node; tensor parallel inside a node",
+        *([f"  nodes: {opt.nodes}              # one pod per node",
+           f"  gpuCount: {inst.num_gpus}           # GPUs per node",
+           f"  tensorParallelSize: {opt.total_gpus}   # across every GPU of the group, as the recipe's {across.strategy}",
+           "  pipelineParallelSize: 1"] if across else
+          [f"  nodes: {opt.nodes}              # one pod per node; pipeline parallel across them",
+           f"  gpuCount: {inst.num_gpus}           # GPUs per node; tensor parallel inside a node"]),
         f"  instanceType: {inst.name}   # every node of a group the same type",
         f"  efaPerNode: {efa_interfaces(inst)}         # all the type's EFA interfaces",
         f"  maxModelLen: {getattr(args, 'max_model_len', None) or args.seq}"
@@ -173,7 +307,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         lines.append(cpu_line)
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     user_flags = flag_names(extra)
-    if recipe and recipe.expert_parallel and EXPERT_PARALLEL_FLAG not in user_flags:
+    if expert_parallel(model, opt) and EXPERT_PARALLEL_FLAG not in user_flags:
         lines.append("  expertParallel: true   # from the model's recipe")
     if getattr(args, "stream_from_cache", False):
         lines.append("  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory")
@@ -196,14 +330,25 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
             lines.append(f"  {fname}: {value}")
             emitted.add(FIELD_FLAGS[fname])
     # A recipe layout's flags and environment are its GPU type's (the MoE kernel
-    # on H200 is Marlin, on B300 DeepGEMM): a group of those GPUs needs them as
-    # one node does, though the group's parallelism is its own.
-    gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
-    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, gpu_layout, inst.gpu)]
+    # on H200 is Marlin, on B300 DeepGEMM). With a multi-node TP+PP rendering
+    # the recipe's own strategy flags/environment replace the single-node
+    # layout's; otherwise the single-node GPU layout's flags still apply, but
+    # the group's parallelism is its own.
+    if mn is not None:
+        from .recipes import Layout, layout_extra_args
+        extra = [*extra, *layout_extra_args(Layout(tp=inst.num_gpus, extra_args=mn.extra_args, env=mn.env),
+                                            user_flags | emitted)]
+        # The rendering's environment on top of the recipe's own (its image's
+        # CUDA libraries, the per-GPU environment).
+        env = tuple({**dict(recipe_env(recipe, None, inst.gpu)), **dict(mn.env)}.items())
+    else:
+        gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
+        extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, gpu_layout, inst.gpu)]
+        env = recipe_env(recipe, gpu_layout, inst.gpu)
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, gpu_layout, inst.gpu),
+    lines += extra_env_lines(vram.weights_gb, env,
                              streamed=streamed, pod_weights_gb=vram.weights_gb / opt.nodes)
     path = f"{KIND_DIR['MultiNodeEndpoint']}/{name}.yaml"
     return name, path, "\n".join(lines) + "\n", f"feat: deploy {name} (MultiNodeEndpoint, {opt.nodes} nodes)"
@@ -226,7 +371,6 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     C = _palette(_should_use_colour(args))
     inst = opt.instance
     why = "as asked with --nodes" if forced else "no single node holds it"
-    recipe = recipe_for(model.architecture or "", model.model_id)
     ruler = f"  {C.DIM}{'─' * (WIDTH - 2)}{C.RESET}"
     print()
     print(f"  {C.GREEN}✓{C.RESET} {C.BOLD}{C.GREEN}MULTI-NODE{C.RESET}{C.BOLD}: {opt.nodes}× {inst.name}{C.RESET} — "
@@ -240,10 +384,11 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     from .decision import _band
     rows += _row("Speed", f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"per user with {users:,} users")
                  + f" ({_band()})"
-                          + " (an estimate: pipeline parallel across nodes is the least measured layout)", C)
+                          + " (an estimate: layouts across nodes are the least measured)", C)
     rows += _row("Users", "one copy of the model (replicas: 1); raise replicas, up to 3 (one per zone), for more", C)
     if getattr(args, "max_model_len", None) == AUTO_MAX_MODEL_LEN:
-        held = kv_capacity_tokens(model, args.kv_quant, opt.nodes * inst.total_vram_gb, weights_gb=vram.weights_gb)
+        from .multinode_summary import held_tokens
+        held = held_tokens(model, vram, opt, args)
         ctx = (f"the model's full window, {model.max_position:,} tokens per request" if held >= model.max_position
                else f"about {held:,} of the model's {model.max_position:,} tokens per request (what the GPU "
                     f"memory holds; vLLM sets the exact value at start)")
@@ -251,8 +396,10 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         ctx = f"{args.seq:,} tokens per request (--seq)"
     rows += _row("Context", ctx, C)
     rows += _row("GPUs", f"{inst.num_gpus}x {inst.gpu} per node x {opt.nodes} nodes · the model split: "
-                         f"{inst.num_gpus} GPUs per node (tensor parallel) x {opt.nodes} nodes (pipeline parallel) · "
-                         f"~{opt.per_node_gb:,.0f} of {inst.total_vram_gb:,} GB used per node · "
+                         + (f"tensor parallel across all {opt.total_gpus} GPUs of the {opt.nodes} nodes · "
+                            if tp_across_nodes(model, opt) is not None else
+                            f"{inst.num_gpus} GPUs per node (tensor parallel) x {opt.nodes} nodes (pipeline parallel) · ")
+                         + f"~{opt.per_node_gb:,.0f} of {inst.total_vram_gb:,} GB used per node · "
                          f"{efa_interfaces(inst)} EFA interface(s) per node", C)
     for line in rows:
         print(line)
@@ -264,10 +411,13 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     if inst.needs_capacity_block:
         warn.append(f"{inst.name} usually comes through a Capacity Block: ./platformctl capacity {inst.name} "
                     f"--count {opt.nodes}")
-    if recipe is not None:
-        warn.append(f"The model's recipe ({recipe.source}) documents no multi-node layout: tensor parallel x "
-                    f"pipeline parallel across nodes is untested for {recipe.architecture}. Prefer a region with a "
-                    f"single node that holds it (./platformctl capacity <type>).")
+    if getattr(args, "quota_note", ""):
+        warn.append(args.quota_note)
+    note = recipe_layout_note(model, opt, args)
+    if note:
+        warn.append(note[0].upper() + note[1:]
+                    + ("" if multi_recipe(model, opt)[0] else
+                       " Prefer a region with a single node that holds it (./platformctl capacity <type>)."))
     if getattr(args, "gpu_note", ""):
         warn.append(args.gpu_note)
     if not getattr(args, "stream_from_cache", False) and dedicated_nodepool(inst) != "gpu-large" \
@@ -277,6 +427,10 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                     f"{model.model_id}, then run new-model again to stream it.")
     for line in bullets(warn, C, C.YELLOW):
         print(line)
+    from .multinode_summary import untested_group_text
+    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
+    if untested:
+        print(f"    {C.DIM}Tip: {untested}{C.RESET}")
     if gpu_name(inst.gpu) in getattr(args, "gpu_names", ()):
         print(f"    {C.DIM}GPU type: {gpu_name(inst.gpu)}, which the model's recipe documents (gpuNames); "
               f"Karpenter picks the instance.{C.RESET}")
@@ -303,10 +457,10 @@ def group_step(opt: MultiNodeOption, model: ModelSpec, args: argparse.Namespace)
     from dataclasses import replace
 
     from .throughput import step_profile
-    recipe = recipe_for(model.architecture or "", model.model_id)
     lay = deployed(opt, model, args)
     step = step_profile(opt.instance, model, args.quant, lay.kv_quant, tp=lay.tp, pp=lay.pp,
+                        nodes=opt.nodes if lay.tp > opt.instance.num_gpus else 1,
                         context=getattr(args, "avg_context", None) or 1024,
-                        expert_parallel=bool(recipe and recipe.expert_parallel),
+                        expert_parallel=expert_parallel(model, opt),
                         input_tokens=getattr(args, "input_tokens", 0), output_tokens=getattr(args, "output_tokens", 0))
     return replace(step, max_seqs=lay.max_seqs)

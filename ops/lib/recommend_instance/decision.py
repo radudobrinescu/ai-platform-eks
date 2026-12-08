@@ -66,7 +66,7 @@ def context_tokens(model, vram, opt, args) -> int:
     lay = opt.layout
     weights = weights_per_gpu_gb(vram.weights_gb, model, lay, opt.expert_parallel) * opt.total_gpus
     return kv_capacity_tokens(model, lay.kv_quant, opt.total_gpus * opt.instance.vram_gb,
-                              weights_gb=weights, engines=max(1, lay.dp))
+                              weights_gb=weights, engines=max(1, lay.dp), tp=lay.tp)
 
 
 def context_text(model, vram, opt, args) -> str:
@@ -129,7 +129,7 @@ def print_decision(model, vram, best, args, scaling, C, *, warnings: list[str]) 
     else:
         rows += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
         users = max(1, args.users)
-        speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step or opt.moe)
+        speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step)
         who = "for one user" if users == 1 else f"per user with {users:,} users"
         rows += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
         rows += _row("Users", f"{users:,} asked · {users_text(opt, vram, args, floor or MIN_USABLE_TOK_S)}", C)

@@ -11,8 +11,10 @@ The shape is always the same:
         Serving  ...
         Weights  ...
         ⚠ only what the operator must act on or know before deploying
+        Tip      only the other tiers this model can use, with the command
 
-      Also fits ...        (other types the model fits on, when there are any)
+         Instance  GPUs  Layout  tok/s  $/hr  $/mo   (the pick and the other types,
+      →  ...                                          cheapest first; the pick in green)
 
     Cheaper: ...           (only with a concrete cheaper option)
 
@@ -111,16 +113,28 @@ def warning_lines(warnings: list[str], C: type) -> list[str]:
     return out
 
 
-def table(header: tuple[str, ...], rows: list[tuple[str, ...]], right: set[int], C: type) -> list[str]:
-    """A small aligned table; the last column (a note) is not padded."""
+def table(header: tuple[str, ...], rows: list[tuple[str, ...]], right: set[int], C: type,
+          highlight: int | None = None, strong: frozenset[int] | set[int] = frozenset()) -> list[str]:
+    """A small aligned table; the last column (a note) is not padded. Row
+    `highlight` (the pick) is green and bold; in the other rows the `strong`
+    columns (the prices) are bold. Widths come from the plain text, so colour
+    never shifts a column."""
     cols = len(header)
     widths = [max(len(r[i]) for r in [header, *rows]) for i in range(cols - 1)]
 
-    def line(r: tuple[str, ...]) -> str:
-        cells = [r[i].rjust(widths[i]) if i in right else r[i].ljust(widths[i]) for i in range(cols - 1)]
+    def cell(i: int, text: str, style: str) -> str:
+        gap = " " * (widths[i] - len(text))
+        shown = f"{style}{text}{C.RESET}" if style and text else text
+        return gap + shown if i in right else shown + gap
+
+    def line(r: tuple[str, ...], styled=frozenset()) -> str:
+        cells = [cell(i, r[i], C.BOLD if i in styled else "") for i in range(cols - 1)]
         return ("  " + "  ".join(cells) + ("  " + r[-1] if r[-1] else "")).rstrip()
 
-    return [f"{C.DIM}{line(header)}{C.RESET}"] + [line(r) for r in rows]
+    out = [f"{C.DIM}{line(header)}{C.RESET}"]
+    for n, r in enumerate(rows):
+        out.append(f"{C.GREEN}{C.BOLD}{line(r)}{C.RESET}" if n == highlight else line(r, strong))
+    return out
 
 
 def manifest_lines(path: str, body: str, C: type) -> list[str]:

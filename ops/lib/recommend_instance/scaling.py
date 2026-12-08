@@ -161,14 +161,12 @@ def _max_concurrency_for_option(
     weights_per_gpu = weights_per_gpu_gb(vram.weights_gb, model, lay, opt.expert_parallel)
     activations_per_gpu = vram.activations_gb / (lay.tp * lay.pp)
     # Use the working-context KV (PagedAttention-realistic), not the
-    # max-model-len worst case. Split across the pipeline stages, and across
-    # the tensor-parallel GPUs only as far as there are KV heads (vLLM copies
-    # them beyond that); an MLA latent sits whole on every tensor-parallel GPU.
+    # max-model-len worst case. Split across the pipeline stages and the
+    # tensor-parallel GPUs, less what vLLM copies on every rank
+    # (context.kv_replication: KV heads fewer than TP, an MLA latent).
+    from .context import kv_replication
     per_seq_kv = vram.kv_per_active_seq_gb if vram.kv_per_active_seq_gb > 0 else vram.kv_per_seq_gb
-    attn = getattr(model, "attn", None) if model is not None else None
-    kv_heads = getattr(model, "num_kv_heads", 0) or lay.tp
-    tp_split = 1 if (attn is not None and attn.latent) else min(lay.tp, kv_heads)
-    kv_per_seq_per_gpu = per_seq_kv / (tp_split * lay.pp)
+    kv_per_seq_per_gpu = per_seq_kv * kv_replication(model, lay.tp) / (lay.tp * lay.pp)
 
     kv_budget = (
         available_per_gpu / (1.0 + OVERHEAD_PAD)
@@ -200,7 +198,7 @@ def users_at_once(opt: Option, vram: VramEstimate, safety_margin: float, floor: 
     running-sequence limit of every engine, or what the KV cache holds); more
     wait in the queue. No utilization headroom: this is what it can do."""
     cap = _max_concurrency_for_option(opt, vram, safety_margin)
-    return users_for(lambda n: per_user_tok_s(opt.single_stream_tok_s, n, opt.step or opt.moe), cap, floor)
+    return users_for(lambda n: per_user_tok_s(opt.single_stream_tok_s, n, opt.step), cap, floor)
 
 
 def users_for(speed, cap: int, floor: float) -> UsersAtOnce:
@@ -219,27 +217,19 @@ def users_for(speed, cap: int, floor: float) -> UsersAtOnce:
 
 
 def _slo_capacity(single_stream_tok_s: float, target_tok_s: float,
-                  vram_capacity: int, moe=None) -> tuple[int, bool, bool]:
+                  vram_capacity: int, step=None) -> tuple[int, bool, bool]:
     """Return (slo_capacity, was_capped, was_unmet) for a per-instance SLO.
 
-    Finds the largest concurrency at which per_user_tok_s(N) >= target_tok_s.
-    If even N=1 misses the SLO, returns (1, False, True) so callers know this
-    instance type cannot meet the SLO at any load.
+    The largest concurrency at which per_user_tok_s(N) >= target_tok_s
+    (users_for). If even a single stream misses the SLO, returns (1, False,
+    True) so callers know this instance type cannot meet it at any load.
     """
     if target_tok_s <= 0 or single_stream_tok_s <= 0:
         return vram_capacity, False, False
-
     if single_stream_tok_s < target_tok_s:
-        # Even single-stream is below SLO: this GPU is too slow. Caller
-        # should escalate to a faster GPU.
         return 1, False, True
-
-    # Walk down from vram_capacity until SLO is met. Cheaper than solving the
-    # piecewise function analytically, and concurrency rarely exceeds 100.
-    n = vram_capacity
-    while n > 1 and per_user_tok_s(single_stream_tok_s, n, moe) < target_tok_s:
-        n -= 1
-    return n, n < vram_capacity, False
+    u = users_for(lambda n: per_user_tok_s(single_stream_tok_s, n, step), vram_capacity, target_tok_s)
+    return u.users, u.users < vram_capacity, False
 
 
 def compute_scaling(
@@ -269,7 +259,7 @@ def compute_scaling(
 
         # Step 2: SLO-limited capacity. Take the more restrictive of the two.
         slo_cap, slo_capped, slo_unmet = _slo_capacity(
-            opt.single_stream_tok_s, target_tok_s, vram_capacity, opt.step or opt.moe,
+            opt.single_stream_tok_s, target_tok_s, vram_capacity, opt.step,
         )
         effective = min(vram_capacity, slo_cap) if target_tok_s > 0 else vram_capacity
 
@@ -281,7 +271,7 @@ def compute_scaling(
         # Per-user speed at the fleet's real load: the users spread over the replicas.
         load = max(1, math.ceil(target_users / replicas))
         est_tok_s = (
-            per_user_tok_s(opt.single_stream_tok_s, load, opt.step or opt.moe)
+            per_user_tok_s(opt.single_stream_tok_s, load, opt.step)
             if opt.single_stream_tok_s > 0 else 0.0
         )
 

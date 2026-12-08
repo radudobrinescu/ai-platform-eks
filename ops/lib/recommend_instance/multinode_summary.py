@@ -11,7 +11,8 @@ from . import summary_parts as sp
 from .catalog import dedicated_nodepool, efa_interfaces
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
 from .model import ModelSpec
-from .multinode import LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label
+from .multinode import (LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label,
+                        recipe_layout_note)
 from .recipes import recipe_for
 from .scaling import MIN_USABLE_TOK_S, users_for
 from .throughput import per_user_tok_s
@@ -24,8 +25,9 @@ def _floor(args) -> float:
 
 def held_tokens(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> int:
     """Tokens of KV cache the group holds for one request."""
-    return kv_capacity_tokens(model, deployed(opt, model, args).kv_quant, opt.nodes * opt.instance.total_vram_gb,
-                              weights_gb=vram.weights_gb)
+    lay = deployed(opt, model, args)
+    return kv_capacity_tokens(model, lay.kv_quant, opt.nodes * opt.instance.total_vram_gb,
+                              weights_gb=vram.weights_gb, tp=lay.tp)
 
 
 def speed_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:
@@ -72,16 +74,15 @@ def weights_text(vram: VramEstimate, opt: MultiNodeOption, args) -> str:
 def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, price_src: str) -> list[str]:
     from .precision import deploy_problem
     from .render_summary import weights_warnings
-    inst, recipe = opt.instance, recipe_for(model.architecture or "", model.model_id)
+    inst = opt.instance
     out = [deploy_problem(model, args.quant, args.kv_quant, short=True) or ""]
     if opt.price_usd_h > args.max_price:
         out.append(f"${opt.price_usd_h:,.2f}/hr exceeds --max-price ${args.max_price:,.2f}/hr: no group of nodes "
                    f"holds the model for less.")
     if inst.needs_capacity_block:
         out.append(f"{inst.name} needs a Capacity Block: ./platformctl capacity {inst.name} --count {opt.nodes}.")
-    if recipe is not None:
-        out.append(f"{sp.recipe_words(recipe, model.model_id)} documents no multi-node layout: "
-                   f"{label(deployed(opt, model, args))} across nodes is untested for this model.")
+    out.append(getattr(args, "quota_note", ""))
+    out.append(recipe_layout_note(model, opt, args))
     out.append(getattr(args, "gpu_note", ""))
     if "⚠" in price_src:
         out.append(f"Prices are a static list, not {args.region}'s: --refresh-prices with AWS credentials.")
@@ -93,6 +94,20 @@ def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, p
     else:
         out += weights_warnings(model, vram, args)
     return out + [w for w in model.warnings if "multi-modal" not in w]
+
+
+def untested_group_text(model: ModelSpec, pick: MultiNodeOption, group: MultiNodeOption | None, args) -> str:
+    """The cheaper group multinode.prefer_recipe_layout left out for the
+    recipe's layout, and the command for it ("" when there is none)."""
+    from .render_summary import _switched_command
+    if group is None:
+        return ""
+    cmd = _switched_command(args, model.model_id, ("--nodes", str(group.nodes),
+                                                   "--instance-type", group.instance.name))
+    saving = 100 * (1 - group.price_usd_h / pick.price_usd_h)
+    return (f"{group.nodes}× {group.instance.name} ({label(deployed(group, model, args))}) at "
+            f"{sp.money(group.price_usd_h)}, {saving:.0f}% less, runs a layout the recipe does not document "
+            f"(untested): ./platformctl new-model {cmd}")
 
 
 def cheaper_line(model: ModelSpec, opt: MultiNodeOption, args, prices, C: type) -> str:
@@ -125,6 +140,9 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     out += sp.detail("Serving", serving_text(model, opt, forced), C)
     out += sp.detail("Weights", weights_text(vram, opt, args), C)
     out += sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
+    untested = untested_group_text(model, opt, getattr(args, "untested_group", None), args)
+    if untested:
+        out += sp.detail("Tip", untested, C)
     cheaper = "" if forced else cheaper_line(model, opt, args, prices, C)
     if cheaper:
         out += ["", cheaper]

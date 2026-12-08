@@ -47,6 +47,49 @@ class Layout:
     extra_args: tuple[str, ...] = ()
     env:        tuple[tuple[str, str], ...] = ()
 
+    @property
+    def gpus(self) -> int:
+        return self.tp * self.dp
+
+    @property
+    def label(self) -> str:
+        """TP4 × DP2, TP8, or 1 GPU."""
+        parts = [f"TP{self.tp}"] if self.tp > 1 else []
+        if self.dp > 1:
+            parts.append(f"DP{self.dp}")
+        return " × ".join(parts) or "1 GPU"
+
+
+@dataclass(frozen=True)
+class Disaggregated:
+    """The recipe's prefill/decode pools for one GPU type (its pd_cluster
+    rendering): the site gives each role its own vLLM arguments, environment
+    and parallelism."""
+
+    prefill: Layout
+    decode: Layout
+    prefill_expert_parallel: bool = False
+    decode_expert_parallel: bool = False
+    source: str = ""
+
+    @property
+    def expert_parallel(self) -> bool:
+        return self.prefill_expert_parallel or self.decode_expert_parallel
+
+
+@dataclass(frozen=True)
+class MultiNodeRecipe:
+    """A recipes.vllm.ai multi-node rendering the platform can run: TP within
+    a node, pipeline parallel across nodes (multi_node_tp_pp)."""
+
+    strategy:      str
+    tp:            int = 0
+    pp:            int = 0
+    extra_args:    tuple[str, ...] = ()
+    env:           tuple[tuple[str, str], ...] = ()
+    expert_parallel: bool = False
+    source:        str = ""
+
 
 @dataclass(frozen=True)
 class Recipe:
@@ -75,10 +118,29 @@ class Recipe:
     speculative:      tuple[str, ...] = ()
     draft_gib:        float = 0.0
     spec_accepted:    float = 0.0     # tokens accepted per step, measured; 0: speculative.ACCEPTED_DEFAULT
+    # The site's hardware of its recommended_command: its PD rendering is at
+    # /strategies/pd_cluster.json (other hardware: /hw/<id>/strategies/...).
+    default_hardware: str = ""
+    # Disaggregated prefill/decode recipes, by catalog GPU label.
+    disaggregated:    Mapping[str, Disaggregated] = field(default_factory=dict)
+    # Multi-node strategies the site offers for this model (its
+    # recommended_command.alternatives and presets). multi_node_tp_pp is the
+    # one MultiNodeEndpoint runs (TP inside a node, PP across nodes).
+    multi_node_strategies: tuple[str, ...] = ()
+    # True for a platform-curated recipe (recipes.RECIPES) rather than one read
+    # from the site; its multi-node coverage is only what the platform supports.
+    platform_recipe: bool = False
+    # The site's hardware ids the recipe documents (meta.hardware, not
+    # "unsupported"), to say where a multi-node rendering exists.
+    documented_hardware: tuple[str, ...] = ()
+    # The hardware ids the site renders this recipe for (recommended_command.
+    # by_hardware); each has /hw/<id>.json listing its strategies.
+    rendered_hardware: tuple[str, ...] = ()
 
 
 _ERGO = Recipe(
     architecture="ErgoForCausalLM",
+    platform_recipe=True,
     source="https://recipes.vllm.ai/Amazon-FMR/Ergo",
     checked="2026-12-03",
     # "Use the dedicated Ergo image vllm/vllm-openai:amazon-fmr-ergo until Ergo
@@ -159,14 +221,18 @@ def recipe_for(architecture: str, model_id: str = "") -> Recipe | None:
 
 
 def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = None) -> Layout | None:
-    """The recipe's layout for `gpu`, when it fills exactly `total_gpus` and
-    agrees with an explicit --tp (an explicit flag wins over the recipe)."""
+    """The recipe's layout for `gpu` on `total_gpus` of them, when it agrees
+    with an explicit --tp (an explicit flag wins over the recipe). The
+    recipe's engine (TP x DP) fills the node with as many data-parallel copies
+    as fit exactly: the site renders TP2 for a 70B model on H100, and EC2 sells
+    H100s by 8 (TP2 x DP4)."""
+    from dataclasses import replace
     layout = recipe.layouts.get(gpu)
-    if layout is None or layout.tp * layout.dp != total_gpus:
+    if layout is None or total_gpus % layout.gpus:
         return None
     if tp_pin is not None and layout.tp != tp_pin:
         return None
-    return layout
+    return layout if layout.gpus == total_gpus else replace(layout, dp=layout.dp * (total_gpus // layout.gpus))
 
 
 def gpu_name(catalog_gpu: str) -> str:
@@ -181,11 +247,16 @@ def documented_gpus(recipe: "Recipe | None") -> tuple[str, ...]:
 
 
 def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, tuple[str, ...], str]:
-    """(options on the recipe's GPU types, those types for the manifest, a note).
+    """(options, the recipe's GPU types for the manifest's gpuNames, a note).
 
-    A recipe that documents GPU types keeps the recommendation, and Karpenter,
-    on them. When none of them fits or is offered, every fitting type stays,
-    the manifest sets no gpuNames, and the note says so."""
+    Never a GPU type the recipe marks unsupported (unless every one that fits
+    is). A model that needs the recipe's own vLLM image (a model-day build
+    the platform's release cannot load) runs only on the GPU types its recipe
+    documents: its kernels were built and tested for them. Any other model
+    keeps every type that fits, cheapest first: the recipe's layout applies
+    where the pick's GPU type has one, and the output says when it has none.
+    When no documented type fits or is offered, every fitting type stays and
+    the note says so."""
     if recipe is not None and recipe.unsupported_gpus and options:
         supported = [o for o in options if gpu_name(gpu_of(o)) not in recipe.unsupported_gpus]
         if not supported:
@@ -195,6 +266,8 @@ def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tu
     names = documented_gpus(recipe)
     if not names or not options:
         return options, (), ""
+    if not recipe.image:
+        return options, names, ""
     kept = [o for o in options if gpu_name(gpu_of(o)) in names]
     if kept:
         return kept, names, ""
@@ -218,6 +291,15 @@ def _flag_groups(tokens: tuple[str, ...]) -> list[tuple[str, ...]]:
     return [tuple(g) for g in groups]
 
 
+def layout_extra_args(layout: Layout | None, user_flags: set[str]) -> list[str]:
+    """A role's own flags (a disaggregated pool's layout), without the ones
+    the user or the platform already sets."""
+    if layout is None:
+        return []
+    return [t for flag, g in {g[0]: g for g in _flag_groups(layout.extra_args)}.items()
+            if flag not in user_flags for t in g]
+
+
 def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layout | None = None,
                       gpu: str = "") -> list[str]:
     """The recipe's raw flags, its layout's and its GPU type's, that the user
@@ -227,10 +309,8 @@ def recipe_extra_args(recipe: Recipe | None, user_flags: set[str], layout: Layou
         return []
     tokens = (recipe.extra_args + (layout.extra_args if layout else recipe.fallback_args)
               + tuple(recipe.gpu_args.get(gpu, ())))
-    merged: dict[str, tuple[str, ...]] = {}
-    for g in _flag_groups(tokens):
-        merged[g[0]] = g
-    return [t for flag, g in merged.items() if flag not in user_flags for t in g]
+    return [t for flag, g in {g[0]: g for g in _flag_groups(tokens)}.items()
+            if flag not in user_flags for t in g]
 
 
 def recipe_env(recipe: Recipe | None, layout: Layout | None = None, gpu: str = "") -> tuple[tuple[str, str], ...]:

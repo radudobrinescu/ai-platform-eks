@@ -38,6 +38,9 @@ def _no_ec2_offerings(monkeypatch):
         yield
         return
     monkeypatch.setattr(cli, "resolve_offerings", lambda *a, **k: None, raising=False)
+    # Nor the account's EC2 vCPU quotas (quotas.check): unknown, so nothing is said.
+    from recommend_instance import quotas
+    monkeypatch.setattr(quotas, "check", lambda *a, **k: None)
     monkeypatch.setattr(catalog, "_REGION_OFFERINGS", None, raising=False)
     yield
 

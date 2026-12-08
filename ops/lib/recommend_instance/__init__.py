@@ -11,11 +11,12 @@ Adds a bandwidth-aware throughput model on top of VRAM sizing:
   - max_num_seqs emitted in the generated YAML
   - MoE bandwidth annotation (active vs total params)
 
-Supports two modes (auto-selected based on whether one instance can handle --users):
+Supports two sizing modes (auto-selected based on whether one instance can handle --users):
   1. Single-instance sizing: pick the best GPU for one replica
-  2. Fleet scaling: recommend instance type + replica count when one instance
+  2. Fleet sizing: pick the instance type + fixed replica count when one instance
      can't serve all users — validated against the per-user throughput SLO
-     (--target-tok-s) when set
+     (--target-tok-s) when set. The default tier is VLLMEndpoint; use --tier llm-d
+     for autoscaling, or --tier llm-d-disagg for a recipe-backed prefill/decode split.
 
 Parallelism strategy (per https://docs.vllm.ai/en/latest/serving/parallelism_scaling/):
   - Tensor Parallelism (TP): shards each layer's weights across GPUs (prefers NVLink)
@@ -41,7 +42,7 @@ Examples:
   # Quantised 32B model — int4 cuts VRAM in half
   ./platformctl new-model Qwen/Qwen2.5-32B-Instruct --quant int4
 
-  # 50 concurrent users — auto-scales to fleet if one instance can't handle it
+  # 50 concurrent users — a fixed-replica VLLMEndpoint (add --tier llm-d to autoscale)
   ./platformctl new-model meta-llama/Llama-3.1-8B-Instruct --users 50
 
   # 100 users with latency SLO — forces faster GPUs and more replicas
@@ -56,13 +57,16 @@ Examples:
   # Budget-conscious: cap at $5/hr per instance
   ./platformctl new-model Qwen/Qwen2.5-32B-Instruct --quant int4 --max-price 5
 
-  # Recommend AND deploy: write the YAML, commit, and push (ArgoCD picks it up)
+  # Recommend AND deploy: write the YAML, commit, and push (ArgoCD picks it up),
+  # then follow it until it answers a test request (--no-wait: return at once)
   ./platformctl new-model Qwen/Qwen2.5-3B-Instruct --deploy
 
-  # Choose the serving tier (default auto: a fleet -> LLMDEndpoint, a single
-  # replica -> VLLMEndpoint). The llm-d scale tier bakes
-  # in KV/prefix/load-aware routing, with the routingProfile picked from the
-  # workload (chat/rag/code -> prefix; batch/summarization -> throughput):
+  # Follow a deployed model again: where it is, or why it is stuck
+  ./platformctl new-model --status qwen2-5-3b-instruct
+
+  # Choose the serving tier. Default auto: VLLMEndpoint. llm-d adds
+  # KV/prefix/load-aware routing and autoscaling (scale to zero with
+  # --min-replicas 0); llm-d-disagg needs the recipe's pd_cluster rendering:
   ./platformctl new-model Qwen/Qwen2.5-32B-Instruct --workload chat --users 100 --tier llm-d
 
   # Remove a deployed model: delete its YAML, commit, push (ArgoCD prunes it,

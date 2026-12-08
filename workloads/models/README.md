@@ -134,16 +134,25 @@ the MoE kernel).
 Recipes come from two places:
 
 - **recipes.vllm.ai**, for any model. `new-model` reads the model's recipe there
-  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs. It applies the
-  parsers, base flags and environment, the single-node layouts for GPUs that EC2
-  offers, and the flags per GPU generation. It uses the recipe's image only when the
+  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs, and the
+  command the site resolves for each EC2 GPU type it renders the model on
+  (`/<org>/<model>/hw/<gpu>.json`). It applies the parsers, base flags and
+  environment, the flags per GPU generation, and on a GPU type the site renders,
+  that command's layout (TP x DP, expert parallelism) with its flags and
+  environment. An engine smaller than the node is repeated with data parallelism
+  to fill it (the site's TP2 for a 70B model on H100 becomes TP2 x DP4 on an
+  8-GPU p5.48xlarge), when it fits the GPU memory. The pick stays the cheapest type
+  that fits: on a GPU type the recipe does not render, the recommender's own
+  layout is used and the output says which types the recipe documents (the table
+  marks them `recipe layout`). Only a model that needs the recipe's own image is
+  kept on the recipe's GPU types. It uses the recipe's image only when the
   platform's vLLM release cannot load the model; a model the platform's image
-  serves stays on it. It leaves out speculative decoding (a draft model the sizing
-  does not count), opt-in features, and the flags the platform sets itself, and says
-  so. The site is external data, so every value is checked first: image
-  reference, parser, flag and variable names. A recipe that fails a check is not
-  used. A model without a recipe there, or a site that cannot be reached, is sized
-  and served as before.
+  serves stays on it. Speculative decoding is used only where it pays, opt-in
+  features are left out, and so are the flags the platform sets itself and the
+  environment of other accelerators (Ascend, ROCm). The site is external data, so
+  every value is checked first: image reference, parser, flag and variable names.
+  A recipe that fails a check is not used. A model without a recipe there, or a
+  site that cannot be reached, is sized and served as before.
 - **The platform's built-in recipes** (`ops/lib/recommend_instance/recipes.py`), for
   the models proven live on the platform. They take precedence, because they also
   carry what was learned on the platform's nodes (Ergo's Marlin experts on L4, for
@@ -264,8 +273,19 @@ it with `--nodes N`:
 
 The group runs as a LeaderWorkerSet (the `lws` platform app) on EFA-capable
 types (the `efa-device-plugin` app). Every node of a group is the same type, so
-the manifest pins `instanceType`. A model whose recipe documents no multi-node
-layout gets a warning: tensor x pipeline parallel across nodes is untested for it.
+the manifest pins `instanceType`.
+
+When the model's recipe on recipes.vllm.ai renders a multi-node layout,
+`new-model` follows it. `multi_node_tp_pp` is the layout above.
+`multi_node_tp` and `multi_node_tep` put tensor parallelism across every GPU of
+the group (for example TP16 on two 8-GPU nodes). They are followed only on
+p5, p5e, p5en, p6-b200 and p6-b300, whose EFA carries an all-reduce on every
+layer, and only when the attention heads split over all the group's GPUs.
+Without `--instance-type`, the cheapest group that runs the recipe's layout is
+picked, even when a group on another GPU type costs less. That group is shown
+as a Tip with its command. A group that does not run the recipe's layout, or a
+model whose recipe documents none, gets a warning: the layout is untested for
+that model. `multi_node_dep` (data parallel across nodes) is not supported.
 
 ## Tool / function calling
 

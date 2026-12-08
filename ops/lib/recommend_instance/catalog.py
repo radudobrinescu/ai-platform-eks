@@ -318,6 +318,16 @@ def efa_interfaces(inst: Instance) -> int:
     return EFA_INTERFACES.get(inst.name, 0)
 
 
+# Instance types whose EFA bandwidth can carry tensor parallelism across nodes
+# (an all-reduce on every layer crosses the network): 3,200 Gbps per node or
+# more (EC2 accelerated computing specs: p5, p5e, p5en, p6-b200 3,200 Gbps;
+# p6-b300 6,400 Gbps). The others (100-400 Gbps) keep tensor parallel inside a
+# node and pipeline parallel across nodes, where only the activations between
+# stages cross the network.
+TP_ACROSS_NODES_TYPES = frozenset({"p5.48xlarge", "p5e.48xlarge", "p5en.48xlarge",
+                                   "p6-b200.48xlarge", "p6-b300.48xlarge"})
+
+
 def dedicated_nodepool(inst: Instance) -> str:
     """The NodePool that launches `inst` for a model with GPUs of its own."""
     return "gpu-large" if inst.family in CLUSTER_LARGE_FAMILIES else "gpu-inference"

@@ -72,14 +72,19 @@ class TestServingTiers:
 
     @pytest.mark.parametrize("name", RGDS)
     def test_a_model_that_does_not_stream_gets_the_same_flags_as_before(self, name):
-        from test_model_coverage import LAYOUT_PIECES
+        from test_model_coverage import LAYOUT_PIECES, ROLE_LAYOUT_PIECES, TP_PIECE
         old = subprocess.run(["git", "show", f"v2026.12.1:{RGDS[name].relative_to(ROOT)}"],
                              capture_output=True, text=True, check=True, cwd=ROOT).stdout
         for new_c, old_c in zip(_containers(RGDS[name].read_text(encoding="utf-8")), _containers(old), strict=True):
             stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
-            for piece in [*LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            old_args = _flat(old_c["args"])
+            # Disaggregated pools may carry their own TP/DP/expert layout and
+            # role-specific flags; the rest of the command is unchanged.
+            stripped = TP_PIECE.sub('"--max-model-len"', stripped)
+            old_args = TP_PIECE.sub('"--max-model-len"', old_args)
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
                 stripped = stripped.replace(" " + piece, "")
-            assert stripped == _flat(old_c["args"])
+            assert stripped == old_args
 
 
 class TestModelPodsAccess:
@@ -260,9 +265,19 @@ class TestEngineStartTimeout:
         assert m["spec"]["extraEnv"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
 
     @pytest.mark.parametrize("tier, kind", [("llm-d", "LLMDEndpoint"), ("llm-d-disagg", "LLMDDisaggEndpoint")])
-    def test_every_streamed_kind_gets_the_streamer_settings(self, new_model, tier, kind):
+    def test_every_streamed_kind_gets_the_streamer_settings(self, new_model, tier, kind, monkeypatch):
         # All four serving kinds have extraEnv; the disaggregated one was left
-        # out of the tuning in the belief that it had none.
+        # out of the tuning in the belief that it had none. It needs a PD
+        # recipe, so give the site a minimal one for this model.
+        if tier == "llm-d-disagg":
+            from recommend_instance import vllm_recipes
+            from test_disagg_recipe import BASE_DOC, PD_DOC
+            base = {**BASE_DOC, "hf_id": "org/big",
+                    "model": {"model_id": "org/big", "base_args": [], "base_env": {}}}
+            monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: (
+                base if url.endswith("/org/big.json")
+                else PD_DOC if url.endswith("/strategies/pd_cluster.json") else None))
+            vllm_recipes.clear_cache()
         m = _manifest(new_model(["--tier", tier], big(), cached=True)[1])
         assert m["kind"] == kind
         assert m["spec"]["extraEnv"]["RUNAI_STREAMER_OBJ_CONCURRENCY"] == str(cache.STREAMER_CLIENTS)

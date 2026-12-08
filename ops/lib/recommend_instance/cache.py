@@ -57,6 +57,22 @@ def streamer_env(pod_weights_gb: float) -> list[tuple[str, str, str]]:
     ]
 
 
+def with_platform_env(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] = (), *,
+                      streamed: bool = False, pod_weights_gb: float | None = None) -> dict[str, str]:
+    """The environment one serving pool runs with: the recipe's, plus the
+    platform's large-model start timeout and streamer settings. Used to split
+    the common environment of disaggregated pools from each role's own."""
+    env = dict(recipe_env)
+    large = weights_gb >= STREAM_ADVICE_MIN_GIB
+    if large and _int(env.get(ENGINE_READY_TIMEOUT_ENV)) < ENGINE_READY_TIMEOUT_S:
+        env[ENGINE_READY_TIMEOUT_ENV] = str(ENGINE_READY_TIMEOUT_S)
+    if large and streamed:
+        share = weights_gb if pod_weights_gb is None else pod_weights_gb
+        for k, v, _why in streamer_env(share):
+            env.setdefault(k, v)
+    return env
+
+
 def extra_env_lines(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] = (), *,
                     streamed: bool = False, pod_weights_gb: float | None = None) -> list[str]:
     """The manifest's extraEnv block: the model recipe's variables, an hour to

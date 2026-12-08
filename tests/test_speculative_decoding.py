@@ -122,11 +122,16 @@ class TestRecipes:
         everything = r.extra_args + tuple(a for v in r.gpu_args.values() for a in v)
         assert "--speculative-config" not in everything, "only through the rule, never always"
 
-    @pytest.mark.parametrize("bad", ["not json", '{"model": "a/b"}', '{"method": "x", "model": "../../etc"}',
+    @pytest.mark.parametrize("bad", ["not json", '{"num_speculative_tokens": 4}', '{"method": "x", "model": "../../etc"}',
                                      '["a"]', '{"method": "x", "k": "$(rm -rf /)"}'])
     def test_a_malformed_speculative_config_is_refused(self, bad):
         with pytest.raises(ValueError):
             speculative.checked(("--speculative-config", bad))
+
+    def test_a_draft_without_a_method_is_accepted(self):
+        # vLLM infers the method from the draft model (the Gemma 4 recipes).
+        flags = ("--speculative-config", '{"model": "a/b", "num_speculative_tokens": 4}')
+        assert speculative.checked(flags) == flags
 
 
     def test_mtp_needs_no_draft_model(self):

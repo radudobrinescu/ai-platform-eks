@@ -49,12 +49,27 @@ def kv_bytes_per_token(model, kv_q: str) -> float:
     return kv_bytes(model, kv_q, 1_000_000) / 1_000_000
 
 
-def kv_capacity_tokens(model, kv_q: str, total_vram_gb: float, *, weights_gb: float, engines: int = 1) -> int:
+def kv_replication(model, tp: int) -> float:
+    """Copies of each token's KV cache a tensor-parallel group of `tp` GPUs
+    holds: vLLM copies the KV heads when TP exceeds them, and an MLA latent
+    sits whole on every rank."""
+    tp = max(1, tp)
+    attn = getattr(model, "attn", None)
+    if attn is not None and attn.latent:
+        return float(tp)
+    kv_heads = getattr(model, "num_kv_heads", 0) or tp
+    return tp / min(tp, kv_heads)
+
+
+def kv_capacity_tokens(model, kv_q: str, total_vram_gb: float, *, weights_gb: float, engines: int = 1,
+                       tp: int = 1) -> int:
     """Tokens of KV cache one engine holds for one sequence: the GPU memory vLLM
     may use, less the weights and their overhead, shared among `engines`
-    data-parallel engines. Sliding-window layers hold at most their window."""
+    data-parallel engines of `tp` tensor-parallel GPUs each (kv_replication).
+    Sliding-window layers hold at most their window."""
     from .vram import kv_bytes
-    free = (total_vram_gb * GPU_MEMORY_UTILIZATION - weights_gb * OVERHEAD) * 1024 ** 3 / max(1, engines)
+    free = ((total_vram_gb * GPU_MEMORY_UTILIZATION - weights_gb * OVERHEAD) * 1024 ** 3 / max(1, engines)
+            / kv_replication(model, tp))
     if free <= 0:
         return 0
     attn = getattr(model, "attn", None)
@@ -62,8 +77,11 @@ def kv_capacity_tokens(model, kv_q: str, total_vram_gb: float, *, weights_gb: fl
         per_token = kv_bytes(model, kv_q, 1)
         return int(free / per_token) if per_token > 0 else 0
     elem = KV_BYTES[kv_q] * attn.elems_per_layer       # one token in one layer
-    if attn.full_layers == 0:                          # only windows (or fixed state): any length fits
-        return model.max_position if attn.window_layers * attn.window * elem <= free else 0
+    if attn.full_layers == 0:                          # only windows (or fixed state): past a full window any length fits
+        if attn.window_layers == 0:
+            return model.max_position
+        tokens = int(free / (attn.window_layers * elem))
+        return model.max_position if tokens >= attn.window else tokens
     # Past the window: full layers grow per token, window layers stay at `window`.
     tokens = int((free - attn.window_layers * attn.window * elem) / (attn.full_layers * elem))
     if tokens < attn.window:                           # the windows are not full yet: every layer grows
