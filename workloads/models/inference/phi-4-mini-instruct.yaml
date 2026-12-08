@@ -1,0 +1,12 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: phi-4-mini-instruct
+  namespace: inference
+spec:
+  model: "microsoft/Phi-4-mini-instruct"
+  gpuCount: 1
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 12
+  workerMemory: "12Gi"
+  replicas: 1
