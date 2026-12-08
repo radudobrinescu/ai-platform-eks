@@ -444,9 +444,10 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
         if shown:
             print_alternatives(shown, model, C, heading="Or on one node:")
     name, path, body, _ = build_yaml(model, vram, opt, args)
-    print(f"\n{C.BOLD}You'll deploy this{C.RESET} {C.DIM}→ {path}{C.RESET}")
-    for ln in body.rstrip().splitlines():
-        print(f"  {C.DIM}│{C.RESET} {ln}")
+    from .summary_parts import manifest_block
+    print(f"\n{C.BOLD}You'll deploy this{C.RESET}")
+    for ln in manifest_block(path, body, C):
+        print(ln)
     print(f"\n{C.BOLD}Deploy it:{C.RESET}  "
           f"{C.CYAN}./platformctl new-model {_deploy_command(args, model.model_id)} --deploy{C.RESET}")
     print(f"  {C.DIM}Remove it later:  ./platformctl new-model --undeploy {name}{C.RESET}")

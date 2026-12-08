@@ -29,6 +29,7 @@ import yaml
 from recommend_instance import catalog, cli, model as model_mod
 from recommend_instance.model import ModelSpec, checkpoint_quant_from_config
 from recommend_instance.vram import estimate_vram
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 ERGO_BYTES = 625_993_710_592          # model.safetensors.index.json total_size
@@ -59,7 +60,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda _r, _f, _v: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -75,7 +76,7 @@ def _kind(out: str) -> str:
 
 def _manifest(out: str) -> str:
     """The printed manifest, without the frame the CLI draws around it."""
-    return "\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln)
+    return _show_manifest_text(out)
 
 
 def _extra_args(out: str) -> list[str]:
@@ -226,7 +227,7 @@ class TestTheManifestCarriesWhatWasSized:
     def test_a_precision_vllm_cannot_make_when_loading_is_a_what_if(self, new_model, quant):
         code, out, err = new_model(["--quant", quant], llama())
         assert code == 0, out + err
-        assert "what-if" in out and "pre-quantized checkpoint" in " ".join(out.split())
+        assert "what-if" in out and "pre-quantized checkpoint" in " ".join(w for w in out.split() if w != "│")
 
     @pytest.mark.parametrize("quant", ["int4", "awq4", "gptq4", "nf4", "int8", "mxfp4"])
     def test_and_is_never_deployed(self, new_model, quant, monkeypatch):

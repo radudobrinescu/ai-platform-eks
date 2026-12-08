@@ -44,7 +44,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -155,7 +155,7 @@ class TestManifest:
         flags = "--speculative-config" in _manifest(out)["spec"].get("extraArgs", [])
         assert flags == ("speculative decoding" in " ".join(out.split("workloads/")[0].split()))
         _, out, _ = new_model(["--instance-type", "p5en.48xlarge", "--users", str(users), "--verbose"], ergo())
-        text = " ".join(out.split())
+        text = " ".join(w for w in out.split() if w != "│")
         assert flags == ("drafted tokens per step" in text) and flags != ("expects no gain" in text)
 
     @pytest.mark.parametrize("mode, present", [("off", False), ("on", True)])
@@ -170,9 +170,9 @@ class TestManifest:
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
         _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
         assert speed(on) / speed(off) > 1.5          # the box and the table carry the same speed
-        assert "speculative decoding with Amazon-FMR/Ergo-dspark" in " ".join(on.split())
+        assert "speculative decoding with Amazon-FMR/Ergo-dspark" in " ".join(w for w in on.split() if w != "│")
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())
-        assert "drafted tokens per step" in " ".join(on.split())
+        assert "drafted tokens per step" in " ".join(w for w in on.split() if w != "│")
 
     def test_a_model_without_a_draft_is_unchanged(self, new_model):
         code, out, err = new_model([], llama(8e9))

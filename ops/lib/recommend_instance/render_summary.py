@@ -72,7 +72,7 @@ def _tier_command(args, model_id: str, tier: str, extra: tuple[str, ...] = ()) -
     return _switched_command(args, model_id, ("--tier", tier, *extra))
 
 
-def tier_tips(model, o: Option, args, kind: str, C: type, group=None) -> list[str]:
+def tier_tips(model, o: Option, args, kind: str, group=None) -> list[str]:
     """What the simple VLLMEndpoint default does not do, and the command for
     it: llm-d for scale-to-zero, the recipe's disaggregated tier when the
     site has a usable pd_cluster rendering for this GPU, and a cheaper group
@@ -84,19 +84,36 @@ def tier_tips(model, o: Option, args, kind: str, C: type, group=None) -> list[st
     # a layout that needs pipeline stages cannot move there.
     if (getattr(o, "pp_degree", 1) or 1) <= 1:
         scale = _tier_command(args, model.model_id, "llm-d", ("--min-replicas", "0"))
-        tips += sp.detail("Tip", f"scale to zero with llm-d: ./platformctl new-model {scale}", C)
+        tips.append(f"scale to zero with llm-d: ./platformctl new-model {scale}")
     recipe = recipe_for(model.architecture or "", model.model_id)
     disagg = _disaggregated_for(model, recipe, o.instance.gpu)
     if _disagg_role_layouts(disagg, getattr(args, "tp", None), o.instance.num_gpus):
         pd = _tier_command(args, model.model_id, "llm-d-disagg")
-        tips += sp.detail("Tip", f"disaggregated (recipe available): ./platformctl new-model {pd}", C)
+        tips.append(f"disaggregated (recipe available): ./platformctl new-model {pd}")
     if group is not None:
         saving = 100 * (1 - group.price_usd_h / o.price_usd_h)
         cmd = _switched_command(args, model.model_id, ("--nodes", str(group.nodes),
                                                        "--instance-type", group.instance.name))
         what = f"{saving:.0f}% less" if saving > 0 else "easier to get"
-        tips += sp.detail("Tip", f"multi-node, {what}: ./platformctl new-model {cmd}", C)
+        tips.append(f"multi-node, {what}: ./platformctl new-model {cmd}")
     return tips
+
+
+def sizing_tip(args) -> str:
+    """How to size for a real load, when the command did not say one."""
+    if getattr(args, "sizing_given", (True, True)) == (False, False):
+        return "sized for one user; for N concurrent users at T tok/s each: --users N --target-tok-s T"
+    if getattr(args, "sizing_given", (True, True)) == (True, False):
+        return "for a speed each user must get, too: --target-tok-s T"
+    return ""
+
+
+def load_words(args, fleet) -> str:
+    """"for one user", "for 64 users at 50 tok/s each": the load the pick is sized for."""
+    users = args.target_users if fleet else max(1, args.users)
+    target = getattr(args, "sizing_given", (True, True))[1] and args.target_tok_s > 0
+    who = "one user" if users == 1 else f"{users:,} users"
+    return f"for {who}" + (f" at {args.target_tok_s:,.0f} tok/s each" if target else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -110,7 +127,7 @@ def pick_line(o: Option, kind: str, args, scaling, price_src: str, C: type) -> s
     inst = o.instance
     count = "" if high == 1 else (f"{high}× " if low == high else f"{low}–{high}× ")
     layout = f" · {o.layout.label}" if o.total_gpus > 1 else ""
-    head = f"{C.GREEN}→{C.RESET} {C.BOLD}{count}{inst.name}{C.RESET} · {sp.gpus_text(inst, o.total_gpus)}"
+    head = f"{C.GREEN}✓{C.RESET} {C.BOLD}{count}{inst.name}{C.RESET} · {sp.gpus_text(inst, o.total_gpus)}"
     if high > 1:
         return f"{head} each{layout}"
     origin = sp.price_origin(price_src, args.region)
@@ -337,23 +354,27 @@ def _layout_cell(o: Option) -> str:
 
 
 def _priced_table(entries: list[tuple[float, bool, tuple[str, ...], str]], head: tuple[str, ...],
-                  right: set[int], C: type) -> list[str]:
+                  right: set[int], C: type) -> tuple[list[str], bool]:
     """`entries` as (price, is the pick, the cells between the marker and the
-    prices, note), sorted by price; the pick marked → and highlighted."""
+    prices, note), sorted by price; the pick marked → and highlighted. A
+    "recipe layout" note on every row goes to the section's title instead
+    (the second value says so)."""
     entries = sorted(entries, key=lambda e: e[0])
+    common = all("recipe layout" in note.split(" · ") for _p, _c, _cells, note in entries)
     body, highlight = [], None
     for n, (price, chosen, cells, note) in enumerate(entries):
         hr, mo = _prices(price)
-        note = " · ".join(x for x in ("recommended" if chosen else "", note) if x)
+        parts = [x for x in note.split(" · ") if x and not (common and x == "recipe layout")]
+        note = " · ".join((["recommended"] if chosen else []) + parts)
         body.append(("→" if chosen else "", *cells, hr, mo, note))
         if chosen:
             highlight = n
     k = len(head)        # header: "", *head, "" -> the two price columns are k-1 and k
-    return sp.table(("", *head, ""), body, right | {k - 1, k}, C, highlight=highlight, strong={k - 1})
+    return sp.table(("", *head, ""), body, right | {k - 1, k}, C, highlight=highlight, strong={k - 1}), common
 
 
 def options_table(opts: list[Option], best: Option, pick: Option, args, C: type,
-                  extra: list[tuple[float, bool, tuple[str, ...], str]] | None = None) -> list[str]:
+                  extra: list[tuple[float, bool, tuple[str, ...], str]] | None = None) -> tuple[list[str], bool]:
     """The types the model fits on, the pick among them, cheapest first.
     `extra`: further rows in the same shape (a multi-node group)."""
     rows = table_options(opts, best, args, verbose=False)
@@ -361,9 +382,9 @@ def options_table(opts: list[Option], best: Option, pick: Option, args, C: type,
         rows.append((best, False))
     extra = list(extra or [])
     if len(rows) + len(extra) < 2:
-        return []
+        return [], False
     users = max(1, args.users)
-    speed_head = "tok/s, 1 user" if users == 1 else f"tok/s each, {users:,} users"
+    speed_head = "tok/s"          # for how many users: the section's title says (speed_words)
     entries = []
     for o, over in rows:
         chosen = o is best
@@ -430,7 +451,7 @@ def multinode_entry(model, g, args) -> tuple[float, bool, tuple[str, ...], str]:
     """The group as a row of the options table (its command is a Tip)."""
     from .multinode import deployed, label
     inst = g.instance
-    notes = ["multi-node, fixed size"] + (["often Capacity Block only"] if inst.needs_capacity_block else [])
+    notes = ["multi-node, fixed size"] + (["Capacity Block likely"] if inst.needs_capacity_block else [])
     cells = (f"{g.nodes}× {inst.name}", sp.gpus_text(inst, g.total_gpus), label(deployed(g, model, args)),
              f"{_group_speed(model, g, args):,.0f}")
     return g.price_usd_h, False, cells, " · ".join(notes)
@@ -459,7 +480,7 @@ def _place_note(o: Option, args) -> str:
     if not o.in_cluster:
         notes.append("this cluster's NodePools cannot launch it")
     if o.instance.needs_capacity_block:
-        notes.append("often Capacity Block only")
+        notes.append("Capacity Block likely")
     return " · ".join(notes)
 
 
@@ -472,7 +493,7 @@ def fleet_view(s: ScalingRecommendation, args) -> tuple[int, float, float]:
     return high, _speed(s.option, math.ceil(args.target_users / high)), high * s.option.price_usd_h
 
 
-def fleets_table(scaling: list[ScalingRecommendation], pick: Option, args, C: type) -> list[str]:
+def fleets_table(scaling: list[ScalingRecommendation], pick: Option, args, C: type) -> tuple[list[str], bool]:
     """The fleets that serve the users asked, the pick among them, cheapest
     first (the whole fleet's price, at the most replicas its manifest runs)."""
     best = scaling[0]
@@ -491,7 +512,7 @@ def fleets_table(scaling: list[ScalingRecommendation], pick: Option, args, C: ty
         if len(entries) == 4:
             break
     if len(entries) < 2:
-        return []
+        return [], False
     return _priced_table(entries, ("Instance", "GPUs", "Layout", "Replicas", "tok/s each", "fleet $/hr",
                                    "fleet $/mo"), {4, 5}, C)
 
@@ -515,7 +536,7 @@ def cheaper_line(model, best: Option, args, prices, scaling, C: type) -> str:
         if alt is None:
             return ""
         what, price, cost = alt.instance.name, alt.price_usd_h, best.price_usd_h
-    return (f"{C.BOLD}Cheaper:{C.RESET} an int4 checkpoint of this model (AWQ/GPTQ) fits {what} at "
+    return (f"cheaper: an int4 checkpoint of this model (AWQ/GPTQ) fits {what} at "
             f"{sp.money(price)} ({100 * (1 - price / cost):.0f}% less); run new-model on that checkpoint.")
 
 
@@ -523,10 +544,32 @@ def cheaper_line(model, best: Option, args, prices, scaling, C: type) -> str:
 # The whole                                                                   #
 # --------------------------------------------------------------------------- #
 
+def speed_words(args) -> str:
+    users = max(1, args.users)
+    return "tok/s for one user" if users == 1 else f"tok/s each at {users:,} users"
+
+
+def short_speed(o: Option, vram, args, kind: str, fleet) -> str:
+    """The Speed row's first number, for the summary line."""
+    if fleet:
+        return f"~{fleet_speed(o, args, kind, fleet):.0f} tok/s each at {args.target_users:,} users"
+    if args.users > 1:
+        return f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} users"
+    return f"~{users_at_once(o, vram, args.safety_margin, _floor(args)).one_user:.0f} tok/s for one user"
+
+
+def short_cost(o: Option, kind: str, args, fleet) -> str:
+    low, high = replicas_of(kind, args, fleet)
+    if high == 1:
+        return sp.money(o.price_usd_h)
+    total = sp.money(o.price_usd_h * high)
+    return f"{total} for {high} replicas" if low == high else f"up to {total} at {high} replicas"
+
+
 def print_summary(model, vram, opts: list[Option], best: Option | None, args: argparse.Namespace, price_src: str,
                   scaling: list[ScalingRecommendation] | None = None, prices=None) -> None:
     C = _palette(_should_use_colour(args))
-    out = ["", sp.headline(model, args.quant)]
+    out = ["", sp.headline_line(model, args.quant, C)]
     if getattr(args, "_preset_applied", None):
         out.append(f"{C.DIM}--workload {args.workload}: {', '.join(args._preset_applied)}{C.RESET}")
     out.append("")
@@ -539,7 +582,7 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     if kind == "LLMDDisaggEndpoint":
         # The decode pool holds the sessions and answers them: its rendered
         # layout is the speed/concurrency the operator will see. (The manifest
-        # below carries both roles' layouts.)
+        # carries both roles' layouts.)
         from .recommend import apply_deployed_layouts
         o = apply_deployed_layouts(
             [o], recipe_for(model.architecture or "", model.model_id), model, args.quant, args.kv_quant,
@@ -547,28 +590,38 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
             vram=vram, kind=kind)[0]
     name, path, body, _ = build_endpoint_yaml(kind, model, vram, best, args, scaling)
     shared = "\n  shared: true" in body
-    out.append(pick_line(o, kind, args, fleet, price_src, C))
+    pick = [pick_line(o, kind, args, fleet, price_src, C)]
     if replicas_of(kind, args, fleet)[1] > 1:
-        out += sp.detail("Cost", cost_text(o, kind, args, fleet, price_src), C)
-    out += sp.detail("Speed", speed_text(o, vram, args, kind, fleet), C)
-    out += sp.detail("Context", context_text(model, vram, o, args), C)
-    out += sp.detail("Serving", serving_text(kind, model, o, args, fleet, shared), C)
-    out += sp.detail("Weights", weights_text(vram, o, args, kind, shared, model), C)
-    out += sp.warning_lines(warnings(model, vram, best, o, args, price_src, kind, fleet), C)
+        pick += sp.detail("Cost", cost_text(o, kind, args, fleet, price_src), C)
+    pick += sp.detail("Speed", speed_text(o, vram, args, kind, fleet), C)
+    pick += sp.detail("Context", context_text(model, vram, o, args), C)
+    pick += sp.detail("Serving", serving_text(kind, model, o, args, fleet, shared), C)
+    pick += sp.detail("Weights", weights_text(vram, o, args, kind, shared, model), C)
+    warned = sp.warning_lines(warnings(model, vram, best, o, args, price_src, kind, fleet), C)
+    out += sp.section("Recommendation", load_words(args, fleet), pick + warned, C)
     group = (multinode_alternative(model, vram, o, args, prices, opts)
              if kind == "VLLMEndpoint" and not fleet else None)
-    out += tier_tips(model, o, args, kind, C, group)
     if fleet:
-        table = fleets_table(fleet, o, args, C)
+        table, common = fleets_table(fleet, o, args, C)
+        what = f"{len(table) - 1} fleets serve {args.target_users:,} users"
     else:
-        table = options_table(opts, best, o, args, C, [multinode_entry(model, group, args)] if group else None)
+        table, common = options_table(opts, best, o, args, C, [multinode_entry(model, group, args)] if group else None)
+        what = f"{len(table) - 1} fit · {speed_words(args)}"
     if table:
-        out += [""] + table
-    cheaper = cheaper_line(model, best, args, prices, fleet, C)
-    if cheaper:
-        out += [""] + [cheaper]
-    out += [""] + sp.manifest_lines(path, body, C)
-    out += ["", sp.deploy_line(_deploy_command(args, model.model_id), C)]
+        recipe = recipe_for(model.architecture or "", model.model_id)
+        note = what + (f" · layouts from {sp.recipe_words(recipe, model.model_id)}" if common else "")
+        out += [""] + sp.section("Options", note, table, C)
+    tips = [*tier_tips(model, o, args, kind, group), sizing_tip(args),
+            cheaper_line(model, best, args, prices, fleet, C)]
+    tips = [t for t in tips if t]
+    if tips:
+        out.append("")
+        for t in tips:
+            out += sp.tip(t, C)
+    pick_name = pick_line(o, kind, args, fleet, price_src, _palette(False)).split(" · ")[0][2:]
+    summary = sp.summary_line([pick_name, short_cost(o, kind, args, fleet), short_speed(o, vram, args, kind, fleet)],
+                              sp.warning_count(warned), C)
+    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body))
     sp.print_lines(out)
 
 

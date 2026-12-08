@@ -27,6 +27,7 @@ import yaml
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
 from recommend_instance.render import cold_start_seconds, scale_to_zero_after
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -114,7 +115,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "eu-north-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -125,7 +126,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestNewModel:
@@ -143,7 +144,7 @@ class TestNewModel:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert 600 <= spec["coldStartTimeoutSeconds"] <= 900
-        assert "cold start" in " ".join(out.split()).lower()
+        assert "cold start" in " ".join(w for w in out.split() if w != "│").lower()
 
     def test_a_model_that_loads_fast_idles_about_ten_minutes(self):
         # node + image + engine alone are ~8.5 min; with the margin, 11 min

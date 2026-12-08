@@ -187,6 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "removes the model (and LiteLLM deregisters it). Operates on "
                         "the file by name — no model lookup; the positional model arg "
                         "is not required with --undeploy.")
+    p.add_argument("--show-manifest", action="store_true",
+                   help="Print the generated manifest after the recommendation (--deploy always shows it "
+                        "before it asks).")
     p.add_argument("--yes", "-y", action="store_true",
                    help="Skip the confirmation prompt for --deploy/--undeploy.")
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
@@ -507,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.users is None:
             args.users = preset["users"]
             args._preset_applied.append(f"--users {preset['users']}")
+    # Whether the load was said (for the tip on how to size for one).
+    args.sizing_given = (args.users is not None, target_given)
     args.users = args.users if args.users is not None else 1
     args.target_tok_s = args.target_tok_s if args.target_tok_s is not None else DEFAULT_TARGET_TOK_S
     # Without a target, plan for a usable speed (an explicit --target-tok-s 0 opts out).

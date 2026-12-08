@@ -467,9 +467,10 @@ def _enroll(region: str, args: argparse.Namespace) -> int:
           f"console; ./platformctl status --check validates the live call.{C.RESET}")
 
     if not args.deploy:
-        print(f"\n{C.BOLD}You'll enroll this{C.RESET} {C.DIM}→ {yaml_path}{C.RESET}")
-        for ln in yaml_body.rstrip().splitlines():
-            print(f"  {C.DIM}│{C.RESET} {ln}")
+        from .summary_parts import manifest_block
+        print(f"\n{C.BOLD}You'll enroll this{C.RESET}")
+        for ln in manifest_block(yaml_path, yaml_body, C):
+            print(ln)
         print(f"\n{C.BOLD}Enroll it:{C.RESET}  {C.CYAN}./platformctl new-model "
               f"--source bedrock {args.model} --deploy{C.RESET}")
         print(f"  {C.DIM}writes the CR, commits, pushes, and triggers ArgoCD — "
@@ -495,19 +496,24 @@ def _print_summary(fm: dict, invocation_id: str, used_profile: bool, alias: str,
     C = _palette(_should_use_colour(args))
     in_cost, out_cost = costs
     where = "cross-region inference profile" if used_profile else "foundation model"
-    out = ["", f"{fm.get('modelId')} · {fm.get('providerName') or 'Amazon Bedrock'} · Amazon Bedrock, {region}", "",
-           f"{C.GREEN}→{C.RESET} {C.BOLD}{alias}{C.RESET} · {invocation_id} ({where}) · no GPUs"]
+    out = ["", f"{C.BOLD}{fm.get('modelId')}{C.RESET}{C.DIM} · {fm.get('providerName') or 'Amazon Bedrock'} · "
+               f"Amazon Bedrock, {region}{C.RESET}", ""]
+    pick = [f"{C.GREEN}✓{C.RESET} {C.BOLD}{alias}{C.RESET} · {invocation_id} ({where}) · no GPUs"]
     price = (f"{_per_million(in_cost)} per 1M input tokens · {_per_million(out_cost)} per 1M output tokens "
              f"({'--input-cost/--output-cost' if args.input_cost is not None else 'AWS price list'})"
              if in_cost is not None and out_cost is not None
              else "not resolved: LiteLLM uses its own price map (--input-cost/--output-cost to set it)")
-    out += sp.detail("Price", price, C)
-    out += sp.detail("Serving", "Amazon Bedrock through LiteLLM (litellm-sync registers it)"
-                     + (f" · endpoint {runtime_endpoint(region, partition)}" if partition != "aws" else ""), C)
-    out += sp.warning_lines(["Bedrock model access must be enabled for it in this account "
-                             "(./platformctl status --check tests a live call)."], C)
-    out += [""] + sp.manifest_lines(*manifest, C)
-    out += ["", sp.deploy_line(f"--source bedrock {args.model}", C)]
+    pick += sp.detail("Price", price, C)
+    pick += sp.detail("Serving", "Amazon Bedrock through LiteLLM (litellm-sync registers it)"
+                      + (f" · endpoint {runtime_endpoint(region, partition)}" if partition != "aws" else ""), C)
+    warned = sp.warning_lines(["Bedrock model access must be enabled for it in this account "
+                               "(./platformctl status --check tests a live call)."], C)
+    out += sp.section("Recommendation", "Amazon Bedrock, priced per token", pick + warned, C)
+    per_token = (f"{_per_million(in_cost)} in / {_per_million(out_cost)} out per 1M tokens"
+                 if in_cost is not None and out_cost is not None else "price not resolved")
+    summary = sp.summary_line([alias, per_token, "no GPUs"], sp.warning_count(warned), C)
+    out += sp.ending(summary, f"--source bedrock {args.model}", args, C, manifest,
+                     verbose_hint="the model's details")
     sp.print_lines(out)
 
 
