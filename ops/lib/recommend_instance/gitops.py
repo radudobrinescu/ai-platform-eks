@@ -310,7 +310,8 @@ def deploy_model(name: str, yaml_path: str, yaml_body: str, commit_msg: str,
             from . import rollout
             return rollout.follow(name, _app_for_path(yaml_path), sha=_pushed_sha(root),
                                   expected_s=int(getattr(args, "expected_start_s", 0) or 0),
-                                  scale_to_zero=bool(re.search(r"^\s*minReplicas:\s*0\b", yaml_body, re.M)), C=C)
+                                  scale_to_zero=bool(re.search(r"^\s*minReplicas:\s*0\b", yaml_body, re.M)),
+                                  replacing=action == "Overwrite", C=C)
         print(f"\n{C.DIM}Watch it come up:{C.RESET} ./platformctl new-model --status {name}")
         print(f"{C.DIM}Remove it later:{C.RESET} "
               f"./platformctl new-model --undeploy {name}")
