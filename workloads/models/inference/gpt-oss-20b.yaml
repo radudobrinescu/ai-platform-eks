@@ -1,0 +1,16 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: gpt-oss-20b
+  namespace: inference
+spec:
+  model: "openai/gpt-oss-20b"
+  gpuCount: 1
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 20
+  workerMemory: "17Gi"
+  replicas: 1
+  toolCallParser: openai   # from the model's recipe — enables tool calling; remove for chat-only
+  extraArgs:   # raw vLLM flags appended to `vllm serve`
+    - "--speculative-config"
+    - "{\"model\": \"RedHatAI/gpt-oss-20b-speculator.eagle3\", \"num_speculative_tokens\": 3, \"method\": \"eagle3\"}"
