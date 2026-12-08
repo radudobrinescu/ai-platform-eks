@@ -9,7 +9,7 @@ import re
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, multinode, speculative
+from . import cache, multinode, quotas, speculative
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -189,6 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "is not required with --undeploy.")
     p.add_argument("--yes", "-y", action="store_true",
                    help="Skip the confirmation prompt for --deploy/--undeploy.")
+    p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
+                   help="With --deploy: follow the rollout (ArgoCD, the GPU node, the image, the weights) until "
+                        "the model answers a test request, or say why it is stuck and what to do. Default: in a "
+                        "terminal. --no-wait returns after the push. Exit code 3: stuck, 4: still starting.")
+    p.add_argument("--status", metavar="NAME", default=None,
+                   help="Follow a deployed model (its manifest's name) until it answers, or say why it is "
+                        "stuck. No model lookup; the positional model is not needed.")
 
     # --- Amazon Bedrock enrollment (--source bedrock) ------------------------ #
     # A Bedrock model runs in AWS — no GPU sizing. These flags drive a separate
@@ -294,6 +301,7 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
         sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
                  f"(it needs ~{vram.total_gb:,.0f} GiB). Use more nodes or larger nodes.")
     opt = found[0]
+    _launch_check(args, opt.instance, opt.nodes)
     if args.json:
         import json
         lay = multinode.deployed(opt, model, args)
@@ -307,7 +315,8 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
             "layout": multinode.label(lay),
             "max_num_seqs": lay.max_seqs,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
-            "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)}}, indent=2))
+            "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)},
+                          "launch_check": quotas.as_json(args.quota)}, indent=2))
     else:
         multinode.print_recommendation(model, vram, opt, args, forced, prices, price_src)
     if args.deploy:
@@ -315,6 +324,13 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
         name, path, body, msg = multinode.build_yaml(model, vram, opt, args)
         return deploy_model(name, path, body, msg, args)
     return 0
+
+
+def _launch_check(args, inst, count: int) -> None:
+    """Sets args.quota and args.quota_note: whether the account's EC2 vCPU
+    quotas leave room for `count` nodes of `inst` (quotas.py)."""
+    args.quota = quotas.check(inst, count, args.region, verbose=args.verbose)
+    args.quota_note = quotas.warning(args.quota, inst, count, args.region)
 
 
 def _cache_decision(model, vram, args) -> tuple[bool, str]:
@@ -411,6 +427,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.undeploy is not None:
         from .gitops import undeploy_model
         return undeploy_model(args.undeploy, args)
+    if args.status is not None:
+        from .gitops import status_model
+        return status_model(args.status, args)
 
     # --source bedrock: enroll or list Amazon Bedrock models. Handled entirely by
     # the bedrock module; short-circuit BEFORE any HF fetch / VRAM sizing /
@@ -421,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Every other path needs a model to size/recommend.
     if not args.model:
-        p.error("the 'model' argument is required (unless using --undeploy)")
+        p.error("the 'model' argument is required (unless using --undeploy or --status)")
     if not is_valid_hf_model_id(args.model):
         sys.exit(f"error: {args.model!r} is not a Hugging Face model id (expected org/name, e.g. "
                  f"Qwen/Qwen2.5-7B-Instruct).")
@@ -535,6 +554,9 @@ def main(argv: list[str] | None = None) -> int:
                           avg_context_len=args.avg_context)
     vram = _speculative_decision(recipe, vram, args)
     args.stream_from_cache, args.cache_note = _cache_decision(model, vram, args)
+    from .render import cold_start_seconds
+    args.expected_start_s = cold_start_seconds(vram.weights_gb, bool(args.stream_from_cache))
+    args.quota, args.quota_note = None, ""
     if args.nodes is not None:
         return _serve_multinode(model, vram, args, prices, forced=True, price_src=price_src)
     opts  = find_options(
@@ -552,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         context=args.avg_context or min(1024, args.seq),
         input_tokens=args.input_tokens,
         output_tokens=args.output_tokens,
+        vram=vram,
     )
     # A disaggregated tier is only as good as its PD rendering: do not pick a
     # cheaper GPU type for which the site has no pd_cluster recipe and then
@@ -682,6 +705,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"({chosen.parallelism_label}). Deploy on the vllm tier (--tier vllm, "
                 f"without --min-replicas), or make the model fit a tensor-parallel "
                 f"layout (--tp N, or a smaller --quant such as int4).")
+
+    if best is not None:
+        from .render import pick_tier, resolve_kind
+        from .render_summary import replicas_of
+        chosen = scaling[0].option if scaling else best
+        kind = resolve_kind(pick_tier(args, best, scaling), args, scaling)
+        _launch_check(args, chosen.instance, replicas_of(kind, args, scaling)[1])
 
     # Disaggregation needs the recipe's pd_cluster rendering; do not let a
     # no-recipe model fall back to the common flags in two pools.

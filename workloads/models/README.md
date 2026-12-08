@@ -134,16 +134,25 @@ the MoE kernel).
 Recipes come from two places:
 
 - **recipes.vllm.ai**, for any model. `new-model` reads the model's recipe there
-  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs. It applies the
-  parsers, base flags and environment, the single-node layouts for GPUs that EC2
-  offers, and the flags per GPU generation. It uses the recipe's image only when the
+  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs, and the
+  command the site resolves for each EC2 GPU type it renders the model on
+  (`/<org>/<model>/hw/<gpu>.json`). It applies the parsers, base flags and
+  environment, the flags per GPU generation, and on a GPU type the site renders,
+  that command's layout (TP x DP, expert parallelism) with its flags and
+  environment. An engine smaller than the node is repeated with data parallelism
+  to fill it (the site's TP2 for a 70B model on H100 becomes TP2 x DP4 on an
+  8-GPU p5.48xlarge), when it fits the GPU memory. The pick stays the cheapest type
+  that fits: on a GPU type the recipe does not render, the recommender's own
+  layout is used and the output says which types the recipe documents (the table
+  marks them `recipe layout`). Only a model that needs the recipe's own image is
+  kept on the recipe's GPU types. It uses the recipe's image only when the
   platform's vLLM release cannot load the model; a model the platform's image
-  serves stays on it. It leaves out speculative decoding (a draft model the sizing
-  does not count), opt-in features, and the flags the platform sets itself, and says
-  so. The site is external data, so every value is checked first: image
-  reference, parser, flag and variable names. A recipe that fails a check is not
-  used. A model without a recipe there, or a site that cannot be reached, is sized
-  and served as before.
+  serves stays on it. Speculative decoding is used only where it pays, opt-in
+  features are left out, and so are the flags the platform sets itself and the
+  environment of other accelerators (Ascend, ROCm). The site is external data, so
+  every value is checked first: image reference, parser, flag and variable names.
+  A recipe that fails a check is not used. A model without a recipe there, or a
+  site that cannot be reached, is sized and served as before.
 - **The platform's built-in recipes** (`ops/lib/recommend_instance/recipes.py`), for
   the models proven live on the platform. They take precedence, because they also
   carry what was learned on the platform's nodes (Ergo's Marlin experts on L4, for

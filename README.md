@@ -171,7 +171,9 @@ to record accurate per-token pricing. Remove it later with
 # `new-model` right-sizes it and ships it end to end:
 #      - reads the model's config from Hugging Face and computes its VRAM +
 #        tensor-parallelism needs;
-#      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools;
+#      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools,
+#        and says when the account's EC2 vCPU quota cannot launch it (with the
+#        increase request);
 #      - scaffolds the matching endpoint CRD - VLLMEndpoint by default, or
 #        LLMDEndpoint for autoscaling / scale to zero (--tier llm-d), or
 #        LLMDDisaggEndpoint for a recipe-backed prefill/decode split
@@ -184,11 +186,13 @@ to record accurate per-token pricing. Remove it later with
 #        give prefill and decode different layouts, flags and environment;
 #      - with --deploy: writes it to workloads/models/inference/<name>.yaml
 #        (llm-d tiers: workloads/scale-models/<name>.yaml), then git commits +
-#        pushes and nudges ArgoCD to sync.
+#        pushes and nudges ArgoCD to sync, then follows the rollout (ArgoCD,
+#        the GPU node, the image, the weights) until the model answers a test
+#        request, or says why it is stuck and what to do (--no-wait skips it).
 #    ArgoCD applies it -> Karpenter provisions a GPU node -> vLLM loads the model
 #    -> LiteLLM registers it on the /v1 API.
 ./platformctl new-model Qwen/Qwen2.5-3B-Instruct --deploy   # add -y to skip the confirm prompt
-kubectl get vllmendpoints -n inference -w                   # watch it come up (GPU cold start ~ a few min)
+./platformctl new-model --status qwen2-5-3b-instruct      # follow it again later, e.g. after Ctrl-C
 ```
 
 Drop `--deploy` to just print the recommendation and the ready-to-commit YAML for review (nothing is pushed). 

@@ -272,7 +272,7 @@ class TestHelpExamples:
             args = cli.build_parser().parse_args(argv)   # parses only; runs nothing
         except SystemExit:
             pytest.fail(f"--help example does not parse: {line}\n{capsys.readouterr().err}")
-        assert args.model or args.undeploy
+        assert args.model or args.undeploy or args.status
 
     def test_every_workload_preset_has_a_routing_profile_and_no_other(self):
         assert set(render.ROUTING_PROFILE_BY_WORKLOAD) == set(scaling.WORKLOAD_PRESETS)

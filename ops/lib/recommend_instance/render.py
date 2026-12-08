@@ -497,6 +497,8 @@ def _decision_warnings(best: Option, banner_opt: Option, args: argparse.Namespac
         out.append(f"{banner_opt.instance.name} cannot be launched by this cluster (the gpu-inference NodePool "
                    f"requires {nodepool_refusal(banner_opt.instance, 'gpu-inference')}) and no type it allows "
                    f"fits: the pod would stay Pending.")
+    if getattr(args, "quota_note", ""):
+        out.append(args.quota_note)
     return out
 
 
@@ -1695,4 +1697,6 @@ def print_json(
                 for s in scaling[: args.limit]
             ],
         }
+    from .quotas import as_json
+    payload["launch_check"] = as_json(getattr(args, "quota", None))
     print(json.dumps(payload, indent=2))

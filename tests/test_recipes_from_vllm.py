@@ -123,14 +123,16 @@ class TestLookup:
         monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: seen.append(url) or _fixture("Qwen/Qwen4-35B-A3B"))
         r = recipes.recipe_for("Qwen4MoeForConditionalGeneration", "Qwen/Qwen4-35B-A3B")
         assert r is not None and r.image == "vllm/vllm-openai:qwen4"
-        assert seen == ["https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B.json"]
+        # The recipe, then the site's resolved command for each EC2 GPU type it renders.
+        assert seen[0] == "https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B.json"
+        assert all(u.startswith("https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B/hw/") for u in seen[1:])
 
     def test_read_once_per_model(self, monkeypatch):
         seen = []
         monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: seen.append(url) or _fixture("Qwen/Qwen4-35B-A3B"))
         for _ in range(3):
             recipes.recipe_for("Qwen4MoeForConditionalGeneration", "Qwen/Qwen4-35B-A3B")
-        assert len(seen) == 1
+        assert len(seen) == len(set(seen))
 
     def test_no_recipe_on_the_site(self, monkeypatch):
         monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: None)      # 404

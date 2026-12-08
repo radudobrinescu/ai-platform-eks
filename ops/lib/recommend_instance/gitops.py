@@ -306,11 +306,42 @@ def deploy_model(name: str, yaml_path: str, yaml_body: str, commit_msg: str,
             ns = m.group(1) if m else "inference"
             _ensure_hf_token_secret(ns, token, root, C)
         _argocd_sync(root, C, _app_for_path(yaml_path))
-        print(f"\n{C.DIM}Watch it come up:{C.RESET} "
-              f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints -n inference -w")
+        if should_follow(args):
+            from . import rollout
+            return rollout.follow(name, _app_for_path(yaml_path), sha=_pushed_sha(root),
+                                  expected_s=int(getattr(args, "expected_start_s", 0) or 0),
+                                  scale_to_zero=bool(re.search(r"^\s*minReplicas:\s*0\b", yaml_body, re.M)), C=C)
+        print(f"\n{C.DIM}Watch it come up:{C.RESET} ./platformctl new-model --status {name}")
         print(f"{C.DIM}Remove it later:{C.RESET} "
               f"./platformctl new-model --undeploy {name}")
     return rc
+
+
+def should_follow(args) -> bool:
+    """--wait / --no-wait; by default only in a terminal (a script gets its exit code at once)."""
+    wait = getattr(args, "wait", None)
+    if wait is not None:
+        return bool(wait)
+    return sys.stdout.isatty() and not getattr(args, "json", False)
+
+
+def status_model(name: str, args) -> int:
+    """Follow a deployed model (by its manifest's name) to its first answer."""
+    C = _palette(_should_use_colour(args))
+    if not is_valid_model_name(name):
+        print(f"{C.RED}Invalid model name:{C.RESET} {name!r}", file=sys.stderr)
+        return 2
+    root = _repo_root()
+    matches = find_model_files(root, name)
+    if len(matches) != 1:
+        print(f"{C.RED}{'No' if not matches else 'More than one'} manifest named {name}.yaml{C.RESET} "
+              f"under {MODELS_ROOT}/ or {SCALE_MODELS_DIR}/", file=sys.stderr)
+        return 2
+    with open(os.path.join(root, matches[0])) as f:
+        body = f.read()
+    from . import rollout
+    return rollout.follow(name, _app_for_path(matches[0]), sha=None, expected_s=0,
+                          scale_to_zero=bool(re.search(r"^\s*minReplicas:\s*0\b", body, re.M)), C=C)
 
 
 def undeploy_model(name: str, args) -> int:

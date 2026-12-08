@@ -23,6 +23,7 @@ from .throughput import StepProfile, per_user_tok_s, single_stream_decode_tok_s,
 
 if TYPE_CHECKING:
     from .layout import Deployed
+    from .vram import VramEstimate
 
 # --------------------------------------------------------------------------- #
 # Recommendation                                                              #
@@ -60,6 +61,10 @@ class Option:
     # manifest carries (layout.deployed_layout; None: the fields above as is).
     expert_parallel:    bool = False
     deployed:           "Deployed | None" = None
+    # What it was sized for (vram.VramEstimate) and the GPU memory left unused,
+    # so a recipe's layout is applied only where it fits (layout.recipe_layout).
+    vram:               "VramEstimate | None" = None
+    safety_margin:      float = 0.10
 
     @property
     def total_gpus(self) -> int:
@@ -245,6 +250,7 @@ def find_options(
     context:            int = 1024,       # tokens of KV per running sequence (the workload's average)
     input_tokens:       int = 0,          # prompt / answer per request (prefill load; 0: not counted)
     output_tokens:      int = 0,
+    vram:               "VramEstimate | None" = None,   # the estimate total_need_gb comes from
 ) -> list[Option]:
     options: list[Option] = []
 
@@ -358,6 +364,8 @@ def find_options(
             quant_warning=quant_warn,
             no_regional_price=no_regional_price,
             notes=notes,
+            vram=vram,
+            safety_margin=safety_margin,
         ))
 
     options.sort(key=lambda o: o.sort_key)

@@ -150,7 +150,7 @@ def _read(model_id: str, architecture: str) -> tuple[Recipe | None, str]:
     if doc is None:
         return None, ""
     try:
-        recipe = from_json(doc, model_id, architecture)
+        recipe = from_json(doc, model_id, architecture, _renderings(doc, model_id))
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         return None, f"could not read the recipe for {model_id} on recipes.vllm.ai ({e}): no recipe applied"
     return _image_only_if_needed(recipe, architecture), ""
@@ -332,6 +332,33 @@ def _layouts(doc: dict, variant: str = "default") -> dict[str, Layout]:
     return layouts
 
 
+def _rendered_layout(r: dict, variant: str, spec_flags: set[str]) -> tuple[Layout, bool] | None:
+    """(layout, expert parallel) of one of the site's resolved single-node
+    commands (recommended_command, /<model>/hw/<hw>.json): what the recipe runs
+    on that GPU, its default preset baked in. None for another checkpoint
+    variant, a multi-node or P/D command, or one that is not a plain
+    `vllm serve`. The speculative flags stay with the recipe's speculative
+    decoding (used only where it pays)."""
+    if not isinstance(r, dict) or r.get("variant") not in (None, "", variant):
+        return None
+    if not str(r.get("strategy", "")).startswith("single_node") or _positive(r.get("node_count") or 1) != 1:
+        return None
+    argv = r.get("argv")
+    if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"]:
+        return None
+    try:
+        raw = _strs(argv[3:], "rendered argv")
+        env = _env(r.get("env"), "rendered env")
+    except ValueError:
+        return None
+    flags = {g[0] for g in _flag_groups(raw)}
+    args = tuple(t for g in _flag_groups(_keep(raw)) if g[0] not in spec_flags for t in g)
+    return (Layout(tp=_positive(_flag_value(raw, "--tensor-parallel-size")) or 1,
+                   dp=_positive(_flag_value(raw, "--data-parallel-size")) or 1,
+                   extra_args=args, env=tuple(env.items())),
+            EXPERT_PARALLEL_FLAG in flags)
+
+
 def _overrides(doc: dict) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[tuple[str, str], ...]]]:
     """hardware_overrides per catalog GPU label: nvidia < generation < the GPU's own id."""
     overrides = doc.get("hardware_overrides") or {}
@@ -369,8 +396,15 @@ def _multi_node_strategies(doc: dict) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
-    """The platform's Recipe for a recipes.vllm.ai recipe document."""
+def from_json(doc: dict, model_id: str, architecture: str = "",
+              renderings: dict[str, dict] | None = None) -> Recipe:
+    """The platform's Recipe for a recipes.vllm.ai recipe document.
+
+    `renderings`: the site's resolved command per hardware id
+    (/<model>/hw/<hw>.json, read by _read); with the recipe's own
+    recommended_command they give the layout for every EC2 GPU type the site
+    renders the model on. A default preset counts where there is no
+    rendering (the renderings bake it in)."""
     meta, model = doc.get("meta") or {}, doc["model"]
     if not isinstance(model, dict) or not isinstance(meta, dict):
         raise ValueError("model/meta is not a mapping")
@@ -393,6 +427,17 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
                    and p.get("strategy") != "pd_cluster"]
     hardware = meta.get("hardware") or {}
     gpu_args, gpu_env = _overrides(doc)
+    layouts = _layouts(doc, variant_key)
+    rendered_ep = False
+    spec_flags = {_SPECULATIVE} | {g[0] for f in (doc.get("features") or {}).values()
+                                   for g in _flag_groups(tuple(str(a) for a in ((f or {}).get("args") or ())))
+                                   if _SPECULATIVE in ((f or {}).get("args") or ())}
+    rc = doc.get("recommended_command") or {}
+    for hw, r in {**(renderings or {}), str(rc.get("hardware") or ""): rc}.items():
+        found = _rendered_layout(r, variant_key, spec_flags) if hw in HARDWARE_GPU else None
+        if found is not None:
+            layouts[HARDWARE_GPU[hw]], ep = found
+            rendered_ep = rendered_ep or (ep and found[0].gpus > 1)
     if any(p.get("hardware") not in HARDWARE_GPU or str(p.get("strategy", "")).startswith("multi_node")
            for p in (doc.get("presets") or {}).values() if isinstance(p, dict)):
         notes.append("Presets for GPUs EC2 does not offer, or for several nodes, are not used.")
@@ -401,14 +446,14 @@ def from_json(doc: dict, model_id: str, architecture: str = "") -> Recipe:
         source=f"{SITE}/{page_id}",
         checked=str(meta.get("date_updated") or meta.get("date_added") or ""),
         image=image,
-        expert_parallel=any(s.endswith(_EXPERT_PARALLEL_STRATEGIES) for s in strategies),
+        expert_parallel=rendered_ep or any(s.endswith(_EXPERT_PARALLEL_STRATEGIES) for s in strategies),
         tool_call_parser=tool,
         reasoning_parser=reasoning,
         speculative=spec,
         extra_args=_keep(_strs(model.get("base_args"), "model.base_args")) + feature_args
                    + _keep(_strs(variant.get("extra_args"), "variant extra_args")),
         extra_env=tuple(env.items()),
-        layouts=MappingProxyType(_layouts(doc, variant_key)),
+        layouts=MappingProxyType(layouts),
         gpu_args=MappingProxyType(gpu_args),
         gpu_env=MappingProxyType(gpu_env),
         unsupported_gpus=tuple(sorted(gpu_name(HARDWARE_GPU[h]) for h, s in hardware.items()
@@ -672,7 +717,32 @@ def multi_node_for(recipe: Recipe | None, model_id: str, gpu: str,
     return None, f"the recipe documents {', '.join(strategies)}, but has no multi-node rendering for {gpu}{on}"
 
 
-_HW_CACHE: dict[str, tuple[str, ...]] = {}
+_HW_CACHE: dict[str, dict] = {}
+
+
+def _hw_doc(model_id: str, hw: str) -> dict:
+    """The site's resolved command for `hw` (/<model>/hw/<hw>.json), read once;
+    {} when it has none or cannot be reached."""
+    url = f"{SITE}/{model_id}/hw/{hw}.json"
+    if url not in _HW_CACHE:
+        try:
+            _HW_CACHE[url] = _fetch(url) or {}
+        except RecipeUnavailable:
+            _HW_CACHE[url] = {}
+    return _HW_CACHE[url]
+
+
+def _renderings(doc: dict, model_id: str) -> dict[str, dict]:
+    """The resolved command for every EC2 GPU type the site renders the model
+    on, besides the recommended one (which the recipe document holds), read
+    in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    rc = doc.get("recommended_command") or {}
+    hws = [h for h in (rc.get("by_hardware") or {}) if h in HARDWARE_GPU and h != rc.get("hardware")]
+    if not hws:
+        return {}
+    with ThreadPoolExecutor(max_workers=len(hws)) as pool:
+        return dict(zip(hws, pool.map(lambda h: _hw_doc(model_id, h), hws)))
 
 
 def multi_node_gpus(recipe: Recipe, model_id: str) -> list[str]:
@@ -687,14 +757,7 @@ def multi_node_gpus(recipe: Recipe, model_id: str) -> list[str]:
         if hw == default:
             strategies = tuple(getattr(recipe, "multi_node_strategies", ()) or ())
         else:
-            url = f"{SITE}/{model_id}/hw/{hw}.json"
-            if url not in _HW_CACHE:
-                try:
-                    doc = _fetch(url) or {}
-                except RecipeUnavailable:
-                    doc = {}
-                _HW_CACHE[url] = tuple(str(k) for k in (doc.get("alternatives") or {}))
-            strategies = _HW_CACHE[url]
+            strategies = tuple(str(k) for k in (_hw_doc(model_id, hw).get("alternatives") or {}))
         if any(s in strategies for s in _MN_STRATEGIES):
             out.append(HARDWARE_GPU[hw])
     return sorted(out)

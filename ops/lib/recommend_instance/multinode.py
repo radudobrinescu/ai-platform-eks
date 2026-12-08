@@ -411,6 +411,8 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     if inst.needs_capacity_block:
         warn.append(f"{inst.name} usually comes through a Capacity Block: ./platformctl capacity {inst.name} "
                     f"--count {opt.nodes}")
+    if getattr(args, "quota_note", ""):
+        warn.append(args.quota_note)
     note = recipe_layout_note(model, opt, args)
     if note:
         warn.append(note[0].upper() + note[1:]

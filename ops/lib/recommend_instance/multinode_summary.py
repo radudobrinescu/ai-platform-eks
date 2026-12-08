@@ -81,6 +81,7 @@ def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, p
                    f"holds the model for less.")
     if inst.needs_capacity_block:
         out.append(f"{inst.name} needs a Capacity Block: ./platformctl capacity {inst.name} --count {opt.nodes}.")
+    out.append(getattr(args, "quota_note", ""))
     out.append(recipe_layout_note(model, opt, args))
     out.append(getattr(args, "gpu_note", ""))
     if "⚠" in price_src:

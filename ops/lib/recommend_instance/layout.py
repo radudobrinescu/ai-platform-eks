@@ -80,10 +80,18 @@ def _int(value: str | None) -> int | None:
 
 def recipe_layout(recipe, opt, tp_pin: int | None = None) -> Layout | None:
     """The recipe's layout for the option's GPU type, when it fills the
-    option's GPUs on one node (no pipeline stages) and agrees with --tp."""
+    option's GPUs on one node (no pipeline stages), agrees with --tp, and its
+    engines hold the model in the GPU memory (each data-parallel engine holds
+    its own copy, but for the routed experts under expert parallelism)."""
     if recipe is None or getattr(opt, "pp_degree", 1) > 1:
         return None
-    return layout_for(recipe, opt.instance.gpu, opt.total_gpus, tp_pin)
+    lay = layout_for(recipe, opt.instance.gpu, opt.total_gpus, tp_pin)
+    vram = getattr(opt, "vram", None)
+    if lay is None or vram is None:
+        return lay
+    ep = bool(getattr(recipe, "expert_parallel", False)) and lay.gpus > 1
+    need = per_gpu_need_gb(vram.total_gb, vram.weights_gb, vram.model, Deployed(tp=lay.tp, dp=lay.dp), ep)
+    return lay if need <= opt.instance.vram_gb * (1 - getattr(opt, "safety_margin", 0.10)) else None
 
 
 def deployed_layout(opt, recipe=None, tp_pin: int | None = None, user_args: list[str] | tuple[str, ...] = (),

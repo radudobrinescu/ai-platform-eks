@@ -246,6 +246,7 @@ def warnings(model, vram, best: Option, o: Option, args, price_src: str, kind: s
     if not o.in_cluster:
         out.append(f"{inst.name} cannot be launched by this cluster (the gpu-inference NodePool requires "
                    f"{nodepool_refusal(inst, 'gpu-inference')}): the pod would stay Pending.")
+    out.append(getattr(args, "quota_note", ""))
     if "⚠" in price_src:
         out.append(f"Prices are the static {CATALOG_PRICING_REGION} list, not {args.region}'s: "
                    f"--refresh-prices with AWS credentials.")
@@ -315,8 +316,10 @@ def recipe_warnings(model, o: Option, args) -> list[str]:
         return [lookup_note(model.model_id)]
     out = [getattr(args, "gpu_note", "")]
     if recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", ""):
-        out.append(f"{sp.recipe_words(recipe, model.model_id)} has no documented layout for "
-                   f"{o.total_gpus}× {o.instance.gpu}: {o.layout.label} is untested for this model.")
+        documented = ", ".join(f"{lay.gpus}× {gpu.split()[0]} {lay.label}" for gpu, lay in recipe.layouts.items())
+        out.append(f"{sp.recipe_words(recipe, model.model_id)} has no documented layout for {o.total_gpus}× {o.instance.gpu} "
+                   f"(it documents {documented}): {o.layout.label} is the recommender's own, untested by the "
+                   f"recipe. The table marks the types that follow it.")
     return out
 
 
@@ -390,19 +393,17 @@ def multinode_alternative(model, vram, pick: Option, args, prices, opts: list[Op
     easy-to-get single node in `opts` (otherwise that node is the better
     fallback). And at the speed floor for the users asked."""
     from . import multinode
-    from .recipes import documented_gpus, gpu_name
+    from .recipes import restrict_to_documented
     if (getattr(args, "tier", "auto") not in ("auto", "vllm") or getattr(args, "min_replicas", None) is not None
             or getattr(args, "tp", None) is not None):
         return None
     groups = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin)
-    # As the automatic multi-node path: a recipe's documented GPU types only,
-    # never one it marks unsupported, and the recipe's own multi-node layout
-    # when some group runs it (multinode.prefer_recipe_layout).
+    # As the automatic multi-node path: the recipe's GPU types where the
+    # model needs them (recipes.restrict_to_documented), never one it marks
+    # unsupported, and the recipe's own multi-node layout when some group runs
+    # it (multinode.prefer_recipe_layout).
     recipe = recipe_for(model.architecture or "", model.model_id)
-    documented = documented_gpus(recipe)
-    unsupported = set(getattr(recipe, "unsupported_gpus", ()) or ())
-    groups = [g for g in groups if not (documented and gpu_name(g.instance.gpu) not in documented)
-              and gpu_name(g.instance.gpu) not in unsupported]
+    groups, _names, _note = restrict_to_documented(recipe, groups, lambda g: g.instance.gpu)
     groups, _ = multinode.prefer_recipe_layout(model, groups)
     hard = _hard_to_get(pick)
     easy_single = min((o.price_usd_h for o in opts if not _hard_to_get(o)), default=math.inf)
@@ -436,7 +437,7 @@ def multinode_entry(model, g, args) -> tuple[float, bool, tuple[str, ...], str]:
 
 
 def _row_note(o: Option, over: bool, args) -> str:
-    notes = []
+    notes = ["recipe layout"] if o.layout.recipe_layout is not None else []
     if o.over_price_ceiling:
         notes.append("over --max-price")
     if o.quant_warning:

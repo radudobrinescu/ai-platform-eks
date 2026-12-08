@@ -57,8 +57,12 @@ Examples:
   # Budget-conscious: cap at $5/hr per instance
   ./platformctl new-model Qwen/Qwen2.5-32B-Instruct --quant int4 --max-price 5
 
-  # Recommend AND deploy: write the YAML, commit, and push (ArgoCD picks it up)
+  # Recommend AND deploy: write the YAML, commit, and push (ArgoCD picks it up),
+  # then follow it until it answers a test request (--no-wait: return at once)
   ./platformctl new-model Qwen/Qwen2.5-3B-Instruct --deploy
+
+  # Follow a deployed model again: where it is, or why it is stuck
+  ./platformctl new-model --status qwen2-5-3b-instruct
 
   # Choose the serving tier. Default auto: VLLMEndpoint. llm-d adds
   # KV/prefix/load-aware routing and autoscaling (scale to zero with

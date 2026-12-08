@@ -221,14 +221,18 @@ def recipe_for(architecture: str, model_id: str = "") -> Recipe | None:
 
 
 def layout_for(recipe: Recipe, gpu: str, total_gpus: int, tp_pin: int | None = None) -> Layout | None:
-    """The recipe's layout for `gpu`, when it fills exactly `total_gpus` and
-    agrees with an explicit --tp (an explicit flag wins over the recipe)."""
+    """The recipe's layout for `gpu` on `total_gpus` of them, when it agrees
+    with an explicit --tp (an explicit flag wins over the recipe). The
+    recipe's engine (TP x DP) fills the node with as many data-parallel copies
+    as fit exactly: the site renders TP2 for a 70B model on H100, and EC2 sells
+    H100s by 8 (TP2 x DP4)."""
+    from dataclasses import replace
     layout = recipe.layouts.get(gpu)
-    if layout is None or layout.tp * layout.dp != total_gpus:
+    if layout is None or total_gpus % layout.gpus:
         return None
     if tp_pin is not None and layout.tp != tp_pin:
         return None
-    return layout
+    return layout if layout.gpus == total_gpus else replace(layout, dp=layout.dp * (total_gpus // layout.gpus))
 
 
 def gpu_name(catalog_gpu: str) -> str:
@@ -243,11 +247,16 @@ def documented_gpus(recipe: "Recipe | None") -> tuple[str, ...]:
 
 
 def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, tuple[str, ...], str]:
-    """(options on the recipe's GPU types, those types for the manifest, a note).
+    """(options, the recipe's GPU types for the manifest's gpuNames, a note).
 
-    A recipe that documents GPU types keeps the recommendation, and Karpenter,
-    on them. When none of them fits or is offered, every fitting type stays,
-    the manifest sets no gpuNames, and the note says so."""
+    Never a GPU type the recipe marks unsupported (unless every one that fits
+    is). A model that needs the recipe's own vLLM image (a model-day build
+    the platform's release cannot load) runs only on the GPU types its recipe
+    documents: its kernels were built and tested for them. Any other model
+    keeps every type that fits, cheapest first: the recipe's layout applies
+    where the pick's GPU type has one, and the output says when it has none.
+    When no documented type fits or is offered, every fitting type stays and
+    the note says so."""
     if recipe is not None and recipe.unsupported_gpus and options:
         supported = [o for o in options if gpu_name(gpu_of(o)) not in recipe.unsupported_gpus]
         if not supported:
@@ -257,6 +266,8 @@ def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tu
     names = documented_gpus(recipe)
     if not names or not options:
         return options, (), ""
+    if not recipe.image:
+        return options, names, ""
     kept = [o for o in options if gpu_name(gpu_of(o)) in names]
     if kept:
         return kept, names, ""
