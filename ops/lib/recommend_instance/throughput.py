@@ -77,17 +77,21 @@ DECODE_KERNEL_EFFICIENCY = 0.70
 # measured, which is the band new-model states (SPEED_UNCERTAINTY).
 # (Earlier fits used Ergo alone, CPU-starved and sharing its GPUs.)
 #   TP all-reduce per layer, NVLink, by GPU generation: Ampere 0.13 ms
-#   (gemma-3-12b TP4 on A100, as before), Hopper 0.06 ms (the Llama), Blackwell
-#   0.08 ms (Ergo on B300, which also carries its expert-parallel exchange:
-#   DeepGEMM MegaMoE fuses dispatch and combine into the MoE kernel).
+#   (gemma-3-12b TP4 on A100, as before), Hopper 0.06 ms (the Llama).
+#   Blackwell: the one measurement is Ergo on B300 with expert parallelism,
+#   0.08 ms per layer for both exchanges (DeepGEMM MegaMoE fuses dispatch and
+#   combine into the MoE kernel). Its all-reduce is taken as Hopper's (NVLink 5
+#   is no slower than NVLink 4; not measured on a dense model) and the rest,
+#   0.02 ms, as its expert-parallel exchange. Until 2026-12-09 the whole 0.08
+#   ms went on every Blackwell TP layer, and a dense model on 8 x B300 came out
+#   slower than on 8 x H200.
 #   PCIe: 0.20 ms (an estimate).
 TP_LAYER_LATENCY_S = {True: 0.13e-3, False: 0.20e-3}       # by has_nvlink (other GPU generations)
-TP_LAYER_LATENCY_BY_ARCH = {"Ampere": 0.13e-3, "Hopper": 0.06e-3, "Blackwell": 0.08e-3}   # NVLink
+TP_LAYER_LATENCY_BY_ARCH = {"Ampere": 0.13e-3, "Hopper": 0.06e-3, "Blackwell": 0.06e-3}   # NVLink
 # Expert parallelism's all-gather + reduce-scatter per MoE layer: Hopper 0.21
-# ms (Ergo on H200, allgather_reducescatter); on Blackwell it is in the TP
-# figure above.
+# ms (Ergo on H200, allgather_reducescatter); Blackwell 0.02 ms (above).
 EP_LAYER_LATENCY_S = 0.21e-3
-EP_LAYER_LATENCY_BY_ARCH = {"Hopper": 0.21e-3, "Blackwell": 0.0}
+EP_LAYER_LATENCY_BY_ARCH = {"Hopper": 0.21e-3, "Blackwell": 0.02e-3}
 # Tensor parallel across nodes (a recipe's multi_node_tp/tep): every layer's
 # all-reduces cross EFA instead of NVLink. Not measured on this platform: an
 # assumption from NCCL's small-message all-reduce latency over EFA (tens of
@@ -100,6 +104,14 @@ INTER_NODE_EP_LAYER_LATENCY_S = 0.40e-3
 # Per step, not per layer: per layer generalised worse to the model left out
 # (Qwen3-30B-A3B's 48 layers would have cost more than its whole step).
 MOE_STEP_OVERHEAD_S = 3.75e-3
+# No engine step is faster than this, whatever the weights: kernel launches
+# and their gaps, sampling and scheduling. Published batch-1 decode with vLLM:
+# Qwen2.5-0.5B on one A100 3.2 ms per token (311.6 tok/s, vLLM 0.6.3; Qwen's
+# speed benchmark); Llama-3.2-1B on one H100 about 2.5x slower than a
+# megakernel that runs it in under 1 ms (Hazy Research, 2025-05). The
+# bandwidth alone gave a 0.5B model 0.45 ms on an H100 (2,200 tok/s). 2 ms is
+# under both, for newer vLLM.
+MIN_STEP_S = 2.0e-3
 # Expert weights stream at 1.40 of the dense kernels' efficiency, with or
 # without expert parallelism (the fit's upper bound: the dense figure is a
 # conservative floor for MXFP4 and BF16 expert GEMMs).
@@ -159,6 +171,11 @@ class StepProfile:
     # tokens a step then yields on average (1 + those accepted).
     spec_tokens:       int = 0
     spec_yield:        float = 1.0
+    # The draft model's own work per step: its weights read once per draft
+    # pass (with_speculative); and the engine's time to read one byte of BF16
+    # weights, which a draft model's are.
+    draft_s:           float = 0.0
+    bf16_s_per_byte:   float = 0.0
 
 
 def _bytes_per_param(model: ModelSpec, weight_q: str) -> float:
@@ -232,6 +249,7 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
                    if input_tokens and output_tokens else 0.0),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        bf16_s_per_byte=1.0 / (bw * DECODE_KERNEL_EFFICIENCY_BY_DTYPE["bf16"]) if bw else 0.0,
     )
 
 
@@ -250,14 +268,26 @@ def step_time(p: StepProfile, seqs: int, tokens: int = 1) -> float:
     b_eff = max(1.0, min(n, MOE_EFFECTIVE_BATCH_SCALE * math.sqrt(n))) * max(1, tokens)
     touched = (1.0 - (1.0 - p.active_ratio) ** b_eff) if p.experts_s else 0.0
     memory = p.weights_s + p.experts_s * touched + n * p.kv_s_per_seq
-    return max(memory, t * p.compute_s_per_seq) + p.comm_s
+    drafting = p.draft_s if tokens > 1 else 0.0
+    return max(MIN_STEP_S, max(memory, t * p.compute_s_per_seq) + p.comm_s + drafting)
 
 
-def with_speculative(p: StepProfile, drafted: int, accepted: float) -> StepProfile:
+def with_speculative(p: StepProfile, drafted: int, accepted: float, draft_bytes: float = 0.0,
+                     passes: int | None = None) -> StepProfile:
     """The step profile of a model served with speculative decoding: each step
-    checks `drafted` tokens per sequence and yields 1 + `accepted`."""
+    checks `drafted` tokens per sequence and yields 1 + `accepted`. The draft
+    model (`draft_bytes` of weights; 0: none, or inside the checkpoint) runs
+    `passes` times per step first, reading its weights each time: once per
+    drafted token for a draft that proposes one token per pass (EAGLE, a small
+    model), once for one that proposes them all in one
+    (speculative.draft_passes). gpt-oss-120b + Eagle3 on one H100: 7 passes
+    over its 1.5 GiB draft are ~5 ms of a ~15 ms step; without them the step
+    gave a 1.3x gain for one user, with them 0.9x, measured 1.0x."""
     from dataclasses import replace
-    return replace(p, spec_tokens=max(0, drafted), spec_yield=1.0 + max(0.0, min(accepted, drafted)))
+    drafted = max(0, drafted)
+    n = drafted if passes is None else max(0, passes)
+    return replace(p, spec_tokens=drafted, spec_yield=1.0 + max(0.0, min(accepted, drafted)),
+                   draft_s=n * max(0.0, draft_bytes) * p.bf16_s_per_byte)
 
 
 def single_stream_decode_tok_s(
@@ -305,9 +335,14 @@ def per_user_tok_s(single_stream: float, concurrency: int, step: StepProfile | N
     running = min(per_engine, step.max_seqs)
     speed = step.pp_factor * step.spec_yield / step_time(step, running, 1 + step.spec_tokens)
     if step.prefill_s and step.output_tokens:
-        # Prompts take their share of the engine: each request's prefill
-        # pauses every running sequence for its duration.
-        turn = step.output_tokens / speed + step.prefill_s
-        busy = min(0.95, per_engine * step.prefill_s / turn)
-        speed *= 1.0 - busy
+        # Prompts take their share of the engine: while one answer streams,
+        # each of the engine's other users sends a prompt once, and its
+        # prefill pauses the running answers. (A user's own prompt comes
+        # before its answer starts: the time to the first token, not the
+        # speed.) Ergo + DSpark on 8 x H200 with 8.6k-token prompts measured
+        # 35 / 11 tok/s each at 16 / 64 users; this gives 36 / 11 (until
+        # 2026-12-09 the pauses of all users were set against one answer
+        # without them: 4 / 1).
+        answer = step.output_tokens / speed
+        speed *= answer / (answer + (per_engine - 1) * step.prefill_s)
     return speed * running / per_engine           # the queued ones get a share of the time

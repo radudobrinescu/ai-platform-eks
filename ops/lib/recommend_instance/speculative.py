@@ -16,8 +16,9 @@ The gain shrinks as the batch fills the GPUs, and can turn into a loss
 64). So it is used where the step model expects a gain at the users asked for
 (pays), unless --speculative says otherwise; the draft's weights count in the
 GPU memory. The speed comes from the model's own step
-(throughput.with_speculative): each step checks the drafted tokens, which
-costs experts and compute, and yields 1 + the tokens accepted. Only the
+(throughput.with_speculative): each step runs the draft (its weights read
+once per draft pass, draft_passes) and checks the drafted tokens, which costs
+experts and compute, and yields 1 + the tokens accepted. Only the
 acceptance is the draft's own: measured (ACCEPTED_MEASURED, or a recipe's
 value), else ACCEPTED_DEFAULT.
 """
@@ -82,6 +83,20 @@ def draft_model(args: tuple[str, ...]) -> str:
     for a method without one (MTP: the model's own extra layers, already in its
     checkpoint and its sizing)."""
     return json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("model", "")
+
+
+# Methods whose draft proposes all its tokens in one forward pass. DSpark's
+# draft predicts a block of tokens at once (Amazon-FMR/Ergo-dspark,
+# rasyosef/Llama-3.2-1B-Instruct-DSpark: "block size 8"); EAGLE, EAGLE-3, MTP
+# and a small draft model propose one token per pass.
+BLOCK_DRAFT_METHODS = frozenset({"dspark"})
+
+
+def draft_passes(args: tuple[str, ...]) -> int:
+    """Forward passes the draft runs per step: one per drafted token, or one
+    for a block drafter (BLOCK_DRAFT_METHODS)."""
+    method = json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("method", "")
+    return 1 if method in BLOCK_DRAFT_METHODS else drafted_tokens(args)
 
 
 def checked(args: tuple[str, ...]) -> tuple[str, ...]:

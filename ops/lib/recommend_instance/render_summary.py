@@ -23,7 +23,7 @@ from .render import (COLD_START_MAX_S, _deploy_command, _disagg_role_layouts, _d
                      _expand_extra_args, _no_price_flag, build_endpoint_yaml, cold_start_seconds,
                      disagg_maxima, int4_alternative, llmd_replica_range, pick_tier, resolve_kind,
                      table_options)
-from .scaling import MIN_USABLE_TOK_S, ScalingRecommendation, users_at_once
+from .scaling import MIN_USABLE_TOK_S, ScalingRecommendation
 from .throughput import per_user_tok_s
 from .ux import _palette, _should_use_colour
 
@@ -164,28 +164,25 @@ def fleet_speed(o: Option, args, kind: str, scaling) -> float:
     return _speed(o, load)
 
 
-def speed_text(o: Option, vram, args, kind: str, scaling) -> str:
-    u = users_at_once(o, vram, args.safety_margin, _floor(args))
+def speed_text(o: Option, args, kind: str, scaling) -> str:
+    """The speed for one user, and at the load asked for (--users). No most
+    users a replica serves: that depends on the prompts and contexts a
+    deployment sees, so it is measured, not promised."""
     if scaling and args.target_users:
         n, what = serving_replicas(kind, args, scaling)
-        load = math.ceil(args.target_users / n)
-        over = f"; past {u.users:,} concurrent per replica the rest queue" if u.at_cap and load > u.users else ""
-        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users over {n} {what}{over}"
-        return users_words(u, _floor(args), [fleet], capacity=False)
-    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if 1 < args.users != u.users else []
-    return users_words(u, _floor(args), asked)
+        spread = f" over {n} {what}" if n > 1 else ""
+        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users{spread}"
+        return users_words(_speed(o, 1), _floor(args), [fleet])
+    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if args.users > 1 else []
+    return users_words(_speed(o, 1), _floor(args), asked)
 
 
-def users_words(u, floor: float, extra: list[str], capacity: bool = True) -> str:
-    """"~89 tok/s for one user · ~24 tok/s each at 64 concurrent users (max;
-    more queue) (estimated, ±35%)": one user, `extra`, then (with `capacity`)
-    the most concurrent users."""
-    parts = [f"~{u.one_user:.0f} tok/s for one user", *extra]
-    if capacity and u.at_cap and u.users > 1:
-        parts.append(f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (max; more queue)")
-    elif capacity and u.users > 1:
-        parts.append(f"{floor:.0f} tok/s or more each for up to {u.users:,} concurrent users")
-    elif capacity and u.one_user < floor:
+def users_words(one_user: float, floor: float, extra: list[str]) -> str:
+    """"~89 tok/s for one user · ~31 tok/s each at 64 concurrent users
+    (estimated, ±35%)": one user, then `extra` (the load asked for); for one
+    user alone, whether it is under a usable speed."""
+    parts = [f"~{one_user:.0f} tok/s for one user", *extra]
+    if not extra and one_user < floor:
         parts.append(f"below a usable {floor:.0f} tok/s")
     return " · ".join(parts) + f" ({sp.band()})"
 
@@ -202,7 +199,7 @@ def context_text(model, vram, o: Option, args) -> str:
 def serving_text(kind: str, model, o: Option, args, scaling, shared: bool) -> str:
     low, high = replicas_of(kind, args, scaling)
     if kind == "LLMDEndpoint":
-        tier = (f"llm-d, scales to zero, up to {high} replicas" if low == 0
+        tier = (f"llm-d, scales to zero, up to {high} replica{'s' if high > 1 else ''}" if low == 0
                 else f"llm-d, {low}–{high} replicas (autoscaled)")
     elif kind == "LLMDDisaggEndpoint":
         prefill, decode = disagg_maxima(args, scaling)
@@ -223,7 +220,10 @@ def serving_text(kind: str, model, o: Option, args, scaling, shared: bool) -> st
         parts.append(f"pinned to {args.instance_type}")
     recipe = recipe_for(model.architecture or "", model.model_id)
     if recipe is not None:
-        parts.append(sp.recipe_words(recipe, model.model_id))
+        words = sp.recipe_words(recipe, model.model_id)
+        if recipe.layouts and o.layout.recipe_layout is None and sp.follows_documented_engine(recipe, o.layout):
+            words += f", documented for {sp.documented_gpus(recipe)}"   # not for this GPU type
+        parts.append(words)
     if getattr(args, "speculative_on", False):
         parts.append(sp.speculative_words(recipe))
     return " · ".join(parts)
@@ -306,7 +306,9 @@ def routing_shortfall(o: Option, args, kind: str, scaling) -> str:
     speed = fleet_speed(o, args, kind, scaling)
     if floor <= 0 or speed >= floor or scaling[0].slo_unmet:
         return ""
-    return (f"{n} {what} assume llm-d's routing saves replicas: at {n} the estimate is ~{speed:.0f} tok/s each, "
+    what = what.removesuffix("s") if n == 1 else what
+    return (f"{n} {what} assume{'s' if n == 1 else ''} llm-d's routing saves replicas: at {n} the estimate is "
+            f"~{speed:.0f} tok/s each, "
             f"under {floor:.0f}; {scaling[0].replicas} would hold it without that saving.")
 
 
@@ -332,7 +334,8 @@ def recipe_warnings(model, o: Option, args) -> list[str]:
         from .vllm_recipes import lookup_note
         return [lookup_note(model.model_id)]
     out = [getattr(args, "gpu_note", "")]
-    if recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", ""):
+    if (recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", "")
+            and not sp.follows_documented_engine(recipe, o.layout)):
         documented = ", ".join(f"{lay.gpus}× {gpu.split()[0]} {lay.label}" for gpu, lay in recipe.layouts.items())
         out.append(f"{sp.recipe_words(recipe, model.model_id)} has no documented layout for {o.total_gpus}× {o.instance.gpu} "
                    f"(it documents {documented}): {o.layout.label} is the recommender's own, untested by the "
@@ -555,7 +558,7 @@ def short_speed(o: Option, vram, args, kind: str, fleet) -> str:
         return f"~{fleet_speed(o, args, kind, fleet):.0f} tok/s each at {args.target_users:,} users"
     if args.users > 1:
         return f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} users"
-    return f"~{users_at_once(o, vram, args.safety_margin, _floor(args)).one_user:.0f} tok/s for one user"
+    return f"~{_speed(o, 1):.0f} tok/s for one user"
 
 
 def short_cost(o: Option, kind: str, args, fleet) -> str:
@@ -593,7 +596,7 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     pick = [pick_line(o, kind, args, fleet, price_src, C)]
     if replicas_of(kind, args, fleet)[1] > 1:
         pick += sp.detail("Cost", cost_text(o, kind, args, fleet, price_src), C)
-    pick += sp.detail("Speed", speed_text(o, vram, args, kind, fleet), C)
+    pick += sp.detail("Speed", speed_text(o, args, kind, fleet), C)
     pick += sp.detail("Context", context_text(model, vram, o, args), C)
     pick += sp.detail("Serving", serving_text(kind, model, o, args, fleet, shared), C)
     pick += sp.detail("Weights", weights_text(vram, o, args, kind, shared, model), C)

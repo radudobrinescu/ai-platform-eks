@@ -17,10 +17,11 @@ tables, recipe details and the manifest follow in their own sections
 
 from __future__ import annotations
 
+import math
 import textwrap
 
 from .context import AUTO_MAX_MODEL_LEN, kv_capacity_tokens
-from .scaling import MIN_USABLE_TOK_S, users_at_once
+from .scaling import MIN_USABLE_TOK_S
 from .throughput import per_user_tok_s
 
 WIDTH = 100
@@ -86,16 +87,6 @@ def context_text(model, vram, opt, args) -> str:
             f"sets the exact value at start ({sized}). More: a larger node, or --kv-quant fp8")
 
 
-def users_text(opt, vram, args, floor: float) -> str:
-    """How many users one replica runs at once, and at what speed each."""
-    u = users_at_once(opt, vram, args.safety_margin, floor)
-    if u.at_cap:
-        return f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (max; more queue)"
-    if u.users == 1 and u.one_user < floor:
-        return f"~{u.one_user:.0f} tok/s for one user, under {floor:.0f} tok/s"
-    return f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (the most at {floor:.0f} tok/s or more each)"
-
-
 def _band() -> str:
     from .throughput import SPEED_UNCERTAINTY
     return f"estimated, ±{SPEED_UNCERTAINTY:.0%}"
@@ -105,7 +96,6 @@ def decision_lines(model, vram, best, args, scaling, C, *, warnings: list[str]) 
     """The pick, the five rows and the warnings, for the Recommendation section."""
     fleet = scaling[0] if scaling and args.target_users is not None else None
     opt = fleet.option if fleet else best
-    floor = getattr(args, "speed_floor", 0.0) or 0.0
     pinned = " (pinned with --instance-type)" if getattr(args, "instance_type", None) else ""
     if fleet:
         tone, mark = (C.YELLOW, "⚠") if fleet.slo_unmet else (C.GREEN, "✓")
@@ -123,15 +113,15 @@ def decision_lines(model, vram, best, args, scaling, C, *, warnings: list[str]) 
                   else f"at least {MIN_USABLE_TOK_S:.0f}, a usable speed")
         out += _row("Speed", f"~{fleet.estimated_tok_s_per_user:.0f} tok/s per user with {fleet.target_users:,} "
                              f"users ({target}; {_band()})", C)
-        out += _row("Users", f"{fleet.target_users:,} asked · {fleet.replicas} × {fleet.effective_capacity} = "
-                             f"{fleet.replicas * fleet.effective_capacity:,} at that speed", C)
+        if fleet.replicas > 1:
+            out += _row("Users", f"{fleet.target_users:,} asked · ~{math.ceil(fleet.target_users / fleet.replicas):,} "
+                                 f"per replica", C)
     else:
         out += _row("Cost", f"${opt.price_usd_h:,.2f}/hr · ~${opt.price_usd_h * 730:,.0f}/month", C)
         users = max(1, args.users)
         speed = per_user_tok_s(opt.single_stream_tok_s, users, opt.step)
         who = "for one user" if users == 1 else f"per user with {users:,} users"
         out += _row("Speed", f"~{speed:.0f} tok/s {who} ({_band()})", C)
-        out += _row("Users", f"{users:,} asked · {users_text(opt, vram, args, floor or MIN_USABLE_TOK_S)}", C)
     out += _row("Context", context_text(model, vram, opt, args), C)
     out += _row("GPUs", gpus_text(opt, vram.total_gb), C)
     if warnings:

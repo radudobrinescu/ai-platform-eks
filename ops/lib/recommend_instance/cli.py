@@ -373,15 +373,22 @@ def _with_speculative(opts, recipe, args):
     from dataclasses import replace
     from .throughput import per_user_tok_s, with_speculative
     drafted, acc = speculative.drafted_tokens(recipe.speculative), speculative.accepted(recipe)
+    passes = speculative.draft_passes(recipe.speculative)
+    draft_bytes = getattr(args, "draft_gib", 0.0) * 2**30
     mode = getattr(args, "speculative", "auto")
     out = []
     for o in opts:
         if o.step is None:
             out.append(o)
             continue
-        step = with_speculative(o.step, drafted, acc)
+        step = with_speculative(o.step, drafted, acc, draft_bytes=draft_bytes, passes=passes)
         speed = per_user_tok_s(o.single_stream_tok_s, max(1, args.users), step)
-        if speculative.pays(mode, speed, o.per_user_tok_s_at_users):
+        # Decided on decoding, which is what the draft changes: other users'
+        # prompts pause the answers as long with it as without, so they make
+        # the gain look smaller but never turn it into a loss.
+        decode = [per_user_tok_s(o.single_stream_tok_s, max(1, args.users), replace(s, prefill_s=0.0))
+                  for s in (step, o.step)]
+        if speculative.pays(mode, *decode):
             out.append(replace(o, step=step, per_user_tok_s_at_users=speed, speculative=True))
         else:
             out.append(o)
@@ -403,6 +410,7 @@ def _speculative_decision(recipe, vram, args):
     memory estimate with the draft's weights when it is used."""
     mode = getattr(args, "speculative", "auto")
     args.speculative_on = speculative.enabled(recipe, mode)
+    args.draft_gib = 0.0
     args.speculative_note = speculative.note(mode, args.users, args.speculative_on, recipe) \
         if recipe is not None and recipe.speculative else ""
     if not args.speculative_on:
@@ -415,6 +423,7 @@ def _speculative_decision(recipe, vram, args):
         except Exception:   # unreachable or unknown: said, not guessed
             args.speculative_note += " The draft's size could not be read: it is not in the GPU memory."
             draft_gib = 0.0
+    args.draft_gib = draft_gib
     return speculative.with_draft(vram, draft_gib)
 
 

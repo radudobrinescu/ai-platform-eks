@@ -64,10 +64,15 @@ def window_text(tokens: int) -> str:
     return f"{tokens:,}"
 
 
+# The memory these GPUs are sold with, where it differs from what EC2 reports
+# (catalog.Instance.vram_gb): shown, not computed with.
+MARKETED_GB = {"A10G": 24, "L4": 24, "L40S": 48}
+
+
 def gpu_label(inst) -> str:
     """"H200 141 GB", "L40S 48 GB": the catalog's name with the memory per GPU."""
     name = re.sub(r"(\d+)GB$", r"\1 GB", inst.gpu)
-    return name if name.endswith(" GB") else f"{name} {inst.vram_gb} GB"
+    return name if name.endswith(" GB") else f"{name} {MARKETED_GB.get(inst.gpu, inst.vram_gb)} GB"
 
 
 def gpus_text(inst, count: int) -> str:
@@ -267,6 +272,19 @@ def ending(summary: str, command: str, args, C: type, manifest: tuple[str, str] 
 def recipe_words(recipe, model_id: str) -> str:
     """"Ergo's recipe": the recipe a model is served with, in words."""
     return f"{model_id.split('/')[-1]}'s recipe" if recipe is not None else ""
+
+
+def documented_gpus(recipe) -> str:
+    """"H200, H100, B200 and B300": the GPU types a recipe documents layouts for."""
+    names = list(dict.fromkeys(re.sub(r"\s+\d+GB$", "", gpu) for gpu in recipe.layouts))
+    return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def follows_documented_engine(recipe, lay) -> bool:
+    """On a GPU type the recipe does not document, the deployed layout
+    (layout.Deployed) still runs an engine it documents for another (1 GPU,
+    TP8, ...): only the GPU type is new to the recipe."""
+    return lay.pp == 1 and any(doc.tp == lay.tp for doc in recipe.layouts.values())
 
 
 def speculative_words(recipe) -> str:

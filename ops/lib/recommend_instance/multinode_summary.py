@@ -14,7 +14,7 @@ from .model import ModelSpec
 from .multinode import (LARGE_CHECKPOINT_GIB, MultiNodeOption, build_yaml, deployed, group_step, label,
                         recipe_layout_note)
 from .recipes import recipe_for
-from .scaling import MIN_USABLE_TOK_S, users_for
+from .scaling import MIN_USABLE_TOK_S
 from .throughput import per_user_tok_s
 from .vram import VramEstimate
 
@@ -33,13 +33,9 @@ def held_tokens(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args
 def speed_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:
     from .render_summary import users_words
     step = group_step(opt, model, args)
-    context = getattr(args, "avg_context", None) or min(1024, args.seq)
-    by_memory = max(1, held_tokens(model, vram, opt, args) // max(1, context))
-    u = users_for(lambda n: per_user_tok_s(0.0, n, step), min(deployed(opt, model, args).max_concurrent, by_memory),
-                  _floor(args))
     asked = [f"~{per_user_tok_s(0.0, args.users, step):.0f} tok/s each at {args.users:,} users"] \
-        if 1 < args.users != u.users else []
-    return users_words(u, _floor(args), asked)
+        if args.users > 1 else []
+    return users_words(per_user_tok_s(0.0, 1, step), _floor(args), asked)
 
 
 def context_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:

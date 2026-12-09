@@ -160,7 +160,10 @@ class TestEverywhere:
         p = th.step_profile(INSTANCE[name], ergo(), "mxfp4", kv, tp=tp, dp=dp, context=1024, expert_parallel=True,
                             input_tokens=768, output_tokens=256)
         if o["speculative"]:
-            p = th.with_speculative(p, 8, speculative.accepted(_ergo_recipe()))
+            # the DSpark draft (6.5 GB, conftest) runs one pass per step
+            r = _ergo_recipe()
+            p = th.with_speculative(p, 8, speculative.accepted(r), draft_bytes=6_500_000_000,
+                                    passes=speculative.draft_passes(r.speculative))
         assert o["per_user_tok_s_at_users"] == pytest.approx(th.per_user_tok_s(0, 1, p), abs=0.1)
 
 
@@ -175,9 +178,12 @@ class TestUsersAtOnce:
         (applied,) = apply_deployed_layouts([o], _ergo_recipe(), ergo(), "mxfp4", "fp16", 1, vram=vram)
         assert _max_concurrency_for_option(applied, vram, 0.1) <= 64
 
-    def test_the_summary_says_the_most_it_runs_at_once(self, new_model):
-        out = new_model([], ergo())
-        assert re.search(r"at 64 concurrent users \(max; more queue\)", " ".join(w for w in out.split() if w != "│"))
+    def test_the_summary_names_no_most_users(self, new_model):
+        # the most a replica runs at once sizes fleets; the output gives one
+        # user's speed and the load asked for (--users), not a maximum
+        out = " ".join(w for w in new_model([], ergo()).split() if w != "│")
+        assert "Speed ~89 tok/s for one user (estimated, ±35%) Context" in out
+        assert "(max" not in out and "each for up to" not in out
 
     def test_a_fleet_is_sized_on_the_cap(self, new_model):
         d = json.loads(new_model(["--json", "--users", "200"], ergo()))

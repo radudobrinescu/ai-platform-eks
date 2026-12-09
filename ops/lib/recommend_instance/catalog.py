@@ -107,7 +107,14 @@ class Instance:
     name:                str
     gpu:                 str
     num_gpus:            int
-    vram_gb:             int     # per GPU
+    # GPU memory per GPU in GiB, as EC2 reports it (DescribeInstanceTypes,
+    # GpuInfo MemoryInfo SizeInMiB, rounded down): what the fit, the context
+    # and the minVramPerGpuGiB floor (Karpenter's instance-gpu-memory) work
+    # from. A10G and L4 report 22,888 MiB and L40S 45,776 MiB, not the 24 and
+    # 48 GB they are sold as (summary_parts.gpu_label shows those); until
+    # 2026-12-09 they were 24 and 48 here, so a model sized to fill one could
+    # not be scheduled and its context was overstated.
+    vram_gb:             int
     vcpu:                int
     mem_gb:              int     # host RAM
     price_usd_h:         float   # us-east-1 on-demand, approximate fallback
@@ -168,49 +175,49 @@ INSTANCES: list[Instance] = [
     Instance("g4dn.12xlarge", "T4",         4, 16,  48, 192,  3.912,
              hbm_bandwidth_tb_s=0.32, compute_capability="7.5", arch_family="Turing"),
 
-    # g5 — A10G (no NVLink, Ampere)
-    Instance("g5.xlarge",     "A10G",       1, 24,   4,  16,  1.006,
+    # g5 — A10G, 24 GB (22,888 MiB) (no NVLink, Ampere)
+    Instance("g5.xlarge",     "A10G",       1, 22,   4,  16,  1.006,
              hbm_bandwidth_tb_s=0.60, compute_capability="8.6", arch_family="Ampere"),
-    Instance("g5.2xlarge",    "A10G",       1, 24,   8,  32,  1.212,
+    Instance("g5.2xlarge",    "A10G",       1, 22,   8,  32,  1.212,
              hbm_bandwidth_tb_s=0.60, compute_capability="8.6", arch_family="Ampere"),
-    Instance("g5.4xlarge",    "A10G",       1, 24,  16,  64,  1.624,
+    Instance("g5.4xlarge",    "A10G",       1, 22,  16,  64,  1.624,
              hbm_bandwidth_tb_s=0.60, compute_capability="8.6", arch_family="Ampere"),
-    Instance("g5.12xlarge",   "A10G",       4, 24,  48, 192,  5.672,
+    Instance("g5.12xlarge",   "A10G",       4, 22,  48, 192,  5.672,
              hbm_bandwidth_tb_s=0.60, compute_capability="8.6", arch_family="Ampere"),
-    Instance("g5.48xlarge",   "A10G",       8, 24, 192, 768, 16.288,
+    Instance("g5.48xlarge",   "A10G",       8, 22, 192, 768, 16.288,
              hbm_bandwidth_tb_s=0.60, compute_capability="8.6", arch_family="Ampere"),
 
-    # g6 — L4 (no NVLink, Ada — supports fp8)
-    Instance("g6.xlarge",     "L4",         1, 24,   4,  16,  0.805,
+    # g6 — L4, 24 GB (22,888 MiB) (no NVLink, Ada — supports fp8)
+    Instance("g6.xlarge",     "L4",         1, 22,   4,  16,  0.805,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6.2xlarge",    "L4",         1, 24,   8,  32,  0.978,
+    Instance("g6.2xlarge",    "L4",         1, 22,   8,  32,  0.978,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6.4xlarge",    "L4",         1, 24,  16,  64,  1.323,
+    Instance("g6.4xlarge",    "L4",         1, 22,  16,  64,  1.323,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
     # g6.8xlarge: the cheapest GPU type with EFA (EC2 DescribeInstanceTypes,
     # 2026-12-03: 1x L4, 32 vCPU, 128 GiB, 1 EFA interface; $2.0144/h in
     # us-east-1). Used for multi-node serving of small models (the E2E).
-    Instance("g6.8xlarge",    "L4",         1, 24,  32, 128,  2.0144,
+    Instance("g6.8xlarge",    "L4",         1, 22,  32, 128,  2.0144,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6.12xlarge",   "L4",         4, 24,  48, 192,  4.602,
+    Instance("g6.12xlarge",   "L4",         4, 22,  48, 192,  4.602,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6.48xlarge",   "L4",         8, 24, 192, 768, 13.350,
+    Instance("g6.48xlarge",   "L4",         8, 22, 192, 768, 13.350,
              hbm_bandwidth_tb_s=0.30, compute_capability="8.9", arch_family="Ada"),
 
-    # g6e — L40S (no NVLink, Ada — supports fp8; prefer PP over TP for multi-GPU)
-    Instance("g6e.xlarge",    "L40S",       1, 48,   4,  32,  1.861,
+    # g6e — L40S, 48 GB (45,776 MiB) (no NVLink, Ada — supports fp8; prefer PP over TP for multi-GPU)
+    Instance("g6e.xlarge",    "L40S",       1, 44,   4,  32,  1.861,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6e.2xlarge",   "L40S",       1, 48,   8,  64,  2.242,
+    Instance("g6e.2xlarge",   "L40S",       1, 44,   8,  64,  2.242,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6e.4xlarge",   "L40S",       1, 48,  16, 128,  3.004,
+    Instance("g6e.4xlarge",   "L40S",       1, 44,  16, 128,  3.004,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
     # g6e.8xlarge: the cheapest L40S type with EFA (EC2 DescribeInstanceTypes
     # and the Price List, us-east-1, 2026-12-03).
-    Instance("g6e.8xlarge",   "L40S",       1, 48,  32, 256,  4.52856,
+    Instance("g6e.8xlarge",   "L40S",       1, 44,  32, 256,  4.52856,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6e.12xlarge",  "L40S",       4, 48,  48, 384, 10.493,
+    Instance("g6e.12xlarge",  "L40S",       4, 44,  48, 384, 10.493,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
-    Instance("g6e.48xlarge",  "L40S",       8, 48, 192, 1536, 30.131,
+    Instance("g6e.48xlarge",  "L40S",       8, 44, 192, 1536, 30.131,
              hbm_bandwidth_tb_s=0.86, compute_capability="8.9", arch_family="Ada"),
 
     # g7 — RTX PRO 4500 Blackwell Server Edition, 32 GB GDDR7 (no NVLink;

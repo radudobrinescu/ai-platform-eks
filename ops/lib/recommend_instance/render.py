@@ -500,13 +500,13 @@ def _verbose_fleets(scaling, args, C) -> tuple[list[str], bool]:
         notes = (["does not reach the speed at any load"] if s.slo_unmet else []) \
             + (["no native kernels for this precision"] if o.quant_warning else []) \
             + ([_place_note(o, args)] if _place_note(o, args) else [])
-        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o), str(s.effective_capacity),
+        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o),
                  str(s.replicas), f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?")
         entries.append((s.fleet_cost_usd_h, s is best_s, cells, " · ".join(notes)))
         if len(entries) == args.limit:
             break
-    lines, common = _priced_table(entries, ("Instance", "GPUs", "Layout", "Users each", "Replicas", "tok/s",
-                                            "fleet $/hr", "fleet $/mo"), {4, 5, 6}, C)
+    lines, common = _priced_table(entries, ("Instance", "GPUs", "Layout", "Replicas", "tok/s each",
+                                            "fleet $/hr", "fleet $/mo"), {4, 5}, C)
     return lines, common
 
 
@@ -1381,6 +1381,7 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
 def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommendation] | None,
                   C: type, args: argparse.Namespace | None = None) -> None:
     """Which recipe was applied, where it comes from, and what it leaves out."""
+    from . import summary_parts as sp
     recipe = recipe_for(model.architecture, model.model_id)
     if recipe is None:
         from .vllm_recipes import lookup_note
@@ -1417,6 +1418,9 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
         print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}.{C.RESET}")
     elif not recipe.layouts:
         print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
+    elif sp.follows_documented_engine(recipe, deployed):
+        print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}, as the recipe documents it for "
+              f"{sp.documented_gpus(recipe)} (not for {chosen.instance.gpu}).{C.RESET}")
     else:
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
