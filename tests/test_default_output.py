@@ -127,8 +127,12 @@ class TestShape:
         assert [lines[i].split()[1] for i in top] == ["Recommendation", "Options"]
         summary = next(i for i, ln in enumerate(lines) if ln.startswith("Summary: "))
         assert summary > top[-1]
-        assert lines[-2].startswith("deploy  ./platformctl new-model Amazon-FMR/Ergo") and lines[-2].endswith("--deploy")
-        assert "--show-manifest" in lines[-1] and "--verbose" in lines[-1]
+        deploy = next(i for i, ln in enumerate(lines) if ln.startswith("deploy  "))
+        assert lines[deploy].startswith("deploy  ./platformctl new-model Amazon-FMR/Ergo") and lines[deploy].endswith("--deploy")
+        assert "--show-manifest" in lines[deploy + 1] and "--verbose" in lines[deploy + 1]
+        # then only the note that the deploy does not pin the type (placement_note): no other command
+        assert " ".join(lines[deploy + 2:]).split().count("./platformctl") == 0
+        assert "does not pin p5e.48xlarge" in " ".join(lines[deploy + 2:])
 
     def test_the_manifest_is_not_printed_unless_asked(self, default_output):
         out = default_output([], ergo())
@@ -154,8 +158,9 @@ class TestShape:
         assert cmd.strip() == "./platformctl new-model Amazon-FMR/Ergo --tier llm-d --min-replicas 0"
 
     def test_it_is_short(self, default_output):
+        # five option rows and the three-line placement note at most
         out = default_output([], ergo())
-        assert len(out.splitlines()) <= 30, out
+        assert len(out.splitlines()) <= 34, out
 
     def test_the_estimate_band_is_stated_once(self, new_model):
         out = new_model([], ergo())

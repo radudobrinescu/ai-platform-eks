@@ -339,13 +339,12 @@ def recipe_warnings(model, o: Option, args) -> list[str]:
 
 def pick_warning(model, recipe, args) -> str:
     """When the recipe ties the model to its GPUs and the pick runs on another
-    (choice.recipe_gpu_warning), with the regions that offer the recipe's."""
+    (choice.recipe_gpu_warning)."""
     from . import choice
-    from .pricing import regions_offering
     chosen = getattr(args, "choice", None)
     if not chosen or chosen[1] is None:
         return ""
-    return choice.recipe_gpu_warning(model, recipe, chosen[1], args.region, regions_offering)
+    return choice.recipe_gpu_warning(model, recipe, chosen[1], args.region)
 
 
 # --------------------------------------------------------------------------- #
@@ -587,7 +586,9 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     pick_name = pick_line(o, kind, args, fleet, price_src, _palette(False)).split(" · ")[0][2:]
     summary = sp.summary_line([pick_name, short_cost(o, kind, args, fleet), short_speed(o, vram, args, kind, fleet)],
                               sp.warning_count(warned), C)
-    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body))
+    placement = sp.placement_note(kind, o.instance.name, bool(getattr(args, "instance_type", None))
+                                  and kind == "VLLMEndpoint")
+    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body), placement=placement)
     sp.print_lines(out)
 
 

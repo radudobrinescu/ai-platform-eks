@@ -167,12 +167,11 @@ class TestErgoByRegion:
         rows = _rows(out)
         assert len(rows) >= 2 and any("[not the recipe's GPU]" in r and "nodes]" in r for r in rows)
 
-    def test_a_region_list_when_ec2_says(self, new_model, monkeypatch):
-        from recommend_instance import pricing
-        monkeypatch.setattr(pricing, "regions_offering",
-                            lambda types: ["ap-south-1", "eu-west-2", "us-east-1", "us-west-2", "eu-north-1"])
+    def test_no_other_region_is_named(self, new_model):
         _, out, _ = new_model([], ergo(), FRANKFURT - {"p6-b200.48xlarge"})
-        assert "offers neither (eu-north-1, eu-west-2, ap-south-1, us-east-1 and 1 more do)" in _text(out)
+        text = _text(out)
+        assert "offers neither (availability varies by region: try another)" in text
+        assert not re.search(r"\b(us|eu|ap|ca|sa|me|af|il|mx)-[a-z]+-\d\b", text.replace("eu-north-1", ""))
 
 
 class TestEveryModel:
@@ -203,3 +202,26 @@ class TestEveryModel:
     def test_never_tested_or_untested(self, new_model, argv, offered):
         _, out, err = new_model(argv, ergo(), offered)
         assert not re.search(r"\b(un)?tested\b", out + err, flags=re.I)
+
+
+class TestTheDeployDoesNotPinTheType:
+    """Karpenter launches what the manifest allows: the output says that the
+    recommended type is not guaranteed, and how to pin it (the owner asked)."""
+
+    def test_said_with_how_to_pin_it(self, new_model):
+        _, out, _ = new_model([], ergo(), EVERYWHERE)
+        text = _text(out)
+        assert "The deploy does not pin p5e.48xlarge: Karpenter launches a node" in text
+        assert "add --instance-type p5e.48xlarge to the --deploy command" in text
+
+    def test_not_said_when_pinned(self, new_model):
+        _, out, _ = new_model(["--instance-type", "p5e.48xlarge"], ergo(), EVERYWHERE)
+        assert "does not pin" not in out
+
+    def test_not_said_for_a_group_whose_manifest_pins_its_type(self, new_model):
+        _, out, _ = new_model([], ergo(), FRANKFURT - {"p6-b200.48xlarge"})
+        assert _manifest(out)["kind"] == "MultiNodeEndpoint" and "does not pin" not in out
+
+    def test_the_llmd_tiers_cannot_pin(self, new_model):
+        _, out, _ = new_model(["--tier", "llm-d", "--min-replicas", "0"], llama(), EVERYWHERE)
+        assert "the llm-d tiers cannot pin one" in _text(out)

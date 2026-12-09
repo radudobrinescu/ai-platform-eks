@@ -258,29 +258,38 @@ def alternatives(cands: list[Candidate], pick: Candidate, *, pins: bool, limit: 
     return sorted((c for c in rows if id(c) in kept or not beaten(c)), key=lambda c: c.price_usd_h)
 
 
-def recipe_gpu_warning(model, recipe, pick: Candidate, region: str, regions_with=None) -> str:
+def recipe_gpu_warning(model, recipe, pick: Candidate, region: str) -> str:
     """When the recipe pins the hardware and the pick is not one of its GPUs:
-    which GPUs the recipe lists, whether the region offers them (and which
-    regions do, from `regions_with(types)`), and how close the pick is."""
+    which GPUs the recipe lists, whether the region offers them (another
+    region may: availability varies; no region is named), and how close the
+    pick is."""
     if not pins_hardware(recipe) or pick.closeness in (None, RECIPE_GPU):
         return ""
     listed = recipe_gpus(recipe) or tuple(recipe.layouts)
     if not listed:
         return ""
     names = _and([g.split()[0] for g in listed])
-    types = [i.name for i in INSTANCES if i.gpu in listed]
-    offered_here = any(region_offers(i) for i in INSTANCES if i.gpu in listed)
-    if offered_here:
+    if any(region_offers(i) for i in INSTANCES if i.gpu in listed):
         where = "none of them fits here as asked"
     else:
-        others = regions_with(types) if regions_with else None
-        where = f"{region} offers {'neither' if len(listed) == 2 else 'none of them'}" + _regions_text(others, region)
+        where = (f"{region} offers {'neither' if len(listed) == 2 else 'none of them'} (availability varies by "
+                 f"region: try another)")
     gpu = pick.instance.gpu.split()[0]
     same = [g.split()[0] for g in listed if _CAPABILITY.get(g) == _CAPABILITY.get(pick.instance.gpu)]
     how = (f"{gpu} has the same GPU architecture as the recipe's {same[0]}" if same
            else f"{gpu} is not a GPU the recipe was written for")
     return (f"{model.model_id.split('/')[-1]}'s recipe was published for {names}; {where}. {how}: its settings "
             f"may need changes on this GPU.")
+
+
+def group_warning(pick: Candidate) -> str:
+    """A group's nodes must all launch at once."""
+    if pick.group is None or pick.instance.needs_capacity_block:
+        return ""
+    name = pick.instance.name
+    which = f"both {name} nodes" if pick.nodes == 2 else f"all {pick.nodes} {name} nodes"
+    return (f"{which} must launch at once; if EC2 cannot supply them on demand, reserve them "
+            f"(./platformctl capacity {name} --count {pick.nodes}).")
 
 
 def as_json(rows: list[Candidate], pick: Candidate, pins: bool) -> list[dict]:
@@ -304,31 +313,6 @@ def as_json(rows: list[Candidate], pick: Candidate, pins: bool) -> list[dict]:
             "recommended":     c is pick,
         })
     return out
-
-
-REGIONS_SHOWN = 4
-
-
-def _regions_text(regions, here: str) -> str:
-    """" (eu-north-1, eu-west-2, us-east-1 and 9 more do)": the regions that
-    offer the recipe's GPUs, those on the same continent as `here` first."""
-    if not regions:
-        return ""
-    near = here.split("-")[0]
-    ordered = sorted(regions, key=lambda r: (r.split("-")[0] != near, r))
-    shown, more = ordered[:REGIONS_SHOWN], len(ordered) - REGIONS_SHOWN
-    words = _and(shown) if more <= 0 else f"{', '.join(shown)} and {more} more"
-    return f" ({words} {'does' if len(ordered) == 1 else 'do'})"
-
-
-def group_warning(pick: Candidate) -> str:
-    """A group's nodes must all launch at once."""
-    if pick.group is None or pick.instance.needs_capacity_block:
-        return ""
-    name = pick.instance.name
-    which = f"both {name} nodes" if pick.nodes == 2 else f"all {pick.nodes} {name} nodes"
-    return (f"{which} must launch at once; if EC2 cannot supply them on demand, reserve them "
-            f"(./platformctl capacity {name} --count {pick.nodes}).")
 
 
 def _and(words) -> str:
