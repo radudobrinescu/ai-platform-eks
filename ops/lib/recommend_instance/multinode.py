@@ -433,10 +433,14 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     out += ["", sp.summary_line([f"{opt.nodes}× {inst.name}", sp.money(opt.price_usd_h),
                                  f"~{speed:.0f} tok/s " + ("for one user" if users == 1 else f"each at {users:,} users")],
                                 len(warn), C)]
+    placement = sp.placement_note("MultiNodeEndpoint", inst.name, True, opt.nodes)
     if not getattr(args, "deploy", False):
         out += [""] + sp.manifest_block(path, body, C)
-        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="")
+        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="",
+                                    placement=placement)
         out.append(f"        {C.DIM}remove it later: ./platformctl new-model --undeploy {name}{C.RESET}")
+    else:
+        out += [""] + sp._note_lines(placement, C)
     sp.print_lines(out)
 
 

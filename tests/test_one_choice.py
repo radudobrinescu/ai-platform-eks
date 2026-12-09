@@ -214,13 +214,23 @@ class TestTheDeployDoesNotPinTheType:
         assert "The deploy does not pin p5e.48xlarge: Karpenter launches a node" in text
         assert "add --instance-type p5e.48xlarge to the --deploy command" in text
 
-    def test_not_said_when_pinned(self, new_model):
+    def test_pinned_with_instance_type(self, new_model):
         _, out, _ = new_model(["--instance-type", "p5e.48xlarge"], ergo(), EVERYWHERE)
         assert "does not pin" not in out
+        assert "The deploy pins p5e.48xlarge (--instance-type)" in _text(out)
 
-    def test_not_said_for_a_group_whose_manifest_pins_its_type(self, new_model):
+    def test_a_group_is_always_pinned_and_says_so(self, new_model):
         _, out, _ = new_model([], ergo(), FRANKFURT - {"p6-b200.48xlarge"})
         assert _manifest(out)["kind"] == "MultiNodeEndpoint" and "does not pin" not in out
+        assert "The deploy pins p5.48xlarge: the manifest names it (instanceType), and all 2 nodes" in _text(out)
+
+    @pytest.mark.parametrize("argv", [[], ["--verbose"], ["--deploy"]])
+    def test_said_in_every_output(self, new_model, argv, monkeypatch):
+        from recommend_instance import gitops
+        monkeypatch.setattr(gitops, "deploy_model", lambda *a, **k: 0)
+        for offered in (EVERYWHERE, FRANKFURT - {"p6-b200.48xlarge"}):
+            _, out, _ = new_model(argv, ergo(), offered)
+            assert "The deploy " in out and " pin" in out
 
     def test_the_llmd_tiers_cannot_pin(self, new_model):
         _, out, _ = new_model(["--tier", "llm-d", "--min-replicas", "0"], llama(), EVERYWHERE)
