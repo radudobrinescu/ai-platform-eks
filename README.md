@@ -41,7 +41,7 @@ The custom resources **are** the platform's interface. Operators commit them to 
 | **`VLLMEndpoint`** | Serve a model on vLLM - the simple default: one model, one pod, one instance (any Hugging Face model ID) |
 | **`LLMDEndpoint`** | Serve a model on the llm-d scale tier - KV-cache/load/prefix-aware routing across replicas (the `inference-gateway` substrate ships on every cluster; no toggle) |
 | **`LLMDDisaggEndpoint`** | Serve on the llm-d scale + performance tier - independently autoscaled prefill/decode pools (same llm-d substrate; no toggle) |
-| **`MultiNodeEndpoint`** | Serve a model too large for one node across 2-8 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` picks it on its own, or `--nodes N`) |
+| **`MultiNodeEndpoint`** | Serve one model across 2-8 identical GPU nodes - tensor parallel inside a node, pipeline parallel across nodes over EFA (`new-model` weighs these groups next to single nodes and picks one when it serves best, or `--nodes N`) |
 | **`BedrockModel`** | Enroll a managed Amazon Bedrock model - no GPUs, no serving pod (`platformctl new-model --source bedrock`); litellm-sync registers it on the same `/v1` API |
 | **`AITeam`** | Onboard a team: namespace, RBAC, budget, rate limits, scoped API key |
 
@@ -171,14 +171,16 @@ to record accurate per-token pricing. Remove it later with
 # `new-model` right-sizes it and ships it end to end:
 #      - reads the model's config from Hugging Face and computes its VRAM +
 #        tensor-parallelism needs;
-#      - picks a cost-ranked GPU instance type allowed by your Karpenter NodePools,
-#        and says when the account's EC2 vCPU quota cannot launch it (with the
-#        increase request);
+#      - weighs every way to serve it in the region (one node of each GPU
+#        instance type your Karpenter NodePools allow, and groups of nodes):
+#        a recipe with its own vLLM image puts the GPUs it was published for
+#        first, else the cheapest at a usable speed wins; it lists the
+#        alternatives (cheapest, fastest, groups) and says when the account's
+#        EC2 vCPU quota cannot launch the pick (with the increase request);
 #      - scaffolds the matching endpoint CRD - VLLMEndpoint by default, or
 #        LLMDEndpoint for autoscaling / scale to zero (--tier llm-d), or
 #        LLMDDisaggEndpoint for a recipe-backed prefill/decode split
-#        (--tier llm-d-disagg), or a MultiNodeEndpoint when no single instance
-#        holds the model;
+#        (--tier llm-d-disagg), or a MultiNodeEndpoint for a group of nodes;
 #      - applies the model's recipe from recipes.vllm.ai (image, parsers, layout
 #        and flags per GPU type), stops if the platform's vLLM cannot load the
 #        model, and streams a model in the S3 cache (./platformctl cache-model).

@@ -225,5 +225,5 @@ def test_the_notes_say_how_the_recipe_splits_the_gpus():
 def test_one_replica_is_not_replicas(new_model):  # noqa: F811
     # one RTX PRO 6000 holds them: a fleet of one
     out = new_model(["--users", "200"], dense())
-    assert "fleets serve 200 users" in out and "each at 200 concurrent users (estimated" in out
+    assert "serve 200 users" in out and "each at 200 concurrent users (estimated" in out
     assert "over 1 replicas" not in out

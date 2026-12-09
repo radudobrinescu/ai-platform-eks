@@ -178,9 +178,10 @@ class TestTypesTheNodePoolsRefuse:
     def test_the_banner_warns_when_only_a_refused_type_fits(self, new_model, monkeypatch):
         # Not reachable with today's catalog (every refused type has an allowed
         # twin of the same shape), so narrow the catalog to the refused type.
-        from recommend_instance import recommend
+        from recommend_instance import multinode, recommend
         t4 = [i for i in catalog.INSTANCES if i.name == "g4dn.2xlarge"]
         monkeypatch.setattr(recommend, "INSTANCES", t4)
+        monkeypatch.setattr(multinode, "INSTANCES", t4)     # no group the cluster can launch either
         code, out, _err = new_model(self.SMALL_FP16, model=_model(3.0))
         assert code == 0 and "g4dn.2xlarge" in out
         text = " ".join(w for w in out.split() if w != "│")        # warnings wrap at 100 columns

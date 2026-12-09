@@ -95,13 +95,15 @@ class TestOnANode:
         assert (lay.tp, lay.dp) == (2, 4)
         assert recipes.layout_for(self._recipe(2), "H100 80GB", 3) is None
 
-    def test_only_a_model_that_needs_its_image_is_kept_on_the_recipes_gpus(self):
+    def test_every_type_stays_but_one_the_recipe_marks_unsupported(self):
+        # Which one is recommended is choice.choose's: closeness to the
+        # recipe's GPUs is a fact there, not a filter.
         opts = [catalog.INSTANCES[0], next(i for i in catalog.INSTANCES if i.gpu == "H100 80GB")]
-        kept, names, _ = recipes.restrict_to_documented(self._recipe(1), opts, lambda i: i.gpu)
-        assert kept == opts and names == ("h100",)
-        kept, names, _ = recipes.restrict_to_documented(self._recipe(1, image="vllm/vllm-openai:x"), opts,
-                                                        lambda i: i.gpu)
-        assert kept == opts[1:] and names == ("h100",)
+        assert recipes.drop_unsupported(self._recipe(1), opts, lambda i: i.gpu) == (opts, "")
+        from dataclasses import replace
+        unsupported = replace(self._recipe(1), unsupported_gpus=(recipes.gpu_name(opts[0].gpu),))
+        assert recipes.drop_unsupported(unsupported, opts, lambda i: i.gpu) == (opts[1:], "")
+        assert recipes.documented_gpus(self._recipe(1)) == ("h100",)
 
 
 @pytest.fixture

@@ -463,6 +463,7 @@ def from_json(doc: dict, model_id: str, architecture: str = "",
         default_hardware=str((doc.get("recommended_command") or {}).get("hardware") or ""),
         multi_node_strategies=_multi_node_strategies(doc),
         documented_hardware=tuple(str(h) for h, s in hardware.items() if s != "unsupported"),
+        verified_hardware=tuple(str(h) for h, s in hardware.items() if s == "verified"),
         rendered_hardware=tuple(str(h) for h in ((doc.get("recommended_command") or {}).get("by_hardware") or {})),
     )
 

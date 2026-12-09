@@ -122,6 +122,9 @@ class Recipe:
     # The hardware ids the site renders this recipe for (recommended_command.
     # by_hardware); each has /hw/<id>.json listing its strategies.
     rendered_hardware: tuple[str, ...] = ()
+    # The hardware ids the site marks "verified" for this model (meta.hardware):
+    # the GPUs the recipe was published for (choice.closeness).
+    verified_hardware: tuple[str, ...] = ()
 
 
 # The vLLM flags the recipe's endpoint fields turn into.
@@ -163,33 +166,18 @@ def documented_gpus(recipe: "Recipe | None") -> tuple[str, ...]:
     return tuple(sorted({gpu_name(g) for g in recipe.layouts})) if recipe else ()
 
 
-def restrict_to_documented(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, tuple[str, ...], str]:
-    """(options, the recipe's GPU types for the manifest's gpuNames, a note).
-
-    Never a GPU type the recipe marks unsupported (unless every one that fits
-    is). A model that needs the recipe's own vLLM image (a model-day build
-    the platform's release cannot load) runs only on the GPU types its recipe
-    documents: its kernels were built and tested for them. Any other model
-    keeps every type that fits, cheapest first: the recipe's layout applies
-    where the pick's GPU type has one, and the output says when it has none.
-    When no documented type fits or is offered, every fitting type stays and
-    the note says so."""
-    if recipe is not None and recipe.unsupported_gpus and options:
-        supported = [o for o in options if gpu_name(gpu_of(o)) not in recipe.unsupported_gpus]
-        if not supported:
-            return options, (), (f"the model's recipe marks every GPU type that fits here unsupported "
-                                 f"({', '.join(recipe.unsupported_gpus)}): untested for this model.")
-        options = supported
-    names = documented_gpus(recipe)
-    if not names or not options:
-        return options, (), ""
-    if not recipe.image:
-        return options, names, ""
-    kept = [o for o in options if gpu_name(gpu_of(o)) in names]
-    if kept:
-        return kept, names, ""
-    return options, (), (f"none of the GPU types the model's recipe documents ({', '.join(names)}) fits here or "
-                         f"is offered in this region: any type that fits is used, untested for this model.")
+def drop_unsupported(recipe: "Recipe | None", options: list, gpu_of) -> tuple[list, str]:
+    """(options, a note): never a GPU type the recipe marks unsupported, unless
+    every one that fits is. Which of the rest is recommended is
+    choice.choose's: how close each GPU is to the recipe's is a fact there,
+    not a filter."""
+    if recipe is None or not recipe.unsupported_gpus or not options:
+        return options, ""
+    supported = [o for o in options if gpu_name(gpu_of(o)) not in recipe.unsupported_gpus]
+    if supported:
+        return supported, ""
+    return options, (f"the model's recipe marks every GPU type that fits here unsupported "
+                     f"({', '.join(recipe.unsupported_gpus)}).")
 
 
 def flag_names(argv: list[str]) -> set[str]:

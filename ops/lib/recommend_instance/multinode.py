@@ -2,10 +2,9 @@
 
 A MultiNodeEndpoint (platform/config/kro/multinode-endpoint.yaml) runs one
 model on a group of 2 to 8 identical nodes: tensor parallel over a node's
-GPUs, pipeline parallel over the nodes. new-model uses it when no single
-instance type fits the model, or when asked with --nodes N. Without
---instance-type it picks the cheapest group that runs the recipe's own
-multi-node layout when one does (prefer_recipe_layout).
+GPUs, pipeline parallel over the nodes. Its groups are candidates next to the
+single nodes (choice.py), and the only ones with --nodes N; among groups, one
+that runs the recipe's own multi-node layout comes first (follows_recipe).
 
 When the model's recipe documents tensor parallel across nodes
 (multi_node_tp/tep on recipes.vllm.ai) and the group's type has the EFA
@@ -101,33 +100,13 @@ def follows_recipe(model: ModelSpec, opt: MultiNodeOption) -> bool:
     """Whether the group runs the recipe's own multi-node layout: its
     multi_node_tp_pp with TP = the node's GPUs, or its multi_node_tp/tep as
     tensor parallel across the group (tp_across_nodes). Every other group
-    gets recipe_layout_note's "untested" warning."""
+    gets recipe_layout_note's warning."""
     mn, _ = multi_recipe(model, opt)
     if mn is None:
         return False
     if mn.strategy == TP_PP:
         return not mn.tp or mn.tp == opt.instance.num_gpus
     return tp_across_nodes(model, opt) is not None
-
-
-def prefer_recipe_layout(model: ModelSpec, groups: list[MultiNodeOption]):
-    """(the groups that run the recipe's multi-node layout, the cheaper group
-    left out for it or None).
-
-    Groups are cheapest first. When the recipe renders a multi-node layout
-    the platform can follow on some GPU type that fits, only those groups
-    stay, as a recipe's documented GPU types do for one node
-    (recipes.restrict_to_documented); the output names the cheaper, untested
-    group and the command for it. Otherwise every group stays."""
-    from . import vllm_recipes
-    recipe = recipe_for(model.architecture or "", model.model_id)
-    if recipe is None or not groups or not getattr(recipe, "multi_node_strategies", ()):
-        return groups, None
-    rendered = set(vllm_recipes.multi_node_gpus(recipe, model.model_id))
-    kept = [g for g in groups if g.instance.gpu in rendered and follows_recipe(model, g)]
-    if not kept:
-        return groups, None
-    return kept, (groups[0] if groups[0] is not kept[0] else None)
 
 
 def recipe_layout_note(model: ModelSpec, opt: MultiNodeOption, args: argparse.Namespace) -> str:
@@ -140,7 +119,7 @@ def recipe_layout_note(model: ModelSpec, opt: MultiNodeOption, args: argparse.Na
     mn, why = multi_recipe(model, opt)
     ours = label(deployed(opt, model, args))
     if mn is None:
-        return f"{why}: {ours} across nodes is untested for this model."
+        return f"{why}: {ours} across nodes is the recommender's own layout for this model."
     if tp_across_nodes(model, opt) is not None:
         return (f"tensor parallel across {opt.nodes} nodes, as the recipe's {mn.strategy}: every layer's "
                 f"all-reduce crosses EFA, and its speed is an estimate not measured on this platform.")
@@ -153,10 +132,10 @@ def recipe_layout_note(model: ModelSpec, opt: MultiNodeOption, args: argparse.Na
                        f"{opt.total_gpus} GPUs")
         return (f"the recipe's multi-node layout is {mn.strategy} (tensor parallel across every GPU of the "
                 f"group), but {why_not}: MultiNodeEndpoint runs {ours} (TP inside a node, PP across nodes) "
-                f"with the recipe's flags, untested for this model.")
+                f"with the recipe's flags.")
     if mn.tp and mn.tp != opt.instance.num_gpus:
         return (f"the recipe's {TP_PP} layout runs TP{mn.tp} per node; {ours} on "
-                f"{opt.instance.num_gpus} GPUs per node is untested for this model.")
+                f"{opt.instance.num_gpus} GPUs per node is the recommender's own.")
     return ""
 
 
@@ -418,6 +397,8 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
                        " Prefer a region with a single node that holds it (./platformctl capacity <type>)."))
     if getattr(args, "gpu_note", ""):
         warn.append(args.gpu_note)
+    from .multinode_summary import group_warnings
+    warn += [w for w in group_warnings(model, args) if w]
     if not getattr(args, "stream_from_cache", False) and dedicated_nodepool(inst) != "gpu-large" \
             and vram.weights_gb * 1.15 > LARGE_CHECKPOINT_GIB:
         warn.append(f"Each node downloads the whole {vram.weights_gb:,.0f} GiB checkpoint to its disk, so tfvar "
@@ -432,14 +413,17 @@ def print_recommendation(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOpt
     elif dedicated_nodepool(inst) == "gpu-large":
         rec.append(f"  {C.DIM}Weights: each node downloads the checkpoint to its local NVMe (gpu-large pool).{C.RESET}")
     out += sp.section("Recommendation", f"{load_words(args, None)} · {opt.nodes} nodes", rec, C)
+    from .render_summary import alternatives_table, options_note
+    table, common, rows = alternatives_table(args, C, everything=True)
+    if table:
+        out += [""] + sp.section("Options", options_note(args, model, rows, common), table, C)
     if not forced:
         # A smaller precision or context may fit one node, usually for less.
         shown = single_node_alternatives(model, args, prices)
         if shown:
             lines = _dedent(_captured(print_alternatives, shown, model, C, heading="Or on one node:"), 2)
             out += [""] + sp.section("On one node", "a smaller precision or context", lines[1:], C)
-    from .multinode_summary import untested_group_text
-    tips = [untested_group_text(model, opt, getattr(args, "untested_group", None), args), sizing_tip(args)]
+    tips = [sizing_tip(args)]
     tips = [t for t in tips if t]
     if tips:
         out.append("")

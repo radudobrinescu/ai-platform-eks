@@ -39,7 +39,8 @@ def _offerings_cache_path(region: str) -> Path:
     return base / "ai-platform" / f"offerings-{region}.json"
 
 
-def resolve_offerings(region: str, refresh: bool, verbose: bool, client=None) -> frozenset[str] | None:
+def resolve_offerings(region: str, refresh: bool, verbose: bool, client=None,
+                      quiet: bool = False) -> frozenset[str] | None:
     """The catalog's instance types that `region` offers, from EC2
     (DescribeInstanceTypeOfferings), cached like the prices. None when EC2 cannot
     be asked (no boto3, no credentials, an error): then nothing is left out."""
@@ -64,6 +65,8 @@ def resolve_offerings(region: str, refresh: bool, verbose: bool, client=None) ->
                 Filters=[{"Name": "instance-type", "Values": names[start:start + 20]}])
             offered |= {o["InstanceType"] for o in resp.get("InstanceTypeOfferings") or []}
     except Exception as e:  # noqa: BLE001 — unknown: nothing is left out, and the user is told
+        if quiet:
+            return None
         detail = f": {e}" if verbose else " (--verbose for why)"
         print(f"  ! could not read which instance types {region} offers{detail}; the recommendation "
               f"may name a type the region lacks (needs ec2:DescribeInstanceTypeOfferings).", file=sys.stderr)
@@ -75,6 +78,26 @@ def resolve_offerings(region: str, refresh: bool, verbose: bool, client=None) ->
     except OSError:
         pass
     return frozenset(offered)
+
+
+def regions_offering(instance_types, client=None) -> list[str] | None:
+    """The regions that offer any of `instance_types` (EC2 DescribeRegions, then
+    each region's offerings, cached as resolve_offerings caches them), sorted;
+    None when EC2 cannot be asked. For "the recipe's GPUs are offered in ..."."""
+    from concurrent.futures import ThreadPoolExecutor
+    wanted = set(instance_types)
+    if not wanted:
+        return []
+    try:
+        if client is None:
+            import boto3  # type: ignore
+            client = boto3.client("ec2", region_name=os.environ.get("AWS_REGION") or CATALOG_PRICING_REGION)
+        regions = sorted(r["RegionName"] for r in client.describe_regions()["Regions"])
+    except Exception:  # noqa: BLE001 — not said then
+        return None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        offered = list(pool.map(lambda r: resolve_offerings(r, False, False, quiet=True), regions))
+    return [r for r, names in zip(regions, offered) if names and wanted & names]
 
 
 def _pricing_cache_path(region: str) -> Path:

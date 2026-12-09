@@ -104,7 +104,17 @@ def _explain_recommendation(
     speed = per_user_tok_s(best.single_stream_tok_s, users, best.step)
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     why = ("The cheapest type that holds the model" + (" at a usable speed." if floor else "."))
-    if floor and best is not all_opts[0]:
+    chosen = getattr(args, "choice", None)
+    if chosen and chosen[2] and chosen[1] is not None and chosen[1].closeness is not None:
+        # The recipe ties the model to its GPUs (choice.pins_hardware).
+        from . import choice
+        recipe = recipe_for(model.architecture or "", model.model_id)
+        names = choice._and(g.split()[0] for g in choice.recipe_gpus(recipe))
+        why = (f"The cheapest of the GPUs the model's recipe was published for ({names}) that holds it at a "
+               f"usable speed." if chosen[1].closeness == choice.RECIPE_GPU else
+               f"None of the GPUs the model's recipe was published for ({names}) is available here: the closest "
+               f"that holds it at a usable speed.")
+    elif floor and best is not all_opts[0]:
         cheap = all_opts[0]
         why = (f"The cheapest type that gives a usable speed: {cheap.instance.name} costs less but gives "
                f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step):.0f} tok/s.")
@@ -370,21 +380,16 @@ def print_human(
     # The options, or the fleets that serve the users asked.
     footnote = (f"{C.DIM}estimates ±{SPEED_UNCERTAINTY:.0%}: validate with `vllm bench serve` · "
                 f"monthly = hourly × 730 h · prices: {price_src}{C.RESET}")
-    if is_fleet_mode:
-        table, _common = _verbose_fleets(scaling, args, C)
+    from .render_summary import alternatives_table, options_note
+    table, common, rows = alternatives_table(args, C, shown=banner_opt, everything=True)
+    if table and is_fleet_mode:
         target = (f"{args.target_tok_s:.0f} tok/s or more each" if args.target_tok_s > 0 else "a usable speed each")
         note = f"{args.target_users:,} users, {target} · {100 - int(args.utilization * 100)}% headroom for bursts"
         out += [""] + sp.section("Fleet options", note, table + [footnote], C)
+    elif table:
+        out += [""] + sp.section("Options", options_note(args, model, rows, common), table + [footnote], C)
     else:
-        from .render_summary import speed_words
-        table, common = _verbose_options(opts, best, args, C)
-        if table:
-            recipe = recipe_for(model.architecture or "", model.model_id)
-            note = (f"{len(table) - 1} fit · {speed_words(args)}"
-                    + (f" · layouts from {sp.recipe_words(recipe, model.model_id)}" if common else ""))
-            out += [""] + sp.section("Options", note, table + [footnote], C)
-        else:
-            out += ["", footnote]
+        out += ["", footnote]
 
     # How it is served: the tier, the recipe and what the manifest sets.
     serving = _captured(_print_serving, model, vram, best, args, C, scaling)
@@ -462,84 +467,6 @@ def _wrapped(lines: list[str]) -> list[str]:
                               subsequent_indent="  ") or [""]
         out += [f"{codes}{indent}{p}{reset}" for p in parts]
     return out
-
-
-def _verbose_options(opts, best, args, C) -> tuple[list[str], bool]:
-    """Every type the model fits on (the full table), with its GPU memory."""
-    from . import summary_parts as sp
-    from .render_summary import _layout_cell, _priced_table, _row_note, _speed
-    rows = table_options(opts, best, args, verbose=True)
-    if not any(o is not best for o, _ in rows):
-        return [], False
-    users = max(1, args.users)
-    entries = []
-    for o, over in rows:
-        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o),
-                 f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB",
-                 f"{_speed(o, users):,.0f}" if o.single_stream_tok_s > 0 else "?")
-        note = _row_note(o, over, args)
-        if o.shared_eligible and o.amortised_price_usd_h is not None:
-            note = note.replace("can share its GPU", f"can share its GPU, ${o.amortised_price_usd_h:.2f}/hr each")
-        entries.append((o.price_usd_h, o is best, cells, note))
-    return _priced_table(entries, ("Instance", "GPUs", "Layout", "GPU memory", "tok/s", "$/hr", "$/mo"), {5}, C)
-
-
-def _verbose_fleets(scaling, args, C) -> tuple[list[str], bool]:
-    """The fleets that serve the users asked, the pick first."""
-    from . import summary_parts as sp
-    from .render_summary import _layout_cell, _place_note, _priced_table
-    best_s = scaling[0]
-    seen: set[tuple] = set()
-    entries = []
-    for s in scaling:
-        k = (s.option.instance.gpu, s.option.instance.num_gpus, s.option.tp_degree, s.option.pp_degree)
-        if k in seen:
-            continue
-        seen.add(k)
-        o = s.option
-        notes = (["does not reach the speed at any load"] if s.slo_unmet else []) \
-            + (["no native kernels for this precision"] if o.quant_warning else []) \
-            + ([_place_note(o, args)] if _place_note(o, args) else [])
-        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o),
-                 str(s.replicas), f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?")
-        entries.append((s.fleet_cost_usd_h, s is best_s, cells, " · ".join(notes)))
-        if len(entries) == args.limit:
-            break
-    lines, common = _priced_table(entries, ("Instance", "GPUs", "Layout", "Replicas", "tok/s each",
-                                            "fleet $/hr", "fleet $/mo"), {4, 5}, C)
-    return lines, common
-
-
-def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
-                  verbose: bool) -> list[tuple[Option, bool]]:
-    """The options a table lists, as (option, over the price ceiling or with a
-    quant warning). One per GPU type and layout (the cheapest). Without
-    --verbose: at most four, and none that costs more than a cheaper one but
-    is no faster (only more memory headroom); over-ceiling ones only when a
-    --max-price is set, flagged."""
-    seen: set[tuple] = set()
-    deduped: list[Option] = []
-    for o in opts:
-        k = (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.dp_degree, o.pp_degree)
-        if k not in seen:
-            seen.add(k)
-            deduped.append(o)
-    within = [o for o in deduped if not o.over_price_ceiling and o.quant_warning is None]
-    over = [o for o in deduped if o.over_price_ceiling or o.quant_warning is not None]
-    if not verbose:
-        useful: list[Option] = []
-        fastest = 0.0
-        for o in within:
-            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step)
-            if speed > fastest or o is best:
-                useful.append(o)
-                fastest = max(fastest, speed)
-        within = useful
-    limit = args.limit if verbose else min(4, args.limit)
-    rows = [(o, False) for o in within[:limit]]
-    if verbose or not math.isinf(getattr(args, "max_price", math.inf)):
-        rows += [(o, True) for o in over[:max(0, limit - len(rows))]]
-    return rows
 
 
 def _price_words(src: str) -> str:
@@ -1652,6 +1579,20 @@ def print_json(
                 for s in scaling[: args.limit]
             ],
         }
+    payload["choice"] = choice_json(args)
     from .quotas import as_json
     payload["launch_check"] = as_json(getattr(args, "quota", None))
     print(json.dumps(payload, indent=2))
+
+
+def choice_json(args: argparse.Namespace) -> dict | None:
+    """The pick and the options table's rows (choice.py), as --json shows them."""
+    import math as _math
+    from . import choice
+    chosen = getattr(args, "choice", None)
+    if not chosen or chosen[1] is None:
+        return None
+    cands, pick, pins = chosen
+    rows = choice.alternatives(cands, pick, pins=pins,
+                               over_price=not _math.isinf(getattr(args, "max_price", _math.inf)))
+    return {"recipe_pins_hardware": pins, "options": choice.as_json(rows, pick, pins)}

@@ -1,8 +1,12 @@
 """recommend-instance.py — Right-size EC2 GPU instances for an LLM on this EKS platform.
 
 Reads model architecture from HuggingFace, estimates VRAM requirements, and
-recommends the cheapest instance that fits — with the right parallelism strategy
-(TP, PP, or TP×PP) based on vLLM best practices and GPU interconnect topology.
+weighs every way to serve the model in the region: one node of each GPU
+instance type, and groups of 2 to 8 nodes. A recipe with its own vLLM image
+puts the GPUs it was published for first; otherwise the cheapest option at a
+usable speed wins, one node before a group (choice.py). The output lists the
+alternatives with what sets them apart. Each option gets the right parallelism
+(TP, PP, DP) based on vLLM best practices and GPU interconnect topology.
 Adds a bandwidth-aware throughput model on top of VRAM sizing:
   - HBM bandwidth in the instance catalog → decode tok/s estimation
   - Per-instance single-stream + concurrent tok/s/user estimates
@@ -11,12 +15,10 @@ Adds a bandwidth-aware throughput model on top of VRAM sizing:
   - max_num_seqs emitted in the generated YAML
   - MoE bandwidth annotation (active vs total params)
 
-Supports two sizing modes (auto-selected based on whether one instance can handle --users):
-  1. Single-instance sizing: pick the best GPU for one replica
-  2. Fleet sizing: pick the instance type + fixed replica count when one instance
-     can't serve all users — validated against the per-user throughput SLO
-     (--target-tok-s) when set. The default tier is VLLMEndpoint; use --tier llm-d
-     for autoscaling, or --tier llm-d-disagg for a recipe-backed prefill/decode split.
+With --users, each instance type is sized as a fleet: the replicas it needs for
+the users at a usable speed, or at --target-tok-s when set. The default tier is
+VLLMEndpoint; use --tier llm-d for autoscaling, or --tier llm-d-disagg for a
+recipe-backed prefill/decode split.
 
 Parallelism strategy (per https://docs.vllm.ai/en/latest/serving/parallelism_scaling/):
   - Tensor Parallelism (TP): shards each layer's weights across GPUs (prefers NVLink)

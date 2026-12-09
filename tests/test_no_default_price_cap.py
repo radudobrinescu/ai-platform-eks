@@ -32,7 +32,7 @@ def test_without_max_price_every_fitting_type_is_listed(new_model):  # noqa: F81
     code, out, err = new_model([], ergo(), OREGON)
     assert code == 0, out + err
     assert "exceeds --max-price" not in out and "over budget" not in out
-    assert _table(out)[:2] == ["p5e.48xlarge", "p6-b300.48xlarge"], out
+    assert {"p5e.48xlarge", "p6-b300.48xlarge"} <= set(_table(out)), out
 
 
 def test_max_price_still_flags_what_is_above_it(new_model):  # noqa: F811
