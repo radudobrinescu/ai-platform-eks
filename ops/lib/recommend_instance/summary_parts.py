@@ -244,12 +244,17 @@ def summary_line(parts: list[str], warnings: int, C: type) -> str:
     return f"{C.DIM}Summary:{C.RESET} " + dot.join(shown)
 
 
-def placement_note(kind: str, instance: str, pinned: bool) -> str:
-    """That the deploy does not pin the instance type the recommendation
-    names: Karpenter launches what the manifest allows ("" when it is pinned:
-    --instance-type, or a group of nodes, whose manifest always is)."""
-    if pinned or kind in ("MultiNodeEndpoint", ""):
+def placement_note(kind: str, instance: str, pinned: bool, nodes: int = 1) -> str:
+    """Whether the deploy launches the instance type the recommendation
+    names: pinned (--instance-type on a VLLMEndpoint, or a group of nodes,
+    whose manifest always names its type), or not, and then how to pin it."""
+    if not kind:
         return ""
+    if kind == "MultiNodeEndpoint":
+        return (f"The deploy pins {instance}: the manifest names it (instanceType), and all {nodes} nodes of "
+                f"the group are that type.")
+    if pinned:
+        return f"The deploy pins {instance} (--instance-type): the manifest names it (instanceType)."
     how = ("the llm-d tiers cannot pin one" if kind in ("LLMDEndpoint", "LLMDDisaggEndpoint")
            else f"to pin it, add --instance-type {instance} to the --deploy command")
     return (f"The deploy does not pin {instance}: Karpenter launches a node that meets the manifest's GPU "

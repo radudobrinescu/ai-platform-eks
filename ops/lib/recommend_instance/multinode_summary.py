@@ -148,5 +148,6 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     _name, path, body, _ = build_yaml(model, vram, opt, args)
     summary = sp.summary_line([f"{opt.nodes}× {inst.name}", sp.money(opt.price_usd_h),
                                speed.split(" · ")[0].split(" (")[0]], sp.warning_count(warned), C)
-    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body))
+    out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body),
+                     placement=sp.placement_note("MultiNodeEndpoint", inst.name, True, opt.nodes))
     sp.print_lines(out)
