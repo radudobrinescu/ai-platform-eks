@@ -121,8 +121,16 @@ class TestNewModel:
         pick = next(r for r in _options(out) if r[0] == "→")
         assert pick[1] != "p5.4xlarge" and "recipe layout" not in pick[-1]
         text = " ".join(w for w in out.split() if w != "│")
-        assert "has no documented layout for 1×" in text and "it documents 1× H100 1 GPU" in text
+        # the pick runs the recipe's engine (1 GPU) on a type it does not
+        # document: a fact on the Serving row, not a warning
+        assert "Qwen3-8B's recipe, documented for H100" in text and "no documented layout" not in text
         assert "gpuNames" not in _manifest(out)["spec"]
+
+    def test_an_engine_the_recipe_does_not_document_is_a_warning(self, site, new_model):
+        site({f"/{MID}.json": doc(), f"/{MID}/hw/h100.json": rendering("h100", tp=2)})
+        out = new_model([], dense())
+        text = " ".join(w for w in out.split() if w != "│")
+        assert "⚠ Qwen3-8B's recipe has no documented layout for 1×" in text and "it documents 2× H100 TP2" in text
 
     def test_on_the_recipes_gpu_its_layout_and_flags(self, site, new_model):
         site(self.PAGES)

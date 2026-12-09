@@ -160,7 +160,10 @@ class TestEverywhere:
         p = th.step_profile(INSTANCE[name], ergo(), "mxfp4", kv, tp=tp, dp=dp, context=1024, expert_parallel=True,
                             input_tokens=768, output_tokens=256)
         if o["speculative"]:
-            p = th.with_speculative(p, 8, speculative.accepted(_ergo_recipe()))
+            # the DSpark draft (6.5 GB, conftest) runs one pass per step
+            r = _ergo_recipe()
+            p = th.with_speculative(p, 8, speculative.accepted(r), draft_bytes=6_500_000_000,
+                                    passes=speculative.draft_passes(r.speculative))
         assert o["per_user_tok_s_at_users"] == pytest.approx(th.per_user_tok_s(0, 1, p), abs=0.1)
 
 

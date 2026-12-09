@@ -253,7 +253,9 @@ class TestRecipes:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert spec["image"] == "vllm/vllm-openai:amazon-fmr-ergo" and spec["expertParallel"] is True
-        assert "no documented layout" in " ".join(w for w in out.split() if w != "│")
+        # TP8, the engine the recipe documents for B300: said on the Serving row
+        text = " ".join(w for w in out.split() if w != "│")
+        assert "Ergo's recipe, documented for B300 and H200" in text and "no documented layout" not in text
 
     def test_an_explicit_image_beats_the_recipe(self, new_model):
         spec = _manifest(new_model(["--vllm-image", "example.com/my/vllm:1"], ergo())[1])["spec"]

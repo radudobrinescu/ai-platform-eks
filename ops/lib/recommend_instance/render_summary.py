@@ -170,7 +170,8 @@ def speed_text(o: Option, vram, args, kind: str, scaling) -> str:
         n, what = serving_replicas(kind, args, scaling)
         load = math.ceil(args.target_users / n)
         over = f"; past {u.users:,} concurrent per replica the rest queue" if u.at_cap and load > u.users else ""
-        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users over {n} {what}{over}"
+        spread = f" over {n} {what}" if n > 1 else ""
+        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users{spread}{over}"
         return users_words(u, _floor(args), [fleet], capacity=False)
     asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if 1 < args.users != u.users else []
     return users_words(u, _floor(args), asked)
@@ -202,7 +203,7 @@ def context_text(model, vram, o: Option, args) -> str:
 def serving_text(kind: str, model, o: Option, args, scaling, shared: bool) -> str:
     low, high = replicas_of(kind, args, scaling)
     if kind == "LLMDEndpoint":
-        tier = (f"llm-d, scales to zero, up to {high} replicas" if low == 0
+        tier = (f"llm-d, scales to zero, up to {high} replica{'s' if high > 1 else ''}" if low == 0
                 else f"llm-d, {low}–{high} replicas (autoscaled)")
     elif kind == "LLMDDisaggEndpoint":
         prefill, decode = disagg_maxima(args, scaling)
@@ -223,7 +224,10 @@ def serving_text(kind: str, model, o: Option, args, scaling, shared: bool) -> st
         parts.append(f"pinned to {args.instance_type}")
     recipe = recipe_for(model.architecture or "", model.model_id)
     if recipe is not None:
-        parts.append(sp.recipe_words(recipe, model.model_id))
+        words = sp.recipe_words(recipe, model.model_id)
+        if recipe.layouts and o.layout.recipe_layout is None and sp.follows_documented_engine(recipe, o.layout):
+            words += f", documented for {sp.documented_gpus(recipe)}"   # not for this GPU type
+        parts.append(words)
     if getattr(args, "speculative_on", False):
         parts.append(sp.speculative_words(recipe))
     return " · ".join(parts)
@@ -306,7 +310,9 @@ def routing_shortfall(o: Option, args, kind: str, scaling) -> str:
     speed = fleet_speed(o, args, kind, scaling)
     if floor <= 0 or speed >= floor or scaling[0].slo_unmet:
         return ""
-    return (f"{n} {what} assume llm-d's routing saves replicas: at {n} the estimate is ~{speed:.0f} tok/s each, "
+    what = what.removesuffix("s") if n == 1 else what
+    return (f"{n} {what} assume{'s' if n == 1 else ''} llm-d's routing saves replicas: at {n} the estimate is "
+            f"~{speed:.0f} tok/s each, "
             f"under {floor:.0f}; {scaling[0].replicas} would hold it without that saving.")
 
 
@@ -332,7 +338,8 @@ def recipe_warnings(model, o: Option, args) -> list[str]:
         from .vllm_recipes import lookup_note
         return [lookup_note(model.model_id)]
     out = [getattr(args, "gpu_note", "")]
-    if recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", ""):
+    if (recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", "")
+            and not sp.follows_documented_engine(recipe, o.layout)):
         documented = ", ".join(f"{lay.gpus}× {gpu.split()[0]} {lay.label}" for gpu, lay in recipe.layouts.items())
         out.append(f"{sp.recipe_words(recipe, model.model_id)} has no documented layout for {o.total_gpus}× {o.instance.gpu} "
                    f"(it documents {documented}): {o.layout.label} is the recommender's own, untested by the "

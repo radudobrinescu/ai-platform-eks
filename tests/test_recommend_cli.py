@@ -55,12 +55,13 @@ def _manifest(out: str) -> dict:
 
 
 def _fleet_headline(out: str) -> tuple[int, str]:
-    """(replicas, type) of the pick: "→ 7× g6e.2xlarge" (most replicas of
-    "→ 1–6× ..."), or --verbose's "RECOMMENDED FLEET: 7× g6e.2xlarge"."""
-    m = (re.search(r"^(?:│  ✓|→) (?:\d+–)?(\d+)× (\S+)", out, flags=re.M)
+    """(replicas, type) of the pick: "✓ 7× g6e.2xlarge" (most replicas of
+    "✓ 1–6× ..."), "✓ g7e.2xlarge" for one, or --verbose's "RECOMMENDED
+    FLEET: 7× g6e.2xlarge"."""
+    m = (re.search(r"^(?:│  ✓|→) (?:(?:\d+–)?(\d+)× )?(\S+)", out, flags=re.M)
          or re.search(r"RECOMMENDED FLEET[^:]*: (\d+)× (\S+)", out))
     assert m, "no fleet headline in the output"
-    return int(m.group(1)), m.group(2)
+    return int(m.group(1) or 1), m.group(2)
 
 
 def _pick(out: str) -> str:
@@ -415,7 +416,8 @@ class TestPipelineParallelismNeverReachesTheLlmdTier:
     layout that needs pipeline parallelism must stay on vLLM, also when it is the
     fleet's layout and not only the single-instance pick."""
 
-    MODEL = dict(params_b=70.0, num_heads=25)      # 25 heads: no tensor-parallel split fits
+    # 25 heads: no tensor-parallel split fits; 320 GB: no single GPU holds a copy
+    MODEL = dict(params_b=160.0, num_heads=25)
 
     def test_an_automatic_fleet_stays_on_vllm(self, new_model):
         code, out, _err = new_model(["org/m", "--users", "100"], model=_model(**self.MODEL))
