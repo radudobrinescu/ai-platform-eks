@@ -244,29 +244,48 @@ def summary_line(parts: list[str], warnings: int, C: type) -> str:
     return f"{C.DIM}Summary:{C.RESET} " + dot.join(shown)
 
 
+def placement_note(kind: str, instance: str, pinned: bool) -> str:
+    """That the deploy does not pin the instance type the recommendation
+    names: Karpenter launches what the manifest allows ("" when it is pinned:
+    --instance-type, or a group of nodes, whose manifest always is)."""
+    if pinned or kind in ("MultiNodeEndpoint", ""):
+        return ""
+    how = ("the llm-d tiers cannot pin one" if kind in ("LLMDEndpoint", "LLMDDisaggEndpoint")
+           else f"to pin it, add --instance-type {instance} to the --deploy command")
+    return (f"The deploy does not pin {instance}: Karpenter launches a node that meets the manifest's GPU "
+            f"requirements, by availability and price, and it may be another type; {how}.")
+
+
+def _note_lines(note: str, C: type) -> list[str]:
+    return [f"        {C.DIM}{ln}{C.RESET}" for ln in textwrap.wrap(note, width=WIDTH - 8)] if note else []
+
+
 def next_lines(command: str, C: type, *, manifest_shown: bool = False,
-               verbose_hint: str = "how it was sized") -> list[str]:
-    """The command that deploys this, and how to see more."""
+               verbose_hint: str = "how it was sized", placement: str = "") -> list[str]:
+    """The command that deploys this, how to see more, and what the deploy
+    does not pin (placement_note)."""
     hints = ([] if manifest_shown else ["--show-manifest prints the manifest"]) + \
             ([f"--verbose shows {verbose_hint}"] if verbose_hint else [])
     out = [f"{C.BOLD}deploy{C.RESET}  {C.CYAN}./platformctl new-model {command} --deploy{C.RESET}"]
     if hints:
         out.append(f"        {C.DIM}{' · '.join(hints)}{C.RESET}")
-    return out
+    return out + _note_lines(placement, C)
 
 
 def ending(summary: str, command: str, args, C: type, manifest: tuple[str, str] | None,
-           verbose_hint: str = "how it was sized") -> list[str]:
+           verbose_hint: str = "how it was sized", placement: str = "") -> list[str]:
     """What closes every default output: the summary, then (with
-    --show-manifest) the manifest, then the deploy command. With --deploy the
-    deploy itself follows: it shows the manifest and asks."""
+    --show-manifest) the manifest, then the deploy command and what it does
+    not pin. With --deploy the deploy itself follows: it shows the manifest
+    and asks."""
     out = ["", summary]
     if getattr(args, "deploy", False):
-        return out
+        return out + ([""] + _note_lines(placement, C) if placement else [])
     shown = bool(getattr(args, "show_manifest", False) and manifest)
     if shown:
         out += [""] + manifest_block(*manifest, C)
-    return out + [""] + next_lines(command, C, manifest_shown=shown, verbose_hint=verbose_hint)
+    return out + [""] + next_lines(command, C, manifest_shown=shown, verbose_hint=verbose_hint,
+                                   placement=placement)
 
 
 def recipe_words(recipe, model_id: str) -> str:

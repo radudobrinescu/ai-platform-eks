@@ -40,9 +40,6 @@ def _no_ec2_offerings(monkeypatch):
         yield
         return
     monkeypatch.setattr(cli, "resolve_offerings", lambda *a, **k: None, raising=False)
-    # Nor which other regions offer a type (the recipe's GPUs): unknown, not said.
-    from recommend_instance import pricing
-    monkeypatch.setattr(pricing, "regions_offering", lambda *a, **k: None)
     # Nor the account's EC2 vCPU quotas (quotas.check): unknown, so nothing is said.
     from recommend_instance import quotas
     monkeypatch.setattr(quotas, "check", lambda *a, **k: None)

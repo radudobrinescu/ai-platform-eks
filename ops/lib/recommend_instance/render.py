@@ -414,10 +414,15 @@ def print_human(
     pick_name = pick_line(banner_opt, kind, args, fleet, price_src, _palette(False)).split(" · ")[0][2:]
     out += ["", sp.summary_line([pick_name, short_cost(banner_opt, kind, args, fleet),
                                  short_speed(banner_opt, vram, args, kind, fleet)], len(warned), C)]
+    placement = sp.placement_note(kind, banner_opt.instance.name, bool(getattr(args, "instance_type", None))
+                                  and kind == "VLLMEndpoint")
     if not getattr(args, "deploy", False):
         out += [""] + sp.manifest_block(yaml_path, yaml_body, C)
-        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="")
+        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="",
+                                    placement=placement)
         out.append(f"        {C.DIM}remove it later: ./platformctl new-model --undeploy {name}{C.RESET}")
+    elif placement:
+        out += [""] + [f"        {C.DIM}{ln}{C.RESET}" for ln in textwrap.wrap(placement, width=sp.WIDTH - 8)]
     sp.print_lines(out)
 
 
