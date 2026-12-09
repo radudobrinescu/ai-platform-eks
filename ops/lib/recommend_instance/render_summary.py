@@ -23,7 +23,7 @@ from .render import (COLD_START_MAX_S, _deploy_command, _disagg_role_layouts, _d
                      _expand_extra_args, _no_price_flag, build_endpoint_yaml, cold_start_seconds,
                      disagg_maxima, int4_alternative, llmd_replica_range, pick_tier, resolve_kind,
                      table_options)
-from .scaling import MIN_USABLE_TOK_S, ScalingRecommendation, users_at_once
+from .scaling import MIN_USABLE_TOK_S, ScalingRecommendation
 from .throughput import per_user_tok_s
 from .ux import _palette, _should_use_colour
 
@@ -164,29 +164,25 @@ def fleet_speed(o: Option, args, kind: str, scaling) -> float:
     return _speed(o, load)
 
 
-def speed_text(o: Option, vram, args, kind: str, scaling) -> str:
-    u = users_at_once(o, vram, args.safety_margin, _floor(args))
+def speed_text(o: Option, args, kind: str, scaling) -> str:
+    """The speed for one user, and at the load asked for (--users). No most
+    users a replica serves: that depends on the prompts and contexts a
+    deployment sees, so it is measured, not promised."""
     if scaling and args.target_users:
         n, what = serving_replicas(kind, args, scaling)
-        load = math.ceil(args.target_users / n)
-        over = f"; past {u.users:,} concurrent per replica the rest queue" if u.at_cap and load > u.users else ""
         spread = f" over {n} {what}" if n > 1 else ""
-        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users{spread}{over}"
-        return users_words(u, _floor(args), [fleet], capacity=False)
-    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if 1 < args.users != u.users else []
-    return users_words(u, _floor(args), asked)
+        fleet = f"~{fleet_speed(o, args, kind, scaling):.0f} tok/s each at {args.target_users:,} concurrent users{spread}"
+        return users_words(_speed(o, 1), _floor(args), [fleet])
+    asked = [f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} concurrent users"] if args.users > 1 else []
+    return users_words(_speed(o, 1), _floor(args), asked)
 
 
-def users_words(u, floor: float, extra: list[str], capacity: bool = True) -> str:
-    """"~89 tok/s for one user · ~24 tok/s each at 64 concurrent users (max;
-    more queue) (estimated, ±35%)": one user, `extra`, then (with `capacity`)
-    the most concurrent users."""
-    parts = [f"~{u.one_user:.0f} tok/s for one user", *extra]
-    if capacity and u.at_cap and u.users > 1:
-        parts.append(f"~{u.speed:.0f} tok/s each at {u.users:,} concurrent users (max; more queue)")
-    elif capacity and u.users > 1:
-        parts.append(f"{floor:.0f} tok/s or more each for up to {u.users:,} concurrent users")
-    elif capacity and u.one_user < floor:
+def users_words(one_user: float, floor: float, extra: list[str]) -> str:
+    """"~89 tok/s for one user · ~31 tok/s each at 64 concurrent users
+    (estimated, ±35%)": one user, then `extra` (the load asked for); for one
+    user alone, whether it is under a usable speed."""
+    parts = [f"~{one_user:.0f} tok/s for one user", *extra]
+    if not extra and one_user < floor:
         parts.append(f"below a usable {floor:.0f} tok/s")
     return " · ".join(parts) + f" ({sp.band()})"
 
@@ -562,7 +558,7 @@ def short_speed(o: Option, vram, args, kind: str, fleet) -> str:
         return f"~{fleet_speed(o, args, kind, fleet):.0f} tok/s each at {args.target_users:,} users"
     if args.users > 1:
         return f"~{_speed(o, args.users):.0f} tok/s each at {args.users:,} users"
-    return f"~{users_at_once(o, vram, args.safety_margin, _floor(args)).one_user:.0f} tok/s for one user"
+    return f"~{_speed(o, 1):.0f} tok/s for one user"
 
 
 def short_cost(o: Option, kind: str, args, fleet) -> str:
@@ -600,7 +596,7 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     pick = [pick_line(o, kind, args, fleet, price_src, C)]
     if replicas_of(kind, args, fleet)[1] > 1:
         pick += sp.detail("Cost", cost_text(o, kind, args, fleet, price_src), C)
-    pick += sp.detail("Speed", speed_text(o, vram, args, kind, fleet), C)
+    pick += sp.detail("Speed", speed_text(o, args, kind, fleet), C)
     pick += sp.detail("Context", context_text(model, vram, o, args), C)
     pick += sp.detail("Serving", serving_text(kind, model, o, args, fleet, shared), C)
     pick += sp.detail("Weights", weights_text(vram, o, args, kind, shared, model), C)

@@ -500,13 +500,13 @@ def _verbose_fleets(scaling, args, C) -> tuple[list[str], bool]:
         notes = (["does not reach the speed at any load"] if s.slo_unmet else []) \
             + (["no native kernels for this precision"] if o.quant_warning else []) \
             + ([_place_note(o, args)] if _place_note(o, args) else [])
-        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o), str(s.effective_capacity),
+        cells = (o.instance.name, sp.gpus_text(o.instance, o.total_gpus), _layout_cell(o),
                  str(s.replicas), f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?")
         entries.append((s.fleet_cost_usd_h, s is best_s, cells, " · ".join(notes)))
         if len(entries) == args.limit:
             break
-    lines, common = _priced_table(entries, ("Instance", "GPUs", "Layout", "Users each", "Replicas", "tok/s",
-                                            "fleet $/hr", "fleet $/mo"), {4, 5, 6}, C)
+    lines, common = _priced_table(entries, ("Instance", "GPUs", "Layout", "Replicas", "tok/s each",
+                                            "fleet $/hr", "fleet $/mo"), {4, 5}, C)
     return lines, common
 
 

@@ -192,17 +192,10 @@ class UsersAtOnce:
     at_cap:   bool      # `users` is the most it runs at once (--max-num-seqs x engines, or the KV cache)
 
 
-def users_at_once(opt: Option, vram: VramEstimate, safety_margin: float, floor: float) -> UsersAtOnce:
-    """The most users one replica runs at once while each gets `floor` tok/s:
-    at most what vLLM runs together (_max_concurrency_for_option: the
-    running-sequence limit of every engine, or what the KV cache holds); more
-    wait in the queue. No utilization headroom: this is what it can do."""
-    cap = _max_concurrency_for_option(opt, vram, safety_margin)
-    return users_for(lambda n: per_user_tok_s(opt.single_stream_tok_s, n, opt.step), cap, floor)
-
-
 def users_for(speed, cap: int, floor: float) -> UsersAtOnce:
-    """users_at_once for a speed curve `speed(users)` and at most `cap` at once."""
+    """The most users one replica runs at once, at most `cap` (vLLM's
+    running-sequence limit or the KV cache), while each gets `floor` tok/s on
+    the speed curve `speed(users)`: what fleet sizing plans with."""
     cap = max(1, cap)
     one = speed(1)
     if floor <= 0 or speed(cap) >= floor:
