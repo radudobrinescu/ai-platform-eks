@@ -72,7 +72,7 @@ spec:
               set -eu
               pip install --no-cache-dir --target=/pydeps \
                   kubernetes==37.0.3 \
-                  psycopg[binary]==3.3.9
+                  psycopg[binary]==3.3.10
           volumeMounts:
             - name: pydeps
               mountPath: /pydeps
