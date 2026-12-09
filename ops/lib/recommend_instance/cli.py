@@ -9,28 +9,25 @@ import re
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, multinode, quotas, speculative
+from . import cache, choice, multinode, quotas, speculative
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
 from .paths import is_valid_hf_model_id, is_valid_image_ref, is_valid_instance_type
 from .pricing import detect_region, resolve_offerings, resolve_prices
 from . import context
-from .recipes import recipe_for, restrict_to_documented
+from .recipes import documented_gpus, drop_unsupported, recipe_for
 from .vllm_support import explain, unsupported_reason
 from .recommend import apply_deployed_layouts, find_options, host_memory_required_gib
-from .render import print_human, print_json
+from .render import choice_json, print_human, print_json
 from .scaling import (
     DEFAULT_INPUT_TOKENS,
     DEFAULT_OUTPUT_TOKENS,
     DEFAULT_TARGET_TOK_S,
-    MAX_FLOOR_PREMIUM,
     MIN_USABLE_TOK_S,
     DEFAULT_UTILIZATION_FACTOR,
     WORKLOAD_PRESETS,
     ScalingRecommendation,
-    _max_concurrency_for_option,
-    _slo_capacity,
     compute_scaling,
 )
 from .vram import estimate_vram
@@ -164,7 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nodes", type=int, default=None, metavar="N",
                    help="Serve the model across N nodes (2 to 8) as a MultiNodeEndpoint: tensor "
                         "parallel inside a node, pipeline parallel across them, EFA between them. "
-                        "Default: only when no single instance type holds the model.")
+                        "Default: groups of nodes are weighed next to single nodes, and one is "
+                        "the pick when it serves best.")
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
                         "(autoscaling / scale to zero), llm-d-disagg=LLMDDisaggEndpoint "
@@ -272,38 +270,31 @@ def _no_fit_on_pinned(args, inst, vram, opts, model, prices) -> str:
             f"  To fit: {where}; a larger type; a smaller --quant or checkpoint; or a shorter --seq.")
 
 
-def _cheapest_usable(opts: list, floor: float):
-    """The cheapest option whose users get at least `floor` tok/s each, unless
-    it costs more than MAX_FLOOR_PREMIUM times the cheapest that fits: then the
-    cheapest (the output says what the faster one would cost). The cheapest of
-    all when none is fast enough (a fleet, or a note, takes it from there)."""
-    if floor > 0 and opts:
-        cap = opts[0].price_usd_h * MAX_FLOOR_PREMIUM
-        for o in opts:
-            if o.per_user_tok_s_at_users >= floor:
-                return o if o.price_usd_h <= cap else opts[0]
-    return opts[0]
-
-
-def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str = "") -> int:
-    """Recommend (and with --deploy, commit) a MultiNodeEndpoint."""
+def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str = "",
+                     chosen: "choice.Candidate | None" = None) -> int:
+    """Recommend (and with --deploy, commit) a MultiNodeEndpoint: `chosen`,
+    the pick among every candidate (main), or with --nodes / a pinned type no
+    single node of holds the model, the pick among those groups."""
     problem = multinode.check_request(args)
     if problem:
         sys.exit(f"error: {problem}")
-    found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
-                              nodes=args.nodes, instance_type=args.instance_type)
-    args.gpu_names, args.gpu_note, args.untested_group = (), "", None
-    if not args.instance_type:
-        found, args.gpu_names, args.gpu_note = restrict_to_documented(
-            recipe_for(model.architecture or "", model.model_id), found, lambda o: o.instance.gpu)
-        # The recipe's own multi-node layout when some type that fits runs
-        # it; the cheaper, untested group becomes a Tip.
-        found, args.untested_group = multinode.prefer_recipe_layout(model, found)
-    if not found:
-        where = f" on {args.instance_type}" if args.instance_type else ""
-        sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
-                 f"(it needs ~{vram.total_gb:,.0f} GiB). Use more nodes or larger nodes.")
-    opt = found[0]
+    if chosen is None:
+        recipe = recipe_for(model.architecture or "", model.model_id)
+        found = multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin,
+                                  nodes=args.nodes, instance_type=args.instance_type)
+        args.gpu_names, args.gpu_note = (), ""
+        if not args.instance_type:
+            found, args.gpu_note = drop_unsupported(recipe, found, lambda o: o.instance.gpu)
+            args.gpu_names = documented_gpus(recipe)
+        if not found:
+            where = f" on {args.instance_type}" if args.instance_type else ""
+            sys.exit(f"error: {args.model} does not fit across {args.nodes} nodes{where} "
+                     f"(it needs ~{vram.total_gb:,.0f} GiB). Use more nodes or larger nodes.")
+        cands = choice.candidates(model, recipe, [], None, found, args, prices)
+        pins = choice.pins_hardware(recipe) and not args.instance_type
+        chosen = choice.choose(cands, pins=pins)
+        args.choice = (cands, chosen, pins)
+    opt = chosen.group
     _launch_check(args, opt.instance, opt.nodes)
     if args.json:
         import json
@@ -319,6 +310,7 @@ def _serve_multinode(model, vram, args, prices, *, forced: bool, price_src: str 
             "max_num_seqs": lay.max_seqs,
             "efa_per_node": multinode.efa_interfaces(opt.instance), "price_usd_h": round(opt.price_usd_h, 4),
             "need_gib": round(vram.total_gb, 1), "per_node_gib": round(opt.per_node_gb, 1)},
+                          "choice": choice_json(args),
                           "launch_check": quotas.as_json(args.quota)}, indent=2))
     else:
         multinode.print_recommendation(model, vram, opt, args, forced, prices, price_src)
@@ -610,15 +602,13 @@ def main(argv: list[str] | None = None) -> int:
     wants_pd = getattr(args, "tier", "auto") == "llm-d-disagg"
     args.gpu_names, args.gpu_note = (), ""
     if not args.instance_type:
-        # PD support first: the aggregate recipe's documented GPU types must
-        # not hide the types that have a disaggregated rendering.
         if wants_pd:
             opts, pd_note = restrict_to_disaggregated(model, recipe, opts, tp_pin=args.tp)
             if pd_note:
                 args.gpu_note = pd_note
-        opts, args.gpu_names, documented_note = restrict_to_documented(
-            recipe, opts, lambda o: o.instance.gpu)
-        args.gpu_note = " ".join(x for x in (args.gpu_note, documented_note) if x)
+        opts, unsupported_note = drop_unsupported(recipe, opts, lambda o: o.instance.gpu)
+        args.gpu_note = " ".join(x for x in (args.gpu_note, unsupported_note) if x)
+        args.gpu_names = documented_gpus(recipe)
     # The throughput of the layout the manifest will carry, not of plain TP,
     # and the sequences each engine runs at once (--max-num-seqs).
     from .render import _expand_extra_args
@@ -626,21 +616,16 @@ def main(argv: list[str] | None = None) -> int:
                                   user_args=tuple(_expand_extra_args(list(args.extra_arg or []))), vram=vram,
                                   kind=("LLMDDisaggEndpoint"
                                         if getattr(args, "tier", "auto") == "llm-d-disagg" else None))
-    opts = _with_speculative(opts, recipe_for(model.architecture or "", model.model_id), args)
-    best  = _cheapest_usable(opts, args.speed_floor) if opts and not args.instance_type else (opts[0] if opts else None)
-    _settle_speculative(best, recipe_for(model.architecture or "", model.model_id), args)
-    # No single instance type holds the model: a group of nodes may.
-    if best is None and not args.instance_type:
-        if multinode.options(model, vram, prices=prices, safety_margin=args.safety_margin):
-            return _serve_multinode(model, vram, args, prices, forced=False, price_src=price_src)
+    opts = _with_speculative(opts, recipe, args)
 
     # --instance-type: pin the exact type. Resolve it against the *fitting* set
     # (find_options already dropped every instance the model can't fit — per-GPU
-    # VRAM, attention-head divisibility, or host RAM). If the pin isn't in that
-    # set the model cannot run on it, so ABORT with a clear reason instead of
+    # VRAM, attention-head divisibility, or host RAM). If no node of it holds
+    # the model, a group of it may; else ABORT with a clear reason instead of
     # emitting a manifest that would OOM (CrashLoopBackOff) or hang Pending. If
     # it fits, size the manifest to the PINNED type (its gpuCount/TP), not the
     # auto-picked best — so gpuCount can't drift from the pinned hardware.
+    pinned = None
     if args.instance_type:
         inst = next((i for i in INSTANCES if i.name == args.instance_type), None)
         if inst is None:
@@ -667,44 +652,51 @@ def main(argv: list[str] | None = None) -> int:
                 f"memory while loading) and {args.instance_type} has {inst.mem_gb} GiB. Use a larger size of the "
                 f"same family, or drop --instance-type.")
         if pinned is None:
+            if multinode.check_request(args) is None and multinode.options(
+                    model, vram, prices=prices, safety_margin=args.safety_margin, instance_type=args.instance_type):
+                return _serve_multinode(model, vram, args, prices, forced=False, price_src=price_src)
             sys.exit(_no_fit_on_pinned(args, inst, vram, opts, model, prices))
-        best = pinned
 
-    # Auto-fleet decision: can the best instance handle all requested users
-    # on its own? If yes → single-instance. If no → fleet mode.
-    # With --target-tok-s set, also check the SLO capacity.
-    scaling: list[ScalingRecommendation] | None = None
-
-    if best is not None and opts and args.users > 1:
-        max_conc = _max_concurrency_for_option(best, vram, args.safety_margin)
-        effective_cap = max(1, int(max_conc * args.utilization))
-
-        # Speed check: does the best instance give each user the target (or, with
-        # none given, a usable speed) at this load?
-        if args.speed_floor > 0:
-            slo_cap, _, slo_unmet = _slo_capacity(
-                best.single_stream_tok_s, args.speed_floor, effective_cap, best.step,
-            )
-            effective_cap = min(effective_cap, slo_cap)
-
-        # A fleet when the best single instance cannot hold all users at the
-        # speed, or when replicas of a smaller type cost less than it does
-        # (600 users of a 7B model: a few 1-GPU nodes, not one 8-GPU node).
-        # With --instance-type the fleet is sized on the pinned type only: the
-        # manifest pins that type, so its replica count must be the pinned
-        # type's, not the cheapest fleet's on some other hardware.
+    # Every way to serve it here, and the pick (choice.py): one node of each
+    # type (with --users, the replicas each needs), and groups of nodes
+    # whenever a MultiNodeEndpoint can serve the request. With
+    # --instance-type the fleet is sized on the pinned type only: the
+    # manifest pins that type, so its replica count must be the pinned
+    # type's, not the cheapest fleet's on some other hardware.
+    fleets = None
+    if opts and args.users > 1:
         fleets = compute_scaling(
-            opts=[best] if args.instance_type else opts,
+            opts=[pinned] if pinned is not None else opts,
             vram=vram,
             target_users=args.users,
             utilization_factor=args.utilization,
             safety_margin=args.safety_margin,
             target_tok_s=args.speed_floor,
-        )
-        cheaper_fleet = bool(fleets) and fleets[0].fleet_cost_usd_h < best.price_usd_h - 1e-9
-        if fleets and (args.users > effective_cap or cheaper_fleet):
-            args.target_users = args.users
-            scaling = fleets
+        ) or None
+    groups = []
+    if not args.instance_type:
+        groups, _ = drop_unsupported(recipe, multinode.options(model, vram, prices=prices,
+                                                               safety_margin=args.safety_margin),
+                                     lambda g: g.instance.gpu)
+        problem = multinode.check_request(args)
+        if problem and groups and not opts:
+            sys.exit(f"error: {problem}")      # only a group holds it, and the flags rule one out
+        if problem:
+            groups = []
+    cands = choice.candidates(model, recipe, opts, fleets, groups, args, prices)
+    pins = choice.pins_hardware(recipe) and not args.instance_type
+    pick = (next((c for c in cands if c.option is pinned), None) if pinned is not None
+            else choice.choose(cands, pins=pins))
+    args.choice = (cands, pick, pins)
+    if pick is not None and pick.group is not None:
+        return _serve_multinode(model, vram, args, prices, forced=False, price_src=price_src, chosen=pick)
+    best = pick.option if pick is not None else None
+    _settle_speculative(best, recipe, args)
+    # With --users the pick is a fleet, of one replica or more (scaling[0] is the pick).
+    scaling: list[ScalingRecommendation] | None = None
+    if pick is not None and pick.fleet is not None:
+        args.target_users = args.users
+        scaling = [pick.fleet] + [s for s in fleets if s is not pick.fleet]
 
     # A target no option reaches: say so, and what the fastest one gives.
     if best is not None and args.target_tok_s > 0 and best.per_user_tok_s_at_users < args.target_tok_s \

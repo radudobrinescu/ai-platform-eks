@@ -177,10 +177,14 @@ class TestNewModel:
         extra = _manifest(out)["spec"]["extraArgs"]
         assert extra[extra.index("--moe-backend") + 1] == "deep_gemm_mega_moe" and "marlin" not in extra
 
-    def test_without_a_documented_type_here_any_type_that_fits_is_used_and_said(self, new_model):
+    def test_without_a_documented_type_here_the_closest_is_used_and_said(self, new_model):
+        # No H200 or B300 here: B200 has B300's compute capability (choice.closeness).
         code, out, _ = new_model([], ergo(), PARIS)
         assert code == 0 and "gpuNames" not in _manifest(out)["spec"]
-        assert "none of the GPU types the model's recipe documents" in out
+        text = " ".join(w for w in out.split() if w != "│")
+        assert re.search(r"^│  ✓ p6-b200\.48xlarge", out, flags=re.M)
+        assert "Ergo's recipe was published for B300 and H200; eu-north-1 offers neither" in text
+        assert "same GPU architecture as the recipe's B300" in text
 
     def test_an_explicit_instance_type_wins(self, new_model):
         _, out, _ = new_model(["--instance-type", "p6-b200.48xlarge"], ergo(), STOCKHOLM)

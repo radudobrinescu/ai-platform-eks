@@ -80,7 +80,7 @@ class TestRecommendations:
         # nodes), which MultiNodeEndpoint does not run.
         _, out, _ = new_model([], ergo(), FRANKFURT)
         text = " ".join(w for w in out.split() if w != "│")
-        assert "documents only multi_node_dep" in text and "untested" in text
+        assert "documents only multi_node_dep" in text and "tested" not in text
 
     def test_without_the_list_nothing_is_left_out(self, new_model):
         _, out, _ = new_model([], ergo(), None)

@@ -80,6 +80,7 @@ def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, p
     out.append(getattr(args, "quota_note", ""))
     out.append(recipe_layout_note(model, opt, args))
     out.append(getattr(args, "gpu_note", ""))
+    out += group_warnings(model, args)
     if "⚠" in price_src:
         out.append(f"Prices are a static list, not {args.region}'s: --refresh-prices with AWS credentials.")
     if not getattr(args, "stream_from_cache", False) and dedicated_nodepool(inst) != "gpu-large" \
@@ -92,18 +93,14 @@ def warnings(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args, p
     return out + [w for w in model.warnings if "multi-modal" not in w]
 
 
-def untested_group_text(model: ModelSpec, pick: MultiNodeOption, group: MultiNodeOption | None, args) -> str:
-    """The cheaper group multinode.prefer_recipe_layout left out for the
-    recipe's layout, and the command for it ("" when there is none)."""
-    from .render_summary import _switched_command
-    if group is None:
-        return ""
-    cmd = _switched_command(args, model.model_id, ("--nodes", str(group.nodes),
-                                                   "--instance-type", group.instance.name))
-    saving = 100 * (1 - group.price_usd_h / pick.price_usd_h)
-    return (f"{group.nodes}× {group.instance.name} ({label(deployed(group, model, args))}) at "
-            f"{sp.money(group.price_usd_h)}, {saving:.0f}% less, runs a layout the recipe does not document "
-            f"(untested): ./platformctl new-model {cmd}")
+def group_warnings(model: ModelSpec, args) -> list[str]:
+    """The pick's: on a GPU other than the recipe's (when the recipe ties the
+    model to its hardware), and that all its nodes must launch at once."""
+    from . import choice
+    from .render_summary import pick_warning
+    chosen = getattr(args, "choice", None)
+    recipe = recipe_for(model.architecture or "", model.model_id)
+    return [pick_warning(model, recipe, args), choice.group_warning(chosen[1]) if chosen and chosen[1] else ""]
 
 
 def cheaper_line(model: ModelSpec, opt: MultiNodeOption, args, prices, C: type) -> str:
@@ -124,7 +121,7 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     """The default output for a group of nodes."""
     from .render import _deploy_command
     from .ux import _palette, _should_use_colour
-    from .render_summary import load_words, sizing_tip
+    from .render_summary import alternatives_table, load_words, options_note, sizing_tip
     C = _palette(_should_use_colour(args))
     inst = opt.instance
     origin = f", {sp.price_origin(price_src, args.region)}" if price_src else ""
@@ -139,8 +136,10 @@ def print_summary(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, ar
     pick += sp.detail("Weights", weights_text(vram, opt, args), C)
     warned = sp.warning_lines(warnings(model, vram, opt, args, price_src), C)
     out += sp.section("Recommendation", f"{load_words(args, None)} · {opt.nodes} nodes", pick + warned, C)
-    tips = [untested_group_text(model, opt, getattr(args, "untested_group", None), args), sizing_tip(args),
-            "" if forced else cheaper_line(model, opt, args, prices, C)]
+    table, common, rows = alternatives_table(args, C)
+    if table:
+        out += [""] + sp.section("Options", options_note(args, model, rows, common), table, C)
+    tips = [sizing_tip(args), "" if forced else cheaper_line(model, opt, args, prices, C)]
     tips = [t for t in tips if t]
     if tips:
         out.append("")

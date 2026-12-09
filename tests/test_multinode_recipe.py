@@ -227,10 +227,10 @@ def test_the_strategies_are_read_from_the_recipe():
 
 
 class TestPreferTheRecipesLayout:
-    """Without --instance-type, the cheapest group that runs the recipe's own
-    multi-node layout, as the recipe's documented GPU types are for one node.
-    The cheaper group it passes over is a Tip with its command; with no group
-    on the recipe's layout every group stays, as before."""
+    """Without --instance-type, a group that runs the recipe's own multi-node
+    layout comes before one that does not (choice.choose); the cheaper group
+    it passes over is a row of the options table. With no group on the
+    recipe's layout the cheapest stays, as before."""
 
     def _cheapest(self, site, new_model) -> str:
         """The group's type with no recipe at all: the cheapest that fits."""
@@ -245,29 +245,28 @@ class TestPreferTheRecipesLayout:
               f"/{MODEL_ID}/hw/{hardware}.json": {"alternatives": {strategy: "x"}},
               f"/{MODEL_ID}/hw/{hardware}/strategies/{strategy}.json": rendering(strategy, hardware)})
 
-    def test_the_recipes_layout_over_a_cheaper_untested_group(self, site, new_model):
+    def _rows(self, out: str) -> list[str]:
+        return [ln for ln in out.splitlines() if "[" in ln and "nodes]" in ln]
+
+    def test_the_recipes_layout_over_a_cheaper_group(self, site, new_model):
         cheapest = self._cheapest(site, new_model)
         assert cheapest != "p5.48xlarge", "precondition: a cheaper group fits"
         self._serve(site)
         out = new_model([])
         spec = _spec(out)
         assert (spec["instanceType"], spec["nodes"], spec["gpuCount"]) == ("p5.48xlarge", 2, 8)
-        text = _text(out)
-        assert "untested for this model" not in text
-        tip = text.split("› ", 1)[1]
-        assert tip.startswith(f"2× {cheapest} (")
-        assert "runs a layout the recipe does not document (untested)" in tip
-        assert f"./platformctl new-model {MODEL_ID} --nodes 2 --instance-type {cheapest}" in tip
+        pick = next(r for r in self._rows(out) if "[recommended]" in r)
+        other = next(r for r in self._rows(out) if f"× {cheapest}" in r)
+        assert "[recipe layout]" in pick and "[recipe layout]" not in other
+        assert "tested" not in _text(out)
 
-    def test_the_tips_group_is_cheaper_and_deploys_as_named(self, site, new_model):
+    def test_the_cheaper_group_deploys_as_listed(self, site, new_model):
         self._serve(site)
-        tip = _text(new_model([])).split("› ", 1)[1]
-        nodes, itype = tip.split(" (", 1)[0].split("× ")
-        price = float(tip.split(" at $", 1)[1].split("/hr", 1)[0].replace(",", ""))
-        assert price < 2 * STATIC_PRICES["p5.48xlarge"]
+        row = next(r for r in self._rows(new_model([])) if "[recommended]" not in r)
+        nodes, itype = row.lstrip("│ ").split()[0].split("×")[0], row.lstrip("│ ").split()[1]
         again = new_model(["--instance-type", itype])
         assert (str(_spec(again)["nodes"]), _spec(again)["instanceType"]) == (nodes, itype)
-        assert "untested for this model" in _text(again)
+        assert "the recommender's own" in _text(again)
 
     def test_tensor_parallel_across_nodes_counts_as_the_recipes_layout(self, site, new_model):
         self._serve(site, "multi_node_tp")
@@ -289,7 +288,7 @@ class TestPreferTheRecipesLayout:
         out = new_model([])
         assert _spec(out)["instanceType"] == cheapest
         text = _text(out)
-        assert "untested for this model" in text and "runs a layout the recipe does not document" not in text
+        assert "the recommender's own" in text and "tested" not in text
 
     def test_no_multi_node_strategy_the_cheapest_stays(self, site, new_model):
         cheapest = self._cheapest(site, new_model)
