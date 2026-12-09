@@ -31,7 +31,7 @@ resource "helm_release" "argocd_selfmanaged" {
   chart      = "argo-cd"
   # Pinned: without a version every new install takes whatever chart is newest
   # that day, so two installs of the same commit could run different Argo CD.
-  version          = "10.20.6" # Argo CD v3.6.1
+  version          = "10.20.6" # Argo CD v3.6.4
   namespace        = "argocd"
   create_namespace = true
 
