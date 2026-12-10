@@ -38,7 +38,9 @@ def test_sizes_match_ec2(name, gpus, vram, vcpu, mem):
 
 KARPENTER = os.path.join(ROOT, "terraform/30.eks/30.cluster/karpenter")
 # Requirements that do not depend on the instance type.
-NOT_ABOUT_THE_TYPE = {"kubernetes.io/arch", "kubernetes.io/os", "karpenter.sh/capacity-type"}
+NOT_ABOUT_THE_TYPE = {"kubernetes.io/arch", "kubernetes.io/os", "karpenter.sh/capacity-type",
+                      # a platform label (Exists: every type), not an instance property
+                      "ai-platform/efa"}
 
 
 def _nodepool_requirements(pool):
@@ -55,7 +57,8 @@ def _nodepool_requirements(pool):
         base = re.search(rf"{name}_base\s*=\s*(\[[^\]]*\])", tf).group(1)
         doc = doc.replace("${" + name + "}", base)
     reqs = yaml.safe_load(re.sub(r"\$\{\w+\}", "x", doc))["spec"]["template"]["spec"]["requirements"]
-    by_key = {r["key"]: (r["operator"], [str(v) for v in r["values"]]) for r in reqs}
+    # Exists has no values (ai-platform/efa, tests/test_efa_nodes.py).
+    by_key = {r["key"]: (r["operator"], [str(v) for v in r.get("values", [])]) for r in reqs}
     assert len(by_key) == len(reqs), f"{pool}: a requirement key is repeated"
     return by_key
 
