@@ -1387,3 +1387,44 @@ def test_an_e2e_teardown_deletes_its_model_cache():
     s = Subject.__new__(Subject)
     s.region, s.env = "eu-central-1", "e2efd1"
     assert s._env()["PLATFORM_DELETE_MODEL_CACHE"] == "1"
+
+
+def _restarting(ns, name, container="vllm", restarts=3):
+    """Between two back-offs a crash-looping container is Running again (loading),
+    not in CrashLoopBackOff, and its pod is not Ready."""
+    st = {"conditions": [{"type": "Ready", "status": "False"}],
+          "containerStatuses": [{"name": container, "restartCount": restarts, "state": {"running": {}},
+                                 "lastState": {"terminated": {"reason": "Error", "exitCode": 1}}}]}
+    return {"metadata": {"namespace": ns, "name": name}, "status": st}
+
+
+def test_crash_looping_also_picks_a_restarting_container_between_back_offs():
+    """2026-12-10: the streamed SmolLM2 pod crash-looped in both fresh runs, but at
+    diagnose time it was Running between back-offs, so no crash log was kept and
+    the cause could not be read once the clusters were gone."""
+    import checks
+    pods = [_restarting("inference", "smollm2-vllm-1"),
+            _restarting("inference", "fresh-1", restarts=0),       # never restarted: not a crash
+            dict(_restarting("inference", "ok-1"), status={**_restarting("inference", "ok-1")["status"],
+                                                            "conditions": [{"type": "Ready", "status": "True"}]})]
+    assert checks.crash_looping(pods) == [("inference", "smollm2-vllm-1", "vllm")]
+
+
+def test_diagnose_keeps_the_argo_cd_error_whole(monkeypatch):
+    """2026-12-10: the report read 'ComparisonError: Failed to load target state:
+    failed to generate manifest for so' (80 characters of the operation message);
+    the reason was in the app's conditions, which diagnose did not read."""
+    import checks
+    reason = ("Failed to load target state: failed to generate manifest for source 1 of 1: rpc error: code = Unknown "
+              "desc = Manifest generation error (cached): workloads/models/inference/x.yaml: yaml: line 3: mapping")
+    app = {"metadata": {"name": "models-inference"},
+           "status": {"sync": {"status": "Synced"}, "health": {"status": "Progressing"},
+                      "conditions": [{"type": "ComparisonError", "message": reason}],
+                      "operationState": {"message": "ComparisonError: " + reason}}}
+
+    def fake(*args):
+        return {"items": [app]} if args[:2] == ("get", "applications") else {"items": []}
+    monkeypatch.setattr(checks, "kubectl_json", fake)
+    monkeypatch.setattr(checks, "log", lambda *_: None)
+    out = checks.diagnose()
+    assert "ComparisonError: " + reason in out, out
