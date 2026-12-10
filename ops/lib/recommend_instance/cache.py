@@ -97,10 +97,6 @@ def extra_env_lines(weights_gb: float, recipe_env: tuple[tuple[str, str], ...] =
     return ["  extraEnv:   # environment of the vLLM container", *lines] if lines else []
 
 
-def weights_prefix(model_id: str) -> str:
-    return f"{WEIGHTS_ROOT}/{model_id}/"
-
-
 def complete_marker_key(model_id: str) -> str:
     return f"{WEIGHTS_ROOT}/.complete/{model_id}.json"
 

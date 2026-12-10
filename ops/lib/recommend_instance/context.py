@@ -42,13 +42,6 @@ def resolve(seq: int | None, window: int, rope_scaled: bool) -> tuple[int, int, 
     return seq, seq, ""
 
 
-def kv_bytes_per_token(model, kv_q: str) -> float:
-    """KV cache bytes per token of a long sequence (layers that keep only a
-    sliding window add nothing once it is full)."""
-    from .vram import kv_bytes
-    return kv_bytes(model, kv_q, 1_000_000) / 1_000_000
-
-
 def kv_replication(model, tp: int) -> float:
     """Copies of each token's KV cache a tensor-parallel group of `tp` GPUs
     holds: vLLM copies the KV heads when TP exceeds them, and an MLA latent

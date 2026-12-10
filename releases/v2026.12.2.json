@@ -11,6 +11,7 @@
   "required_tfvars": [],
   "manual_steps": [
     "Terraform 1.7.0 or newer is required (terraform version). Upgrade it before running the upgrade.",
+    "The EKS API allowlist (cluster_endpoint_public_access_cidrs in <env>.tfvars) now takes ranges of /16 or narrower. If yours has a broader one, replace it with narrower ranges before the upgrade, or the plan stops.",
     "Karpenter replaces every GPU node of the gpu-inference node pool once, one node at a time, and the model on each loads again (minutes for a small model, 10 to 30 minutes for a large one): the pool gains a label for nodes launched with EFA interfaces. Models on p5, p5e, p5en, p6-b200 or p6-b300 nodes move to the new gpu-large node pool the same way. Upgrade at a quiet time. The nodes this affects: kubectl get nodes -l karpenter.sh/nodepool=gpu-inference -L node.kubernetes.io/instance-type",
     "LiteLLM now scales with a HorizontalPodAutoscaler (2 to 10 replicas). While Argo CD applies the change it can run on one replica for up to a minute.",
     "./platformctl down now keeps the S3 model cache by default, so the next up reuses the cached weights; it asks in a terminal, and PLATFORM_DELETE_MODEL_CACHE=1 deletes the cache with the cluster. A kept cache is billed as S3 storage until you delete it."

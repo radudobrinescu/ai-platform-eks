@@ -117,8 +117,12 @@ jobs:
           pip install yamllint==1.38.0
       - name: yamllint (relaxed — long lines/indent allowed, only real errors fail)
         run: |
-          yamllint -d "{extends: relaxed, rules: {line-length: disable, comments: disable, document-start: disable, trailing-spaces: disable, empty-lines: disable}}" \
-            argocd/ platform/ workloads/ || true
+          set -euo pipefail
+          # Helm templates are Go-templated, not plain YAML; check the chart's
+          # own YAML. Colons/commas are aligned by hand in the KRO graphs, so
+          # those style rules stay off; syntax and structural errors fail.
+          yamllint -d "{extends: relaxed, rules: {line-length: disable, comments: disable, document-start: disable, trailing-spaces: disable, empty-lines: disable, colons: disable, commas: disable}}" \
+            argocd/bootstrap/Chart.yaml argocd/bootstrap/values.yaml platform/ workloads/
       - name: kustomize build (the two overlays ArgoCD renders)
         run: |
           set -euo pipefail
@@ -132,6 +136,8 @@ jobs:
           set -euo pipefail
           # Validate raw K8s manifests against upstream schemas. -ignore-missing-schemas
           # lets custom kinds (kro.run, keda, GIE) through without a schema.
+          # Helm values files are inputs to a chart, not Kubernetes objects.
           kubeconform -strict -ignore-missing-schemas -summary \
+            -ignore-filename-pattern '.*/helm-values\.yaml$' \
             -skip 'ResourceGraphDefinition,LLMDEndpoint,LLMDDisaggEndpoint,VLLMEndpoint,MultiNodeEndpoint,AITeam' \
-            platform/config platform/services || true
+            platform/config platform/services

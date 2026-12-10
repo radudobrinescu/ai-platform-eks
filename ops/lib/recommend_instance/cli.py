@@ -46,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Recommend EC2 GPU instances for serving an LLM on EKS.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        # platformctl checks the kubectl context and the git branch when it sees
+        # --deploy, --undeploy or --status: an abbreviation (--dep) must not get
+        # past that check.
+        allow_abbrev=False,
         epilog=__doc__.split("Examples:", 1)[1] if "Examples:" in (__doc__ or "") else "",
     )
     p.add_argument("model", nargs="?", default=None,
@@ -163,11 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "parallel inside a node, pipeline parallel across them, EFA between them. "
                         "Default: groups of nodes are weighed next to single nodes, and one is "
                         "the pick when it serves best.")
+    # "auto" is not a tier: it is what leaving --tier out means, and stays
+    # accepted for commands that spell it out.
     p.add_argument("--tier", choices=["auto", "vllm", "llm-d", "llm-d-disagg"], default="auto",
+                   metavar="{vllm,llm-d,llm-d-disagg}",
                    help="Serving CRD to emit: vllm=VLLMEndpoint, llm-d=LLMDEndpoint "
                         "(autoscaling / scale to zero), llm-d-disagg=LLMDDisaggEndpoint "
                         "(prefill/decode split, requires the model's pd_cluster recipe). "
-                        "Default auto: VLLMEndpoint; llm-d and llm-d-disagg are explicit choices.")
+                        "Left out: VLLMEndpoint (a fixed replica count with --users), or "
+                        "LLMDEndpoint when --min-replicas is given.")
     p.add_argument("--min-replicas", type=int, default=None, metavar="N",
                    help="llm-d tier only (implies --tier llm-d): the fewest replicas "
                         "KEDA keeps running. 0 = scale to zero: after 10 minutes "

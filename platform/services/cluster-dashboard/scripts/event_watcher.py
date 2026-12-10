@@ -54,6 +54,7 @@ STUCK_RESOURCE_POLL_INTERVAL = int(os.environ.get("STUCK_RESOURCE_POLL_INTERVAL"
 
 PYTHON_IMAGE = os.environ.get("PYTHON_IMAGE", "python:3.12-slim")
 KUBECTL_VERSION = os.environ.get("KUBECTL_VERSION", "v1.32.5")
+KIRO_CLI_VERSION = os.environ.get("KIRO_CLI_VERSION", pha_jobs.DEFAULT_KIRO_CLI_VERSION)
 NAMESPACE = "ai-platform"  # where the watcher runs and the Jobs are created
 
 # The agent is enabled only when the optional platform-health-agent-secrets
@@ -96,7 +97,8 @@ def record_trigger(conn, kind: str, namespace: str, name: str) -> None:
 def build_investigator_job(investigation_id: str, event_payload: dict) -> dict:
     return pha_jobs.investigator_job(
         investigation_id, event_payload, namespace=NAMESPACE, python_image=PYTHON_IMAGE,
-        kubectl_version=KUBECTL_VERSION, pip_packages=INVESTIGATOR_PIP_PACKAGES)
+        kubectl_version=KUBECTL_VERSION, pip_packages=INVESTIGATOR_PIP_PACKAGES,
+        kiro_cli_version=KIRO_CLI_VERSION)
 
 
 def health_check() -> None:

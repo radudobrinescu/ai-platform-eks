@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from shell_helpers import function as _function
+
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = ROOT / "terraform/30.eks/30.cluster"
 sys.path.insert(0, str(ROOT / "ops/lib"))
@@ -84,13 +86,6 @@ class TestRecommender:
     def test_an_unreadable_version_is_treated_as_unknown(self, monkeypatch) -> None:
         monkeypatch.setenv(catalog.KUBERNETES_VERSION_ENV, "latest")
         assert catalog.nodepool_refusal(BY_NAME["g7.2xlarge"], "gpu-inference") is None
-
-
-def _function(name: str) -> str:
-    text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-    assert m, name
-    return m.group(0)
 
 
 def test_new_model_is_told_the_clusters_kubernetes_version(tmp_path: Path) -> None:

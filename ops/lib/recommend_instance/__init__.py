@@ -61,10 +61,10 @@ Examples:
 
   # Recommend AND deploy: write the YAML, commit, and push (ArgoCD picks it up),
   # then follow it until it answers a test request (--no-wait: return at once)
-  ./platformctl new-model Qwen/Qwen2.5-3B-Instruct --deploy
+  ./platformctl new-model Qwen/Qwen2.5-1.5B-Instruct --deploy
 
   # Follow a deployed model again: where it is, or why it is stuck
-  ./platformctl new-model --status qwen2-5-3b-instruct
+  ./platformctl new-model --status qwen2-5-1-5b-instruct
 
   # Choose the serving tier. Default auto: VLLMEndpoint. llm-d adds
   # KV/prefix/load-aware routing and autoscaling (scale to zero with
@@ -73,7 +73,7 @@ Examples:
 
   # Remove a deployed model: delete its YAML, commit, push (ArgoCD prunes it,
   # LiteLLM deregisters it). No model lookup — just the name.
-  ./platformctl new-model --undeploy qwen2-5-3b-instruct"""
+  ./platformctl new-model --undeploy qwen2-5-1-5b-instruct"""
 
 from .cli import main
 

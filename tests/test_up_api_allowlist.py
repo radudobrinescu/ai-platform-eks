@@ -3,21 +3,11 @@ allowlist (cluster_endpoint_public_access_cidrs), instead of building the AWS
 side and then timing out on the Kubernetes API about 20 minutes in."""
 
 import os
-import re
 import subprocess
 
+from shell_helpers import functions as _functions
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _functions(*names):
-    with open(os.path.join(ROOT, "platformctl"), encoding="utf-8") as fh:
-        text = fh.read()
-    out = []
-    for name in names:
-        m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-        assert m, name
-        out.append(m.group(0))
-    return "".join(out)
 
 
 def _check(tmp_path, tfvars, ip="203.0.113.10", env_extra=""):
