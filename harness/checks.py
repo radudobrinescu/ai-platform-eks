@@ -1371,16 +1371,27 @@ CRASH_LOG_LINES = 20
 CRASH_LOG_CHARS = 600
 
 
+# Characters kept of an Argo CD app's condition / operation message.
+APP_MESSAGE_CHARS = 600
+
+
 def crash_looping(pods: list[dict]) -> list[tuple[str, str, str]]:
-    """(namespace, pod, container) of containers in CrashLoopBackOff in the
-    namespaces diagnose() watches, at most CRASH_LOG_PODS."""
+    """(namespace, pod, container) of crash-looping containers in the namespaces
+    diagnose() watches, at most CRASH_LOG_PODS: in CrashLoopBackOff, or restarted
+    after a crash in a pod that is not Ready. Between two back-offs a
+    crash-looping container is Running again (a model server loading), so the
+    back-off state alone missed it (2026-12-10, the streamed SmolLM2 pod)."""
     out = []
     for p in pods:
         meta, st = p.get("metadata") or {}, p.get("status") or {}
         if meta.get("namespace") not in DIAG_NAMESPACES:
             continue
+        ready = any(cd.get("type") == "Ready" and cd.get("status") == "True" for cd in st.get("conditions") or [])
         for cs in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
-            if ((cs.get("state") or {}).get("waiting") or {}).get("reason") == "CrashLoopBackOff":
+            backoff = ((cs.get("state") or {}).get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+            restarted = (not ready and (cs.get("restartCount") or 0) > 0
+                         and bool((cs.get("lastState") or {}).get("terminated")))
+            if backoff or restarted:
                 out.append((meta["namespace"], meta["name"], cs["name"]))
     return out[:CRASH_LOG_PODS]
 
@@ -1424,9 +1435,15 @@ def diagnose(limit: int = 2400) -> str:
                 continue
             bad = [f"{r.get('kind')}/{r.get('name')}={(r.get('health') or {}).get('status')}"
                    for r in st.get("resources") or [] if (r.get("health") or {}).get("status") not in (None, "Healthy")]
-            msg = ((st.get("operationState") or {}).get("message") or "")[:80]
+            msg = ((st.get("operationState") or {}).get("message") or "")[:APP_MESSAGE_CHARS]
+            # The reason Argo CD cannot render or compare an app (ComparisonError,
+            # SyncError, ...) is in its conditions, whole: an 80-character cut of
+            # the operation message hid it (2026-12-10).
+            conds = [f"{cd.get('type')}: {(cd.get('message') or '')[:APP_MESSAGE_CHARS]}"
+                     for cd in st.get("conditions") or [] if cd.get("message")]
             parts.append(f"app {a['metadata']['name']}: {sync}/{health}" + (f" [{', '.join(bad[:4])}]" if bad else "")
-                         + (f" ({msg})" if msg and "successfully" not in msg else ""))
+                         + (f" ({'; '.join(conds)})" if conds else
+                            f" ({msg})" if msg and "successfully" not in msg else ""))
     except Exception as e:  # noqa: BLE001 - diagnostics must never fail the check further
         parts.append(f"apps unreadable: {e}")
     try:
