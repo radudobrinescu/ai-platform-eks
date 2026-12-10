@@ -125,14 +125,14 @@ class TestServingTiers:
         old = _rgd(name, subprocess.run(["git", "show", f"v2026.12.1:{RGDS[name].relative_to(ROOT)}"],
                                          capture_output=True, text=True, check=True, cwd=ROOT).stdout)
         for new_c, old_c in zip(_vllm_containers(_rgd(name)), _vllm_containers(old), strict=True):
-            from test_weights_streaming import LOAD_FORMAT_PIECE, MODEL_PATH_EXPR
+            from test_weights_streaming import GPUS, MODEL_PATH_EXPR, load_format_piece
             stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
             old_args = _flat(old_c["args"])
             # The disaggregated pools use role-specific tensor parallelism;
             # compare the rest of the command with the old common expression.
             stripped = TP_PIECE.sub('"--max-model-len"', stripped)
             old_args = TP_PIECE.sub('"--max-model-len"', old_args)
-            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, *(load_format_piece(g) for g in GPUS[name])]:
                 stripped = stripped.replace(" " + piece, "")
             assert stripped == old_args
 

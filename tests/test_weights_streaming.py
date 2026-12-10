@@ -38,8 +38,23 @@ STREAMING = f'schema.spec.streamFromCache && {BUCKET} != ""'
 MODEL_PATH_EXPR = f'({STREAMING} ? "s3://" + {BUCKET} + "/weights/" + schema.spec.model : schema.spec.model)'
 # Distributed streaming: every GPU reads only its part of the files (without
 # it 8 GPUs read a 626 GB checkpoint 8 times, live on 2026-12-03).
+# Distributed streaming (each GPU reads only its part) only with more than one
+# GPU in the pod: with one there is nothing to share, and a single-GPU model
+# streamed with it crash-looped (E2E, 2026-12-09: SmolLM2 on a shared GPU,
+# which loaded fine before the flag was added on 2026-12-04).
+def load_format_piece(gpus: str) -> str:
+    return (f'+ ({STREAMING} ? ["--load-format", "runai_streamer"] + ({gpus} > 1 ? '
+            f'["--model-loader-extra-config", \'{{"distributed":true}}\'] : []) : [])')
+
+
+# MultiNodeEndpoint: always several GPUs (one or more per node, two or more
+# nodes), so always distributed.
 LOAD_FORMAT_PIECE = (f'+ ({STREAMING} ? ["--load-format", "runai_streamer", '
                      f'"--model-loader-extra-config", \'{{"distributed":true}}\'] : [])')
+
+GPUS = {"vllm-endpoint": ["schema.spec.gpuCount"], "llmd-endpoint": ["schema.spec.gpuCount"],
+        "llmd-disagg-endpoint": ["(schema.spec.prefillGpuCount > 0 ? schema.spec.prefillGpuCount : schema.spec.gpuCount)",
+                                 "(schema.spec.decodeGpuCount > 0 ? schema.spec.decodeGpuCount : schema.spec.gpuCount)"]}
 
 
 def _containers(text: str) -> list[dict]:
@@ -64,12 +79,13 @@ class TestServingTiers:
 
     @pytest.mark.parametrize("name", RGDS)
     def test_the_model_path_is_the_cache_when_streaming(self, name):
-        for c in _containers(RGDS[name].read_text(encoding="utf-8")):
+        containers = _containers(RGDS[name].read_text(encoding="utf-8"))
+        assert len(containers) == len(GPUS[name])
+        for c, gpus in zip(containers, GPUS[name]):
             args = _flat(c["args"])
             assert args.startswith("${[" + MODEL_PATH_EXPR + ",")
             assert '"--served-model-name", schema.spec.model' in args, "callers keep using the model id"
-            assert LOAD_FORMAT_PIECE in args
-            assert '\'{"distributed":true}\'' in args, "each GPU streams only its part"
+            assert load_format_piece(gpus) in args, "distributed streaming only with more than one GPU"
 
     @pytest.mark.parametrize("name", RGDS)
     def test_a_model_that_does_not_stream_gets_the_same_flags_as_before(self, name):
@@ -83,7 +99,7 @@ class TestServingTiers:
             # role-specific flags; the rest of the command is unchanged.
             stripped = TP_PIECE.sub('"--max-model-len"', stripped)
             old_args = TP_PIECE.sub('"--max-model-len"', old_args)
-            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, *(load_format_piece(g) for g in GPUS[name])]:
                 stripped = stripped.replace(" " + piece, "")
             assert stripped == old_args
 
