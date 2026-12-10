@@ -175,10 +175,15 @@ class TestVllm:
         assert pod["tolerations"] == tier_pod["tolerations"]
         # The vLLM tier's selector also reads `shared` (GPU time-slicing), which a
         # multi-node model never uses and this kind does not have.
+        # With EFA it also asks for a node launched with EFA (tests/test_efa_nodes.py);
+        # without, the selector is the vLLM tier's (minus `shared`).
         assert pod["nodeSelector"] == (
-            '${schema.spec.?instanceType.orValue("") != "" ? {"workload-type": "gpu-inference", '
+            '${schema.spec.efaPerNode > 0 ? (schema.spec.?instanceType.orValue("") != "" ? '
+            '{"workload-type": "gpu-inference", "node.kubernetes.io/instance-type": schema.spec.?instanceType.orValue(""), '
+            '"ai-platform/efa": "present"} : {"workload-type": "gpu-inference", "ai-platform/efa": "present"}) : '
+            '(schema.spec.?instanceType.orValue("") != "" ? {"workload-type": "gpu-inference", '
             '"node.kubernetes.io/instance-type": schema.spec.?instanceType.orValue("")} : '
-            '{"workload-type": "gpu-inference"}}')
+            '{"workload-type": "gpu-inference"})}')
         assert pod["affinity"] == tier_pod["affinity"]
         assert pod["initContainers"] == tier_pod["initContainers"], "same weight cache sync"
         assert {v["name"] for v in pod["volumes"]} >= {"hf-cache", "shm"}
