@@ -265,6 +265,17 @@ class TestLiteLLMSync:
         base = {"model": "openai/org/m", "api_base": "http://m-epp.inference.svc.cluster.local:80/v1"}
         assert sync._params_drifted({**base, **current}, {**base, **desired}) is drift
 
+    @pytest.mark.parametrize("current,drift", [
+        ({"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.eu-west-1.amazonaws.com"}, True),
+        ({"aws_bedrock_runtime_endpoint": ""}, False),
+        ({"input_cost_per_token": 0.000001}, True),
+        ({"input_cost_per_token": 0.0}, False),
+        ({"output_cost_per_token": "0"}, False),
+    ])
+    def test_removing_an_optional_bedrock_setting_is_drift(self, sync, current, drift):  # noqa: F811
+        base = {"model": "bedrock/amazon.nova-lite-v1:0"}
+        assert sync._params_drifted({**base, **current}, base) is drift
+
 
 def _group_ingresses(path: str, group: str = "ai-platform") -> list:
     with open(path, encoding="utf-8") as fh:

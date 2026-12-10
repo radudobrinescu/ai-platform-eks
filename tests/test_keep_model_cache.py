@@ -15,15 +15,10 @@ from pathlib import Path
 
 import pytest
 
+from shell_helpers import function as _function
+
 ROOT = Path(__file__).resolve().parents[1]
 CAP = ROOT / "terraform/30.eks/30.cluster/capabilities.tf"
-
-
-def _function(name: str) -> str:
-    text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-    assert m, name
-    return m.group(0)
 
 
 def _addrs() -> list[str]:

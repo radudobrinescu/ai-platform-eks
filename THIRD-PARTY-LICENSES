@@ -181,8 +181,12 @@ Services and optional components:
      Prometheus are AWS services, used under your AWS agreement. Amazon Managed
      Grafana is created without a Grafana Enterprise license.
   ** Kiro (the optional Platform Health Agent) is a proprietary service with paid
-     tiers (https://kiro.dev/pricing/). It is off unless you set
-     platform_health_agent_enabled and provide an API key.
+     tiers (https://kiro.dev/pricing/). It is off unless you create the
+     platform-health-agent-secrets Secret with KIRO_API_KEY (see
+     platform/services/cluster-dashboard/PLATFORM-HEALTH-AGENT.md). When it is
+     on, investigation prompts include event data, resource metadata and pod logs
+     and are sent to the Kiro service, outside your AWS account; the guide's
+     "Where your data goes" section has the details.
 
 ================================================================================
 LICENSING NOTES (read before running this in production)
@@ -190,6 +194,13 @@ LICENSING NOTES (read before running this in production)
 
 Nothing in this project needs a paid license to run as shipped. The following
 points are disclosed so that you can decide for your own deployment.
+
+  Model weights (Hugging Face and other sources)
+  - The platform's MIT-0 license does not cover the model weights you download
+    or deploy. Each model keeps its own license. The Quick start's example,
+    Qwen/Qwen2.5-1.5B-Instruct, is Apache-2.0; other models may be gated,
+    non-commercial, or have use and redistribution conditions. Check the model
+    card and LICENSE before use.
 
   LiteLLM
   - The official image installs the "litellm-enterprise" Python package

@@ -145,6 +145,8 @@ spec:
               valueFrom: { configMapKeyRef: { name: platform-health-agent-config, key: PYTHON_IMAGE } }
             - name: KUBECTL_VERSION
               valueFrom: { configMapKeyRef: { name: platform-health-agent-config, key: KUBECTL_VERSION } }
+            - name: KIRO_CLI_VERSION
+              valueFrom: { configMapKeyRef: { name: platform-health-agent-config, key: KIRO_CLI_VERSION } }
             - name: DB_HOST
               valueFrom: { configMapKeyRef: { name: platform-health-agent-config, key: DB_HOST } }
             - name: DB_PORT

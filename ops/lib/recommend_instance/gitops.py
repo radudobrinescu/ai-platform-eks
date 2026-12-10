@@ -320,7 +320,12 @@ def deploy_model(name: str, yaml_path: str, yaml_body: str, commit_msg: str,
 
 
 def should_follow(args) -> bool:
-    """--wait / --no-wait; by default only in a terminal (a script gets its exit code at once)."""
+    """--wait / --no-wait; by default only in a terminal (a script gets its exit code at once).
+
+    A BedrockModel has no serving pod or rollout to follow: its CR is the whole
+    deployment. Never follow one, even when --wait was passed."""
+    if getattr(args, "source", "") == "bedrock":
+        return False
     wait = getattr(args, "wait", None)
     if wait is not None:
         return bool(wait)
@@ -341,6 +346,14 @@ def status_model(name: str, args) -> int:
         return 2
     with open(os.path.join(root, matches[0])) as f:
         body = f.read()
+    if re.search(r"^kind:\s*BedrockModel\s*$", body, re.M):
+        m = re.search(r"^\s*namespace:\s*(\S+)", body, re.M)
+        ns = m.group(1) if m else "inference"
+        print(f"{name} is a BedrockModel: there is no serving rollout to follow.")
+        print(f"  {C.DIM}Check the CR and its LiteLLM registration:{C.RESET}")
+        print(f"    kubectl get bedrockmodel {name} -n {ns}")
+        print(f"    kubectl get application models-{ns} -n argocd")
+        return 0
     from . import rollout
     return rollout.follow(name, _app_for_path(matches[0]), sha=None, expected_s=0,
                           scale_to_zero=bool(re.search(r"^\s*minReplicas:\s*0\b", body, re.M)), C=C)

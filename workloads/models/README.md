@@ -19,13 +19,14 @@ directory's namespace. Copy `TEMPLATE.yaml.example` into `workloads/models/infer
 e.g. `workloads/models/inference/qwen3-3b.yaml`.
 
 A team does not deploy models itself. An operator deploys the model here and
-gives the team access to it with `./platformctl onboard-team <name> --models <model>`.
+gives the team access to it with `./platformctl onboard-team <name> --models <model> --deploy`.
 
 ## Model names
 
 A model is called by its name on the `/v1` API, so a name belongs to one
-resource: the `VLLMEndpoint`, `LLMDEndpoint` or `LLMDDisaggEndpoint` of that name,
-or the `BedrockModel` whose `spec.modelName` (or name) it is. A second resource
+resource: the `VLLMEndpoint`, `LLMDEndpoint`, `LLMDDisaggEndpoint` or
+`MultiNodeEndpoint` of that name, or the `BedrockModel` whose `spec.modelName`
+(or name) it is. A second resource
 that asks for a name already held is not registered and gets a Warning Event
 (`kubectl describe` it: reason `NameTaken`); the first one keeps answering.
 Rename or remove one of the two.
@@ -68,7 +69,9 @@ a token). The platform serves models; it does not train them.
 - `--users N` is the number of requests running at the same time, not people
   signed in. If one instance would give them less than a usable speed (10 tok/s
   each, about reading speed), or if replicas of a smaller type cost less, it plans
-  a fleet of replicas. The speed it shows is at that load.
+  a fleet of replicas. The speed it shows is at that load. Without `--tier` the
+  fleet is a `VLLMEndpoint` with a fixed replica count; `--tier llm-d` autoscales
+  it and can scale it to zero.
 - `--target-tok-s X` sets the speed per user instead of the 10 tok/s floor.
   `--target-tok-s 0` removes the floor.
 - `--workload chat|rag|code|summarization|batch` fills in what you did not pass:

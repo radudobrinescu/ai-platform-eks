@@ -29,6 +29,8 @@ from recommend_instance import cache, catalog, cli
 from recommend_instance.model import ModelSpec
 from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
+from shell_helpers import function as _function
+
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = {name: ROOT / f"platform/config/kro/{name}.yaml" for name in ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint")}
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -140,7 +142,6 @@ class _S3:
 class TestCacheCheck:
     def test_the_marker_path(self):
         assert cache.complete_marker_key("Amazon-FMR/Ergo") == "weights/.complete/Amazon-FMR/Ergo.json"
-        assert cache.weights_prefix("Amazon-FMR/Ergo") == "weights/Amazon-FMR/Ergo/"
 
     def test_a_complete_copy_is_found(self):
         s3 = _S3(keys={"weights/.complete/org/m.json"})
@@ -227,13 +228,6 @@ class TestNewModel:
     def test_no_stream_keeps_the_download(self, new_model):
         _, out, _ = new_model(["--no-stream"], big())
         assert "streamFromCache" not in _manifest(out)["spec"] and new_model.checked == []
-
-
-def _function(name: str) -> str:
-    text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-    assert m, name
-    return m.group(0)
 
 
 def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):

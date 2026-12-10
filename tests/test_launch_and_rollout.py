@@ -225,6 +225,22 @@ class TestWhenToFollow:
         monkeypatch.setattr("sys.stdout.isatty", lambda: tty)
         assert gitops.should_follow(argparse.Namespace(wait=wait, json=False)) is expected
 
+    def test_bedrock_never_follows_a_rollout(self, monkeypatch):
+        import argparse
+        monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+        assert gitops.should_follow(argparse.Namespace(wait=None, json=False, source="bedrock")) is False
+        assert gitops.should_follow(argparse.Namespace(wait=True, json=False, source="bedrock")) is False
+
+    def test_bedrock_status_has_no_rollout(self, monkeypatch, tmp_path, capsys):
+        import argparse
+        (tmp_path / "workloads/models/inference").mkdir(parents=True)
+        (tmp_path / "workloads/models/inference/m.yaml").write_text(
+            "kind: BedrockModel\nmetadata:\n  name: m\n  namespace: inference\n")
+        monkeypatch.setattr(gitops, "_repo_root", lambda: str(tmp_path))
+        assert gitops.status_model("m", argparse.Namespace(json=False, yes=True)) == 0
+        out = capsys.readouterr().out
+        assert "no serving rollout" in out and "kubectl get bedrockmodel m" in out
+
     def test_deploy_follows_the_pushed_commit(self, monkeypatch, tmp_path):
         import argparse
         seen = {}
