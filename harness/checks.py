@@ -1327,6 +1327,54 @@ def _only_llmd(c: Ctx) -> str | None:
     return None if c.with_llmd else "llm-d tier not requested (enable with --with-llmd)"
 
 
+# The dashboard backend and the SSO proxy in front of it, as a pod reaches them.
+DASHBOARD_BACKEND_URL = "http://cluster-dashboard.ai-platform.svc.cluster.local:9090/data.json"
+DASHBOARD_PROXY_URL = "http://oauth2-proxy.ai-platform.svc.cluster.local:4180/ping"
+DASHBOARD_POLICY = "cluster-dashboard-from-proxy"
+# Prints "PROBE <first> <second>": the HTTP status of each URL, or the name of
+# the error (a connection the NetworkPolicy drops times out).
+DASHBOARD_PROBE_PY = """
+import sys, urllib.error, urllib.request
+def get(url):
+    try:
+        return str(urllib.request.urlopen(url, timeout=8).status)
+    except urllib.error.HTTPError as e:
+        return str(e.code)
+    except Exception as e:
+        return type(e).__name__
+print("PROBE", get(sys.argv[1]), get(sys.argv[2]), flush=True)
+"""
+
+
+def _only_dashboard_policy(c: Ctx) -> str | None:
+    return None if _subject_has(c, "platform/services/cluster-dashboard/manifests.yaml", DASHBOARD_POLICY) else \
+        "the subject does not limit the dashboard backend to oauth2-proxy"
+
+
+def chk_dashboard_backend_closed(c: Ctx):
+    """Only oauth2-proxy may connect to the dashboard backend (its read API has
+    no sign-in of its own; NetworkPolicy cluster-dashboard-from-proxy). Asked
+    from a LiteLLM pod: a platform pod in the same namespace that is not the
+    proxy. The proxy must answer it, which shows that the pod's network works;
+    the backend must not."""
+    pods = litellm_pods()
+    if not pods:
+        return False, "no ready LiteLLM pod to ask from"
+    r = sh(["kubectl", "exec", "-n", NS_PLATFORM, pods[0], "-c", "litellm", "--", "python", "-c",
+            DASHBOARD_PROBE_PY, DASHBOARD_PROXY_URL, DASHBOARD_BACKEND_URL], check=False, timeout=90)
+    line = next((ln for ln in reversed(r.stdout.splitlines()) if ln.startswith("PROBE ")), "")
+    answers = line.split()[1:]
+    if len(answers) != 2:
+        return False, f"no result from the probe in {pods[0]}: {(r.stderr or r.stdout).strip()[-200:] or 'no output'}"
+    proxy, backend = answers
+    if proxy != "200":
+        return False, (f"oauth2-proxy answered {proxy} to {pods[0]}, so this cannot tell a closed backend "
+                       "from a network that does not work")
+    if backend.isdigit():
+        return False, f"the dashboard backend answered HTTP {backend} to {pods[0]}, a pod that is not oauth2-proxy"
+    return True, f"the backend does not answer another pod ({backend}); oauth2-proxy does"
+
+
 # (domain, name, fn, skip-reason function or None). Order matters: GPU before
 # the checks that depend on a GPU node having existed (NodeClaim, DCGM).
 CHECKS: list[tuple[str, str, object, object]] = [
@@ -1338,6 +1386,7 @@ CHECKS: list[tuple[str, str, object, object]] = [
     ("gateway",   "litellm-ready",                  chk_litellm_ready,      None),
     ("gateway",   "bedrock-enroll-chat-trace-deregister", chk_bedrock_roundtrip, None),
     ("gateway",   "cluster-dashboard-healthz",      chk_dashboard_health,   None),
+    ("gateway",   "cluster-dashboard-backend-closed-to-other-pods", chk_dashboard_backend_closed, _only_dashboard_policy),
     ("gateway",   "sso-seed-users-provisioned",     _sso_check("chk_seed_users"),              None),
     ("gateway",   "sso-login-open-webui",           _sso_check("chk_open_webui_logins"),       None),
     ("gateway",   "sso-login-litellm-ui",           _sso_check("chk_litellm_ui_logins"),       None),
