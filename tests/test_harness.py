@@ -37,9 +37,9 @@ class TestRegistry:
         assert want, "could not parse domains from COMPATIBILITY.md"
         assert want <= set(checks.DOMAINS), f"domains without a check: {want - set(checks.DOMAINS)}"
 
-    def test_twenty_seven_unique_checks(self):
+    def test_twenty_eight_unique_checks(self):
         names = [n for _, n, _, _ in checks.CHECKS]
-        assert len(names) == 27 and len(set(names)) == 27
+        assert len(names) == 28 and len(set(names)) == 28
         assert all(callable(fn) for _, _, fn, _ in checks.CHECKS)
 
     def test_gpu_check_runs_before_its_dependents(self):
@@ -1428,3 +1428,84 @@ def test_diagnose_keeps_the_argo_cd_error_whole(monkeypatch):
     monkeypatch.setattr(checks, "log", lambda *_: None)
     out = checks.diagnose()
     assert "ComparisonError: " + reason in out, out
+
+
+class TestDashboardBackendClosed:
+    """The dashboard backend answers oauth2-proxy only. The check asks from a
+    LiteLLM pod and needs both answers: the proxy's (the pod's network works)
+    and the backend's silence."""
+
+    NAME = "cluster-dashboard-backend-closed-to-other-pods"
+
+    def _run(self, monkeypatch, stdout, pods=("litellm-1",), stderr=""):
+        import subprocess
+        import checks
+        calls = []
+
+        def fake_sh(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout, stderr)
+
+        monkeypatch.setattr(checks, "litellm_pods", lambda: list(pods))
+        monkeypatch.setattr(checks, "sh", fake_sh)
+        return checks.chk_dashboard_backend_closed(None), calls
+
+    def test_passes_when_the_proxy_answers_and_the_backend_does_not(self, monkeypatch):
+        import checks
+        (ok, detail), calls = self._run(monkeypatch, "PROBE 200 URLError\n")
+        assert ok and "URLError" in detail
+        assert calls[0][:6] == ["kubectl", "exec", "-n", "ai-platform", "litellm-1", "-c"]
+        assert calls[0][-2:] == [checks.DASHBOARD_PROXY_URL, checks.DASHBOARD_BACKEND_URL]
+
+    def test_fails_when_the_backend_answers_another_pod(self, monkeypatch):
+        (ok, detail), _ = self._run(monkeypatch, "PROBE 200 200\n")
+        assert not ok and "answered HTTP 200" in detail
+
+    def test_fails_when_the_proxy_does_not_answer_either(self, monkeypatch):
+        (ok, detail), _ = self._run(monkeypatch, "PROBE URLError URLError\n")
+        assert not ok and "cannot tell" in detail, "a dead network must not pass as a closed backend"
+
+    def test_fails_without_a_result_or_a_pod(self, monkeypatch):
+        (ok, detail), _ = self._run(monkeypatch, "", stderr="error: unable to upgrade connection")
+        assert not ok and "unable to upgrade connection" in detail
+        (ok, detail), calls = self._run(monkeypatch, "", pods=())
+        assert not ok and "no ready LiteLLM pod" in detail and calls == []
+
+    def test_the_probe_reports_statuses_and_errors(self, tmp_path):
+        """The probe itself, against a local server: a status, an HTTP error, a refused connection."""
+        import http.server
+        import subprocess
+        import sys
+        import threading
+        import checks
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/ping" else 403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def probe(first, second):
+                return subprocess.run([sys.executable, "-c", checks.DASHBOARD_PROBE_PY, first, second],
+                                      capture_output=True, text=True, timeout=60).stdout.split()
+            assert probe(base + "/ping", base + "/data.json") == ["PROBE", "200", "403"]
+            assert probe(base + "/ping", "http://127.0.0.1:1/data.json")[1:] == ["200", "URLError"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_runs_after_the_health_check_and_only_where_the_subject_has_the_policy(self):
+        import checks
+        names = [n for _d, n, _f, _w in checks.CHECKS]
+        assert names.index(self.NAME) == names.index("cluster-dashboard-healthz") + 1
+        gate = {n: w for _d, n, _f, w in checks.CHECKS}[self.NAME]
+        path = "platform/services/cluster-dashboard/manifests.yaml"
+        assert "does not limit" in gate(checks.Ctx(subject=_Files({path: "kind: Service"}), cluster="x"))
+        assert gate(checks.Ctx(subject=_Files({path: "name: cluster-dashboard-from-proxy"}), cluster="x")) is None
