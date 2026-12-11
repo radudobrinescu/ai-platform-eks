@@ -131,3 +131,49 @@ class TestUnderLoad:
         spec = one("Deployment", "litellm")["spec"]["template"]["spec"]
         assert spec["terminationGracePeriodSeconds"] >= 900
         assert self.probes()["lifecycle"]["preStop"]["sleep"]["seconds"] >= 5
+
+
+class TestRequestsOutliveAPodThatLeaves:
+    """LiteLLM cancels every request still open 30 s after SIGTERM
+    (GRACEFUL_SHUTDOWN_TIMEOUT, its default) and answers it with a plain-text
+    "500 Internal Server Error"; the pod's termination grace period does not
+    change that. A pod is stopped by an autoscaler scale-down, a node
+    replacement or a rollout, so any request older than 30 s failed with it: a
+    cold start of a model scaled to zero, a long answer.
+
+    E2E upgrade / default, run 48758814655 (2026-12-11): the chat that wakes a
+    model at zero got that 500 after 116 s. Reproduced with
+    litellm:v1.108.30-lts: SIGTERM 10 s into a 60 s request gives the 500 at
+    40 s; with GRACEFUL_SHUTDOWN_TIMEOUT=840 the request ends with 200."""
+
+    def spec(self):
+        return one("Deployment", "litellm")["spec"]["template"]["spec"]
+
+    def graceful(self) -> int:
+        env = container(one("Deployment", "litellm"), "litellm")["env"]
+        value = next((e["value"] for e in env if e["name"] == "GRACEFUL_SHUTDOWN_TIMEOUT"), None)
+        assert value is not None, "GRACEFUL_SHUTDOWN_TIMEOUT is not set: LiteLLM cancels open requests after 30 s"
+        assert isinstance(value, str)
+        return int(value)
+
+    def longest_request(self) -> int:
+        import re
+        import sys
+        settings = yaml.safe_load(one("ConfigMap", "litellm-config")["data"]["config.yaml"])["litellm_settings"]
+        sys.path.insert(0, str(ROOT / "platform/services/litellm-sync/scripts"))
+        import sync_params
+        rgd = (ROOT / "platform/config/kro/llmd-endpoint.yaml").read_text(encoding="utf-8")
+        longest_hold = int(re.search(r'coldStartTimeoutSeconds: "integer \| default=\d+ minimum=\d+ maximum=(\d+)"', rgd).group(1))
+        # A model at zero: the router's hold plus the time to answer (litellm-sync sets it per model).
+        cold_start = sync_params._cold_start_params("llmdendpoints", {"minReplicas": 0,
+                                                                     "coldStartTimeoutSeconds": longest_hold})["timeout"]
+        return max(settings["request_timeout"], settings["stream_timeout"], cold_start)
+
+    def test_litellm_waits_for_the_longest_request_it_allows(self):
+        assert self.graceful() >= self.longest_request()
+
+    def test_the_pod_is_given_that_long(self):
+        pre_stop = container(one("Deployment", "litellm"), "litellm")["lifecycle"]["preStop"]["sleep"]["seconds"]
+        # The kubelet kills the container at the grace period: the preStop
+        # sleep and LiteLLM's own wait must both fit, with time to exit.
+        assert pre_stop + self.graceful() + 30 <= self.spec()["terminationGracePeriodSeconds"]

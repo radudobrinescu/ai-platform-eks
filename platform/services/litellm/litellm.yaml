@@ -32,9 +32,12 @@ spec:
       # unaffected. The EKS Pod Identity webhook injects AWS_REGION here when
       # the role annotation is present, which the Bedrock model config reads.
       serviceAccountName: litellm
-      # Answers stream for minutes: a pod leaving (scale-down, roll) gets
-      # fifteen minutes to finish them, longer than the 600 s request timeout.
-      terminationGracePeriodSeconds: 900
+      # Answers stream for minutes, and a request to a model scaled to zero
+      # waits for its cold start: a pod leaving (scale-down, node replacement,
+      # roll) gets nineteen minutes to finish the requests it has. That covers
+      # the preStop sleep and GRACEFUL_SHUTDOWN_TIMEOUT below; the pod exits as
+      # soon as its last request ends.
+      terminationGracePeriodSeconds: 1140
       containers:
         - name: litellm
           image: litellm/litellm:v1.108.10-lts
@@ -42,6 +45,15 @@ spec:
           ports:
             - containerPort: 4000
           env:
+            # How long LiteLLM lets open requests finish after SIGTERM, in
+            # seconds. Its default is 30: every request older than that got a
+            # plain-text "500 Internal Server Error" when its pod was stopped,
+            # whatever the grace period above. 1080 covers the longest request
+            # LiteLLM allows: a model at zero with the longest cold start
+            # (coldStartTimeoutSeconds 900 + 120 to answer, litellm-sync), and
+            # the 600 s request timeout. tests/test_litellm_scaling.py
+            - name: GRACEFUL_SHUTDOWN_TIMEOUT
+              value: "1080"
             # Shared rate-limit counters (rpm, tpm, parallel requests) for all
             # replicas: litellm-scaling.yaml.
             - name: REDIS_HOST
@@ -191,7 +203,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           # On scale-down: leave the Service's endpoints first, then let the
-          # streams in flight finish (uvicorn waits for open requests on SIGTERM).
+          # requests in flight finish (LiteLLM waits GRACEFUL_SHUTDOWN_TIMEOUT
+          # for them after SIGTERM).
           lifecycle:
             preStop:
               sleep:
