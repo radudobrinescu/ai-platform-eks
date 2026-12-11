@@ -247,7 +247,13 @@ def login_langfuse(b: Browser, email: str, password: str) -> dict:
     code, _, sess = b.request("GET", "http://localhost:3000/api/auth/session")
     user = (json.loads(sess) or {}).get("user") if code == 200 else None
     if not user:
-        raise AssertionError(f"no Langfuse session after callback (landed on {urllib.parse.urlsplit(final).path})")
+        # NextAuth sends a failed sign-in back with ?error=<code> (OAuthCallback:
+        # a call to the identity provider failed; OAuthCreateAccount: the user
+        # could not be created; ...). The code names the step, never a secret.
+        landed = urllib.parse.urlsplit(final)
+        error = (urllib.parse.parse_qs(landed.query).get("error") or [""])[0]
+        raise AssertionError(f"no Langfuse session after callback (landed on {landed.path}"
+                             + (f", NextAuth error {error}" if error else "") + ")")
     orgs = user.get("organizations") or []
     return {"email": user.get("email"), "orgs": [(o.get("name"), o.get("role")) for o in orgs]}
 

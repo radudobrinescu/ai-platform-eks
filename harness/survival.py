@@ -10,8 +10,9 @@ Seeded through the base's interfaces       Must hold after the upgrade
   SSO login of the 3 seed users (Open WebUI) same Open WebUI user ids (a new database issues new ids)
   (Cognito pool)                             same pool id; same user count
 
-Together these cover every PVC-backed store: platform-db (LiteLLM, Langfuse
-metadata), ClickHouse, Langfuse S3, Valkey, Open WebUI data.
+Together these cover every PVC-backed store that keeps data: platform-db
+(LiteLLM, Langfuse metadata), ClickHouse, Langfuse S3, Open WebUI data.
+Langfuse's Valkey holds a queue and a cache only (v2026.12.2 replaces it).
 
 `compare` is a pure function over two snapshots (unit-tested). The team key is
 kept in memory only; snapshots never contain a secret.
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 import urllib.parse
 
 import checks
@@ -104,20 +106,57 @@ def _get(pf: PortForward, path: str, key: str) -> tuple[int, dict | list | None]
         return code, None
 
 
+# Open WebUI is one pod with one volume: when its node is replaced (Karpenter
+# consolidation, any time) it is away until the volume moves, a few minutes.
+OPENWEBUI_AVAILABLE_TIMEOUT = 600
+OPENWEBUI_LOGIN_ATTEMPTS = 6
+OPENWEBUI_LOGIN_RETRY_SEC = 30
+
+
+def _openwebui_available() -> bool | None:
+    status = checks.kubectl_json("get", "deployment", "-n", NS_PLATFORM, "open-webui").get("status") or {}
+    return (status.get("availableReplicas") or 0) >= 1 or None
+
+
+def _openwebui_id(s, email: str, pw: str, attempts: int) -> str | None:
+    """The user's Open WebUI id, or None when it could not be read. Only a
+    connection that fails is tried again, each time through new port-forwards
+    (one to a pod that left is of no use); an answer from Open WebUI is final."""
+    for attempt in range(1, attempts + 1):
+        mapping, stop = s.forwards()
+        try:
+            return sso.login_open_webui(sso.Browser(mapping), email, pw).get("id")
+        except sso._TRANSPORT_ERRORS as e:
+            log(f"Open WebUI login for {email} (attempt {attempt} of {attempts}): {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 - recorded as an id that could not be read
+            log(f"Open WebUI login for {email}: {type(e).__name__}: {e}")
+            return None
+        finally:
+            stop()
+        if attempt < attempts:
+            time.sleep(OPENWEBUI_LOGIN_RETRY_SEC)
+    return None
+
+
 def openwebui_ids(c: checks.Ctx) -> dict[str, str | None]:
+    """{email: Open WebUI user id}; None for a user whose id could not be read.
+
+    Waits for Open WebUI first. On upgrade / default of run 48758814655 its
+    node was replaced a minute before this was read: three sign-ins were
+    refused, and the rule reported three changed ids. Once one user's sign-ins
+    have all been refused, Open WebUI is down: the next users get one try."""
     s = c.sso()
-    mapping, stop = s.forwards()
     try:
-        ids = {}
-        for email, _group, pw in sso._users(s):
-            try:
-                ids[email] = sso.login_open_webui(sso.Browser(mapping), email, pw).get("id")
-            except Exception as e:  # noqa: BLE001 - recorded as a missing id
-                log(f"Open WebUI login for {email}: {type(e).__name__}: {e}")
-                ids[email] = None
-        return ids
-    finally:
-        stop()
+        wait_for("Open WebUI available", _openwebui_available, OPENWEBUI_AVAILABLE_TIMEOUT, 10)
+    except TimeoutError as e:
+        log(f"{e}; signing in anyway")
+    ids: dict[str, str | None] = {}
+    attempts = OPENWEBUI_LOGIN_ATTEMPTS
+    for email, _group, pw in sso._users(s):
+        ids[email] = _openwebui_id(s, email, pw, attempts)
+        if ids[email] is None:
+            attempts = 1
+    return ids
 
 
 def cognito_state(c: checks.Ctx) -> dict:
@@ -252,9 +291,16 @@ def compare(before: dict, after: dict, resets: dict[str, str] | None = None) -> 
         out.append(("langfuse-traces-kept", _ge(at_n, bt_n),
                     f"traces {bt_n} -> {at_n}" + ("; could not read the count before the upgrade" if bt_n is None else "")))
     bo, ao = before.get("openwebui_user_ids") or {}, after.get("openwebui_user_ids") or {}
-    changed = [e for e, i in bo.items() if not i or ao.get(e) != i]
-    out.append(("openwebui-users-kept", bool(bo) and not changed,
-                f"{len(bo) - len(changed)}/{len(bo)} Open WebUI user ids unchanged" + (f"; changed: {changed}" if changed else "")))
+    # An id that could not be read (Open WebUI away) is not an id that changed.
+    unread_before = [e for e, i in bo.items() if not i]
+    unread_after = [e for e, i in bo.items() if i and not ao.get(e)]
+    changed = [e for e, i in bo.items() if i and ao.get(e) and ao[e] != i]
+    kept = len(bo) - len(unread_before) - len(unread_after) - len(changed)
+    out.append(("openwebui-users-kept", bool(bo) and kept == len(bo),
+                f"{kept}/{len(bo)} Open WebUI user ids unchanged"
+                + (f"; changed: {', '.join(changed)}" if changed else "")
+                + (f"; could not sign in after the upgrade: {', '.join(unread_after)}" if unread_after else "")
+                + (f"; could not sign in before the upgrade: {', '.join(unread_before)}" if unread_before else "")))
     bc, ac = before.get("cognito") or {}, after.get("cognito") or {}
     out.append(("cognito-pool-kept",
                 bool(bc.get("pool_id")) and bc.get("pool_id") == ac.get("pool_id") and bc.get("user_count") == ac.get("user_count"),
