@@ -813,7 +813,9 @@ def _check_multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool 
         short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
         if short:
             return None, f"the cloud had no {instance_type} capacity: {short}"
-        return False, str(e)
+        # Diagnose now: the caller removes the model next, and the state that
+        # was stuck goes with it (run 48807169280).
+        return False, f"{e} || stuck: {diagnose()}"
     pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
                         f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
     ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
@@ -1612,6 +1614,12 @@ def diagnose(limit: int = 2400) -> str:
         for a in kubectl_json("get", "applications", "-n", NS_ARGOCD).get("items", []):
             st = a.get("status") or {}
             sync, health = (st.get("sync") or {}).get("status"), (st.get("health") or {}).get("status")
+            # An Application its ApplicationSet no longer generates is deleted;
+            # until its resources are gone it exists and syncs nothing.
+            deleting = (a.get("metadata") or {}).get("deletionTimestamp")
+            if deleting:
+                parts.append(f"app {a['metadata']['name']}: {sync}/{health}, being deleted since {deleting}")
+                continue
             if sync == "Synced" and health == "Healthy":
                 continue
             bad = [f"{r.get('kind')}/{r.get('name')}={(r.get('health') or {}).get('status')}"
@@ -1711,7 +1719,7 @@ def run_check(domain: str, name: str, fn, c: Ctx, prefix: str = "") -> CheckResu
     except (Exception, subprocess.SubprocessError) as e:  # noqa: BLE001 - a check fails, never aborts the suite
         ok, detail = False, f"{type(e).__name__}: {e}"
         early = getattr(e, "diagnosis", None)   # taken before the check's cleanup (undeploy_model)
-    if not ok and "timed out" in str(detail):
+    if not ok and "timed out" in str(detail) and "|| stuck:" not in str(detail):
         detail = f"{detail} || stuck: {early or diagnose()}"
     r = CheckResult(domain, prefix + name, bool(ok), str(detail), time.time() - t0)
     log(f"[{domain}] {r.name}: {'PASS' if ok else 'FAIL'} ({r.seconds:.0f}s) {redact(r.detail)}")

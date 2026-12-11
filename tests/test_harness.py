@@ -1668,3 +1668,47 @@ def test_a_passed_sign_in_check_reads_no_log(monkeypatch):
         def sso(self):
             return None
     assert checks._sso_check("chk_langfuse_logins")(Ctx()) == (True, "admin: ✓")
+
+
+# --------------------------------------------------------------------------- #
+# A multi-node model that never appears is diagnosed while it is still asked   #
+# for. Fresh / default of run 48807169280 (2026-12-11): the model was pushed   #
+# and Argo CD never created it in 25 minutes. The check caught its own         #
+# time-out, removed the model, and only then was the cluster diagnosed: the    #
+# report showed the state after the removal, not the one that was stuck.       #
+# --------------------------------------------------------------------------- #
+def test_a_timed_out_multinode_check_is_diagnosed_before_its_model_is_removed(monkeypatch):
+    import checks
+    order = []
+
+    def never_ready(c, kind, name):
+        raise TimeoutError(f"timed out after 1500s waiting for {kind} {name} Ready")
+    monkeypatch.setattr(checks, "deploy_model", lambda *a, **k: True)
+    monkeypatch.setattr(checks, "wait_endpoint_ready", never_ready)
+    monkeypatch.setattr(checks, "capacity_shortage", lambda *a, **k: "")
+    monkeypatch.setattr(checks, "diagnose", lambda: order.append("diagnose") or "app models-inference: being deleted")
+    monkeypatch.setattr(checks, "undeploy_model", lambda c, name: order.append("undeploy"))
+    monkeypatch.setattr(checks, "log", lambda *_: None)
+    r = checks.run_check("inference", "multinodeendpoint-two-node-chat", checks.chk_multinode_model, None)
+    assert not r.ok
+    assert order == ["diagnose", "undeploy"]
+    assert r.detail.count("|| stuck:") == 1
+    assert r.detail.endswith("Ready || stuck: app models-inference: being deleted")
+
+
+def test_diagnose_names_an_application_that_is_being_deleted(monkeypatch):
+    """An ApplicationSet deletes the Application it no longer generates; until
+    its resources are gone the Application exists, looks Synced and Healthy,
+    and syncs nothing."""
+    import checks
+    apps = {"items": [
+        {"metadata": {"name": "models-inference", "deletionTimestamp": "2026-12-11T15:28:11Z",
+                      "finalizers": ["resources-finalizer.argocd.argoproj.io"]},
+         "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}}},
+        {"metadata": {"name": "teams"}, "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}}},
+    ]}
+    monkeypatch.setattr(checks, "kubectl_json", lambda *a: apps if a[:2] == ("get", "applications") else {})
+    monkeypatch.setattr(checks, "log", lambda *_: None)
+    out = checks.diagnose()
+    assert "app models-inference: Synced/Healthy, being deleted since 2026-12-11T15:28:11Z" in out
+    assert "teams" not in out
