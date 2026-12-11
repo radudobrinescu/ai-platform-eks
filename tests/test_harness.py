@@ -1509,3 +1509,33 @@ class TestDashboardBackendClosed:
         path = "platform/services/cluster-dashboard/manifests.yaml"
         assert "does not limit" in gate(checks.Ctx(subject=_Files({path: "kind: Service"}), cluster="x"))
         assert gate(checks.Ctx(subject=_Files({path: "name: cluster-dashboard-from-proxy"}), cluster="x")) is None
+
+
+def test_a_timed_out_model_check_is_diagnosed_before_its_model_is_removed(monkeypatch):
+    """2026-12-10: the streamed SmolLM2 check timed out, its `finally` undeployed
+    the model, and only then did run_check diagnose: the pod and its crash log
+    were gone. The diagnosis is now taken in undeploy_model, before the removal."""
+    import checks
+    order = []
+    monkeypatch.setattr(checks, "diagnose", lambda: order.append("diagnose") or "pod inference/m-1: vllm crash log")
+    monkeypatch.setattr(checks, "log", lambda *_: None)
+
+    class Subject:
+        @staticmethod
+        def find_model_file(name):
+            return f"workloads/models/inference/{name}.yaml"
+
+        @staticmethod
+        def platformctl(*a, **k):
+            order.append("undeploy")
+            return 0
+    c = type("C", (), {"subject": Subject})()
+
+    def times_out(_c):
+        try:
+            raise TimeoutError("timed out after 1500s waiting for vllmendpoint m Ready")
+        finally:
+            checks.undeploy_model(_c, "m")
+    r = checks.run_check("inference", "x", times_out, c)
+    assert order[:2] == ["diagnose", "undeploy"] and order.count("diagnose") == 1, order
+    assert "stuck: pod inference/m-1: vllm crash log" in r.detail
