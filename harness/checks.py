@@ -25,6 +25,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -171,6 +172,16 @@ def deploy_model(c: Ctx, name: str, *args: str, under: str = "workloads") -> boo
 
 
 def undeploy_model(c: Ctx, name: str) -> None:
+    # Called from a check's `finally`: when the check is failing on a timeout,
+    # diagnose now, while the model's pods (and their crash logs) still exist.
+    # run_check reports this diagnosis instead of taking one after the removal
+    # (2026-12-10: the streamed SmolLM2 crash log was lost that way).
+    failing = sys.exc_info()[1]
+    if failing is not None and "timed out" in str(failing) and not getattr(failing, "diagnosis", None):
+        try:
+            failing.diagnosis = diagnose()
+        except Exception:  # noqa: BLE001 - diagnostics never fail the check further
+            pass
     if c.subject.find_model_file(name):
         rc = c.subject.platformctl("new-model", "--undeploy", name, "--yes")
         if rc != 0:
@@ -1574,12 +1585,14 @@ def diagnose(limit: int = 2400) -> str:
 def run_check(domain: str, name: str, fn, c: Ctx, prefix: str = "") -> CheckResult:
     log(f"[{domain}] {prefix}{name} ...")
     t0 = time.time()
+    early = None
     try:
         ok, detail = fn(c)
     except (Exception, subprocess.SubprocessError) as e:  # noqa: BLE001 - a check fails, never aborts the suite
         ok, detail = False, f"{type(e).__name__}: {e}"
+        early = getattr(e, "diagnosis", None)   # taken before the check's cleanup (undeploy_model)
     if not ok and "timed out" in str(detail):
-        detail = f"{detail} || stuck: {diagnose()}"
+        detail = f"{detail} || stuck: {early or diagnose()}"
     r = CheckResult(domain, prefix + name, bool(ok), str(detail), time.time() - t0)
     log(f"[{domain}] {r.name}: {'PASS' if ok else 'FAIL'} ({r.seconds:.0f}s) {redact(r.detail)}")
     return r
