@@ -6,7 +6,7 @@ deployed and removed through the subject's own `./platformctl new-model ...
 throwaway branch e2e/<run-id>, instead of `--emit` + kubectl.
 
 Domains and checks (COMPATIBILITY.md "Upgrade domains"):
-  gitops     Argo CD Applications Synced+Healthy; kro RGDs Active; (managed) Argo
+  gitops     Argo CD Applications Synced+Healthy; kro RGDs Active; (eks-capabilities) Argo
              CD login hands off to IAM Identity Center
   infra      EKS version == tfvars; managed addons ACTIVE; ALB provisioned; a
              Karpenter NodeClaim became Ready (observed during the GPU check)
@@ -100,7 +100,7 @@ class CheckResult:
 class Ctx:
     subject: Subject
     cluster: str
-    profile: str = "default"
+    profile: str = "self-managed"
     with_llmd: bool = False
     # bedrock: enrol or remove a model end to end (git push -> Argo CD -> litellm-sync
     # -> every LiteLLM replica). Removing a namespace's last model also rolls LiteLLM.
@@ -759,7 +759,7 @@ def _only_multinode(c: Ctx) -> str | None:
     # One group per E2E run is enough (what it proves depends on neither mode
     # nor profile), and the account's Spot quota for G instances (64 vCPU in
     # eu-central-1) holds one group of 2x g6.8xlarge, not four in parallel.
-    if c.mode and (c.mode, c.profile) != ("fresh", "default"):
+    if c.mode and (c.mode, c.profile) != ("fresh", "self-managed"):
         return "runs once per E2E run: in the fresh install, default profile"
     return None
 
@@ -1382,7 +1382,7 @@ def chk_argocd_sso(c: Ctx):
 
 
 def _only_managed(c: Ctx) -> str | None:
-    return None if c.profile == "managed" else "profile default runs self-managed Argo CD (no Identity Center)"
+    return None if c.profile == "eks-capabilities" else "profile self-managed: the platform installs Argo CD itself (no Identity Center)"
 
 
 def _only_llmd(c: Ctx) -> str | None:

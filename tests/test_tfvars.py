@@ -37,7 +37,7 @@ def test_default_profile_changes_only_what_a_forker_must(example):
 
 
 def test_managed_profile_switches_capabilities_on(example):
-    out = tfvars.render(example, profile="managed", idc=IDC, **KW)
+    out = tfvars.render(example, profile="eks-capabilities", idc=IDC, **KW)
     eff = _effective(out)
     assert re.search(r"(?m)^\s*eks_capabilities = true", eff)
     assert f'argocd_idc_instance_arn = "{ARN}"' in eff
@@ -49,7 +49,7 @@ def test_managed_profile_switches_capabilities_on(example):
 
 def test_managed_profile_requires_identity_center_values(example):
     with pytest.raises(tfvars.TfvarsError):
-        tfvars.render(example, profile="managed", idc={"instance_arn": ARN}, **KW)
+        tfvars.render(example, profile="eks-capabilities", idc={"instance_arn": ARN}, **KW)
 
 
 def test_rendered_braces_balance(example):

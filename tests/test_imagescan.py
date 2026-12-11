@@ -125,7 +125,7 @@ def test_enforce_passes_when_only_lower_severities_remain():
 def test_the_scan_is_report_only_and_a_broken_scanner_never_fails_the_run(tmp_path, monkeypatch):
     a = e2e.parse_args(["fresh", "main", "--dry-run", "--image-scan", "--report-dir", str(tmp_path)])
     assert a.image_scan and a.image_scan_fail_on is None and a.trivy == "trivy"
-    rep = e2e.Report("fresh", "default", "e2efd1", {"subject": "main"})
+    rep = e2e.Report("fresh", "self-managed", "e2efd1", {"subject": "main"})
     monkeypatch.setattr(e2e, "log", lambda *_: None)
     monkeypatch.setattr(imagescan, "log", lambda *_: None)
     monkeypatch.setattr(imagescan, "scan_cluster", lambda **k: _results())
@@ -137,7 +137,7 @@ def test_the_scan_is_report_only_and_a_broken_scanner_never_fails_the_run(tmp_pa
     def boom(**k):
         raise FileNotFoundError("trivy")
     monkeypatch.setattr(imagescan, "scan_cluster", boom)
-    rep2 = e2e.Report("fresh", "default", "e2efd1", {"subject": "main"})
+    rep2 = e2e.Report("fresh", "self-managed", "e2efd1", {"subject": "main"})
     e2e.run_image_scan(a, rep2)
     assert rep2.results == [] and "Not run: FileNotFoundError: trivy" in e2e.render_markdown(rep2)
 
@@ -147,7 +147,7 @@ def test_fail_on_adds_a_security_check(tmp_path, monkeypatch):
                         "--image-scan-fail-on", "CRITICAL", "--report-dir", str(tmp_path)])
     monkeypatch.setattr(e2e, "log", lambda *_: None)
     monkeypatch.setattr(imagescan, "scan_cluster", lambda **k: _results())
-    rep = e2e.Report("check", "default", "dev", {"env": "dev"})
+    rep = e2e.Report("check", "self-managed", "dev", {"env": "dev"})
     e2e.run_image_scan(a, rep)
     assert [(r.domain, r.ok) for r in rep.results] == [("security", False)]
 
@@ -191,6 +191,6 @@ def test_trivy_errors_drop_the_log_prefix():
 
 
 def test_the_report_redacts_account_ids(monkeypatch):
-    rep = e2e.Report("check", "default", "dev", {"env": "dev"})
+    rep = e2e.Report("check", "self-managed", "dev", {"env": "dev"})
     rep.image_scan = [imagescan.ImageResult("123456789012.dkr.ecr.eu-central-1.amazonaws.com/app:1", "x", ["ns"])]
     assert "123456789012" not in e2e.render_markdown(rep)

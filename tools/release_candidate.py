@@ -228,7 +228,7 @@ def retry_inputs(failed: list[str]) -> dict:
     profiles this also reruns jobs that passed; cheaper than a second approval."""
     pairs = [c.split("/", 1)[1].split("-", 1) for c in failed]
     modes = [m for m in ("fresh", "upgrade") if any(p[0] == m for p in pairs)]
-    profiles = [x for x in ("default", "managed") if any(p[1] == x for p in pairs)]
+    profiles = [x for x in ("self-managed", "eks-capabilities") if any(p[1] == x for p in pairs)]
     return {"modes": ",".join(modes), "profiles": ",".join(profiles)}
 
 

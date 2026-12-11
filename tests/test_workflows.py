@@ -202,7 +202,7 @@ class TestE2EWorkflow:
         summary = tmp_path / "summary.md"
         env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(summary),
                "SUBJECT_REF": "release/v2026.11.8", "BASE_REF": "v2026.11.7", "MODES": "fresh,upgrade",
-               "PROFILES": "default,managed", "WAIT_DAYS": "5"}
+               "PROFILES": "self-managed,eks-capabilities", "WAIT_DAYS": "5"}
         pr = [{"number": 80, "title": "cycle: v2026.11.8", "url": "https://x/pull/80",
                "body": "### What you are approving\n\n- **An integration cycle.**\n| vllm | `a` | `b` | anchor |"}]
         subprocess.run(["bash", "-c", script], check=True, cwd=tmp_path, env={**env, "FAKE_PRS": json.dumps(pr)})
@@ -275,10 +275,10 @@ class TestE2EWorkflow:
         assert names.index("Commit status pending") < names.index("Run the harness") < names.index("Commit status result")
 
     @pytest.mark.parametrize("mode,profile,rc,base,llmd", [
-        ("upgrade", "managed", "0", "v2026.11.5", "true"),
-        ("upgrade", "default", "1", "main", "false"),
-        ("fresh", "default", "0", "main", "true"),
-        ("fresh", "managed", "", "v2026.11.5", "true"),       # harness killed: no rc
+        ("upgrade", "eks-capabilities", "0", "v2026.11.5", "true"),
+        ("upgrade", "self-managed", "1", "main", "false"),
+        ("fresh", "self-managed", "0", "main", "true"),
+        ("fresh", "eks-capabilities", "", "v2026.11.5", "true"),       # harness killed: no rc
     ])
     def test_result_status_says_what_was_tested_in_the_format_finish_reads(self, tmp_path, mode, profile, rc,
                                                                             base, llmd):
@@ -319,13 +319,13 @@ class TestE2EWorkflow:
         fake = tmp_path / "gh"
         fake.write_text(f'#!/bin/sh\nfor a in "$@"; do printf \'%s\\n\' "$a"; done > "{out}"\n')
         fake.chmod(0o755)
-        env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "MODE": "upgrade", "PROFILE": "default", "RC": "",
+        env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "MODE": "upgrade", "PROFILE": "self-managed", "RC": "",
                "BLOCKED": "true", "BASE_REF": "v2026.11.7", "WITH_LLMD": "true", "GITHUB_REPOSITORY": "o/r",
-               "STATUS_SHA": "abc", "CONTEXT": "e2e/upgrade-default", "RUN_URL": "https://ci/run/1"}
+               "STATUS_SHA": "abc", "CONTEXT": "e2e/upgrade-self-managed", "RUN_URL": "https://ci/run/1"}
         subprocess.run(["bash", "-euo", "pipefail", "-c", result["run"]], check=True, env=env)
         args = out.read_text().splitlines()
         assert "state=pending" in args and "state=failure" not in args          # nothing ran, nothing failed
-        assert any(a.startswith("description=E2E upgrade (default) not run (no free Elastic IPs)") for a in args)
+        assert any(a.startswith("description=E2E upgrade (self-managed) not run (no free Elastic IPs)") for a in args)
         subprocess.run(["bash", "-euo", "pipefail", "-c", result["run"]], check=True, env={**env, "BLOCKED": "false"})
         assert "state=failure" in out.read_text().splitlines()                  # a killed harness is still a failure
 
@@ -356,7 +356,7 @@ class TestE2EWorkflow:
             f.write_text(f"#!/bin/sh\n{body}\n")
             f.chmod(0o755)
         env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "ENV_NAME": "e2eud17", "E2E_REGION": "eu-central-1",
-               "GITHUB_REPOSITORY": "o/r", "RUN_URL": "https://ci/run/1", "MODE": "upgrade", "PROFILE": "default",
+               "GITHUB_REPOSITORY": "o/r", "RUN_URL": "https://ci/run/1", "MODE": "upgrade", "PROFILE": "self-managed",
                "FAKE_LEFT": "", "FAKE_ISSUE": ""}
 
         def run(**over):
@@ -370,7 +370,7 @@ class TestE2EWorkflow:
         assert r.returncode == 0 and "::error::" in r.stdout and "issue create" in said
         assert "--title E2E environments left behind" in said
         body = (tmp_path / "own.md").read_text()
-        assert "EKS cluster ai-platform-e2eud17 (ACTIVE)" in body and "https://ci/run/1" in body and "upgrade / default" in body
+        assert "EKS cluster ai-platform-e2eud17 (ACTIVE)" in body and "https://ci/run/1" in body and "upgrade / self-managed" in body
         r, said = run(FAKE_LEFT="VPC vpc-0abc", FAKE_ISSUE="12")
         assert "issue comment 12" in said and "issue create" not in said         # one issue, not one per job
         r, said = run(ENV_NAME="")

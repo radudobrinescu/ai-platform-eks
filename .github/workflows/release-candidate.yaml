@@ -225,7 +225,7 @@ jobs:
           # The run's name starts with what the candidate changes, so the approval request says it.
           note="$(python3 tools/release_candidate.py headline --plan plan.json --changes changes.json)"
           gh workflow run e2e.yaml --repo "$REPO" --ref lifecycle -f modes=fresh,upgrade \
-            -f subject="release/$VERSION" -f base="$BASE" -f profiles=default,managed -f note="$note"
+            -f subject="release/$VERSION" -f base="$BASE" -f profiles=self-managed,eks-capabilities -f note="$note"
           echo "E2E dispatched for release/$VERSION (from $BASE): ${note}. Approve it in Actions." >> "$GITHUB_STEP_SUMMARY"
 
       # ----------------------------------------------------------------- wait
@@ -243,7 +243,7 @@ jobs:
             python3 tools/release.py --repo subject changes origin/main "origin/release/$VERSION" > changes.json
             note="$(python3 tools/release_candidate.py headline --plan plan.json --changes changes.json)"
             gh workflow run e2e.yaml --repo "$REPO" --ref lifecycle -f modes=fresh,upgrade \
-              -f subject="release/$VERSION" -f base="$BASE" -f profiles=default,managed -f note="$note"
+              -f subject="release/$VERSION" -f base="$BASE" -f profiles=self-managed,eks-capabilities -f note="$note"
             echo "No E2E run existed for release/$VERSION; dispatched. Approve it in Actions." >> "$GITHUB_STEP_SUMMARY"
           fi
 

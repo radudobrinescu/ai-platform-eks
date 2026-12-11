@@ -141,7 +141,7 @@ def _openwebui_id(s, email: str, pw: str, attempts: int) -> str | None:
 def openwebui_ids(c: checks.Ctx) -> dict[str, str | None]:
     """{email: Open WebUI user id}; None for a user whose id could not be read.
 
-    Waits for Open WebUI first. On upgrade / default of run 48758814655 its
+    Waits for Open WebUI first. On upgrade / self-managed of run 48758814655 its
     node was replaced a minute before this was read: three sign-ins were
     refused, and the rule reported three changed ids. Once one user's sign-ins
     have all been refused, Open WebUI is down: the next users get one try."""

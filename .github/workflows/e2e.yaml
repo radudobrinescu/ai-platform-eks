@@ -35,7 +35,7 @@ name: e2e
 # Shown in the run list, in the approval request and on the approval screen, so
 # each pending run says what it tests. The factory adds what the candidate
 # changes (input `note`), e.g.
-# "cycle v2026.11.8: 2 updates: vllm v0.34.1, open-webui v0.13.5 · e2e fresh,upgrade · release/v2026.11.8 (from v2026.11.7) · default,managed".
+# "cycle v2026.11.8: 2 updates: vllm v0.34.1, open-webui v0.13.5 · e2e fresh,upgrade · release/v2026.11.8 (from v2026.11.7) · self-managed,eks-capabilities".
 # The job "what this run tests" writes the details to the run's summary page,
 # next to the approval button: the candidate's pull request with the table of
 # changed components, and what happens if the run is not approved.
@@ -61,9 +61,9 @@ on:
         type: string
         default: main
       profiles:
-        description: "Comma-separated profiles: default (self-managed Argo CD + kro), managed (EKS Managed Capabilities)"
+        description: "Comma-separated profiles, who runs Argo CD and kro: self-managed (the platform installs them; eks_capabilities = false, the shipped default), eks-capabilities (AWS runs them and ACK as EKS Capabilities; eks_capabilities = true)"
         type: string
-        default: "default,managed"
+        default: "self-managed,eks-capabilities"
       keep:
         description: "Keep the cluster and the e2e branch after the run (billing continues)"
         type: boolean
@@ -152,7 +152,7 @@ jobs:
           IFS=',' read -ra items <<< "$PROFILES"
           for p in "${items[@]}"; do
             p="${p//[[:space:]]/}"
-            case "$p" in default|managed) profiles+=("$p") ;; "") ;; *) echo "::error::unknown profile '$p'"; exit 1 ;; esac
+            case "$p" in self-managed|eks-capabilities) profiles+=("$p") ;; "") ;; *) echo "::error::unknown profile '$p'"; exit 1 ;; esac
           done
           [ "${#profiles[@]}" -gt 0 ] || { echo "::error::no profile selected"; exit 1; }
           modes=()

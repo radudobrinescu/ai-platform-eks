@@ -177,7 +177,7 @@ def test_the_upgrade_tells_the_snapshot_about_a_planned_reset():
 
 # --------------------------------------------------------------------------- #
 # Open WebUI restarts when its node is replaced (one replica, one volume). On  #
-# upgrade / default of run 48758814655 (2026-12-11) Karpenter replaced that    #
+# upgrade / self-managed of run 48758814655 (2026-12-11) Karpenter replaced that    #
 # node a minute before the snapshot after the upgrade: the three sign-ins got  #
 # "Connection refused", the ids were recorded as missing, and the rule failed  #
 # with "0/3 Open WebUI user ids unchanged; changed: [...]". No id had changed  #

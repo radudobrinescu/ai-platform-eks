@@ -52,10 +52,10 @@ class TestRegistry:
         argo = when["argocd-ui-identity-center-redirect"]
 
         class C:
-            profile = "default"
+            profile = "self-managed"
             with_llmd = False
         assert argo(C()) is not None
-        C.profile = "managed"
+        C.profile = "eks-capabilities"
         assert argo(C()) is None
 
     def test_smoke_aliases_never_collide_with_seeded_models(self):
@@ -81,7 +81,7 @@ class TestRedaction:
                 "https://x-access-token:secret-token@github.com/o/r.git")
 
     def test_reports_are_redacted(self):
-        rep = e2e.Report("fresh", "default", "e2e-fd-1", {"subject": "main"})
+        rep = e2e.Report("fresh", "self-managed", "e2e-fd-1", {"subject": "main"})
         rep.results.append(checks.CheckResult("infra", "alb", False, self._detail(), 12.0))
         rep.survival = {"before": {"note": self._detail()}}
         md, js = e2e.render_markdown(rep), e2e.to_json(rep)
@@ -98,19 +98,19 @@ class TestRedaction:
             assert leak not in err
 
     def test_skipped_checks_do_not_fail_the_report(self):
-        rep = e2e.Report("fresh", "default", "e2e-fd-1", {})
+        rep = e2e.Report("fresh", "self-managed", "e2e-fd-1", {})
         rep.results.append(checks.CheckResult("inference", "llmd", True, "skipped", 0, skipped=True))
         rep.results.append(checks.CheckResult("gitops", "argo", True, "ok", 1))
         assert rep.passed
 
     def test_empty_report_is_a_failure(self):
-        assert not e2e.Report("fresh", "default", "e2e-fd-1", {}).passed
+        assert not e2e.Report("fresh", "self-managed", "e2e-fd-1", {}).passed
 
 
 class TestNaming:
     @pytest.mark.parametrize("mode,profile,want", [
-        ("fresh", "default", "e2efd17"), ("fresh", "managed", "e2efm17"),
-        ("upgrade", "default", "e2eud17"), ("upgrade", "managed", "e2eum17"),
+        ("fresh", "self-managed", "e2efs17"), ("fresh", "eks-capabilities", "e2efe17"),
+        ("upgrade", "self-managed", "e2eus17"), ("upgrade", "eks-capabilities", "e2eue17"),
     ])
     def test_env_names(self, mode, profile, want):
         assert e2e.env_name(mode, profile, "17") == want
@@ -118,14 +118,14 @@ class TestNaming:
     @pytest.mark.parametrize("bad", ["", "12345", "1a", "-1"])
     def test_run_number_is_bounded(self, bad):
         with pytest.raises(ValueError):
-            e2e.env_name("fresh", "default", bad)
+            e2e.env_name("fresh", "self-managed", bad)
 
     def test_longest_derived_name_fits_s3(self, subject_root):
         with open(os.path.join(subject_root, e2e.EXAMPLE_TFVARS), encoding="utf-8") as fh:
             prefix = e2e.resources_prefix(fh.read())
         assert prefix == "ai-platform"
-        cluster = e2e.cluster_name(prefix, e2e.env_name("upgrade", "managed", "9999"))
-        assert cluster == "ai-platform-e2eum9999"
+        cluster = e2e.cluster_name(prefix, e2e.env_name("upgrade", "eks-capabilities", "9999"))
+        assert cluster == "ai-platform-e2eue9999"
         assert e2e.model_cache_bucket_len(cluster) <= 63
 
     def test_longest_node_group_prefix_fits_eks(self, subject_root):
@@ -134,7 +134,7 @@ class TestNaming:
             assert '"${local.cluster_name}-criticaladdons" = {' in fh.read()
         with open(os.path.join(subject_root, e2e.EXAMPLE_TFVARS), encoding="utf-8") as fh:
             prefix = e2e.resources_prefix(fh.read())
-        longest = e2e.env_name("upgrade", "managed", "9999")
+        longest = e2e.env_name("upgrade", "eks-capabilities", "9999")
         assert len(longest) <= e2e.MAX_ENV_LEN
         assert len(f"{e2e.cluster_name(prefix, longest)}-criticaladdons-") <= 37
 
@@ -205,7 +205,7 @@ class TestOnlyMainInterfaces:
 
 
 class TestDryRun:
-    @pytest.mark.parametrize("profile", ["default", "managed"])
+    @pytest.mark.parametrize("profile", ["self-managed", "eks-capabilities"])
     @pytest.mark.parametrize("mode", ["fresh", "upgrade"])
     def test_dry_run_is_offline_and_complete(self, subject_root, mode, profile, tmp_path):
         refs = ["main"] if mode == "fresh" else ["main", "release/v2026.11.0"]
@@ -224,8 +224,8 @@ class TestDryRun:
         assert f"aws eks describe-cluster --name ai-platform-{env_name}" in out
         assert f'gitops_revision = "e2e/{env_name}"' in out
         assert "cluster_endpoint_public_access_cidrs" in out
-        assert ("eks_capabilities = true" in out) == (profile == "managed")
-        assert ("capabilities_config" in out) == (profile == "managed")
+        assert ("eks_capabilities = true" in out) == (profile == "eks-capabilities")
+        assert ("capabilities_config" in out) == (profile == "eks-capabilities")
         if mode == "upgrade":
             assert f"./platformctl upgrade {env_name} --yes" in out and "git merge --no-edit FETCH_HEAD" in out
             assert "./platformctl onboard-team e2e" in out
@@ -901,7 +901,7 @@ def _fake_pf(tmp_path, monkeypatch, fail_times):
 
 
 def test_a_port_forward_that_kubectl_gave_up_on_is_started_again(tmp_path, monkeypatch):
-    """Release v2026.12.0, upgrade/managed: minutes after the upgrade the service had
+    """Release v2026.12.0, upgrade/eks-capabilities: minutes after the upgrade the service had
     no running pod for a moment, kubectl exited at once, and the harness waited 60
     seconds for a port that nothing would open. The job failed on that alone."""
     common, count = _fake_pf(tmp_path, monkeypatch, fail_times=2)
@@ -966,7 +966,7 @@ CAPACITY_EVENT = {"involvedObject": {"name": "qwen-llmd-8545df8955-52kgd"}, "rea
 
 
 def test_keda_check_waits_longer_when_the_cloud_had_no_gpu_to_give(monkeypatch):
-    """Release v2026.12.0 (recut), upgrade/managed: the replica the test loads needed a
+    """Release v2026.12.0 (recut), upgrade/eks-capabilities: the replica the test loads needed a
     new GPU node, EC2 answered "insufficient capacity", and the replacement node was
     still starting when the 10 minutes for KEDA's decision ran out. The check failed
     the job; forty minutes later, in the same job, it passed in two."""
@@ -1372,8 +1372,8 @@ def test_the_multinode_check_fails_on_a_wrong_group(monkeypatch, pods, nodes, wh
     assert live.undeployed, "the model is removed whatever happened"
 
 
-@pytest.mark.parametrize("mode, profile, runs", [("fresh", "default", True), ("fresh", "managed", False),
-                                                 ("upgrade", "default", False), ("", "managed", True)])
+@pytest.mark.parametrize("mode, profile, runs", [("fresh", "self-managed", True), ("fresh", "eks-capabilities", False),
+                                                 ("upgrade", "self-managed", False), ("", "eks-capabilities", True)])
 def test_the_multinode_check_runs_once_per_e2e_run(monkeypatch, mode, profile, runs):
     import checks
     monkeypatch.setattr(checks, "_subject_has", lambda c, path, text=None: True)
@@ -1582,7 +1582,7 @@ def test_logs_are_kept_for_failed_job_pods_and_running_init_containers():
 
 
 # --------------------------------------------------------------------------- #
-# The stuck pod's own events come first. On upgrade / managed of run            #
+# The stuck pod's own events come first. On upgrade / eks-capabilities of run            #
 # 48758814655 (2026-12-11) langfuse-redis stayed in PodInitializing for 30      #
 # minutes; the eight events kept were all about a node Karpenter was shutting   #
 # down, newer than the one event that said why the pod could not start.         #
@@ -1672,7 +1672,7 @@ def test_a_passed_sign_in_check_reads_no_log(monkeypatch):
 
 # --------------------------------------------------------------------------- #
 # A multi-node model that never appears is diagnosed while it is still asked   #
-# for. Fresh / default of run 48807169280 (2026-12-11): the model was pushed   #
+# for. Fresh / self-managed of run 48807169280 (2026-12-11): the model was pushed   #
 # and Argo CD never created it in 25 minutes. The check caught its own         #
 # time-out, removed the model, and only then was the cluster diagnosed: the    #
 # report showed the state after the removal, not the one that was stuck.       #
