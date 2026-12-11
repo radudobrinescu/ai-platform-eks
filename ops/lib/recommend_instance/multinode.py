@@ -298,7 +298,7 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
     elif recipe and recipe.tool_call_parser:
         parser = recipe.tool_call_parser
     else:
-        parser = tool_call_parser_for(model.architecture)
+        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
     if parser:
         lines.append(f"  toolCallParser: {parser}")
     if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:

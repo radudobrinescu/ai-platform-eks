@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import arch
-from .catalog import HF_API, HF_RAW_CONFIG, HF_RAW_FILE
+from .catalog import HF_API, HF_RAW_CONFIG, HF_RAW_FILE, HF_RAW_TOKENIZER_CONFIG
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -74,6 +74,9 @@ class ModelSpec:
     expert_params:           int = 0
     # Hugging Face gates the model (terms to accept): the pod needs a token.
     gated:                   bool = False
+    # The tokenizer's special tokens (tokenizer_config.json), or None when they
+    # could not be read: decides whether a tool-call parser can start.
+    special_tokens:          tuple[str, ...] | None = None
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -183,6 +186,28 @@ def _rope_scaled(cfg: dict) -> bool:
         return float(rs.get("factor") or 1.0) > 1.0
     except (TypeError, ValueError):
         return False
+
+
+def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
+    """The special tokens the model's tokenizer declares (tokenizer_config.json:
+    added_tokens_decoder and the named bos/eos/... tokens), or None when the
+    file cannot be read (unknown, not "none")."""
+    try:
+        cfg = _http_get_json(HF_RAW_TOKENIZER_CONFIG.format(model_id), token)
+    except Exception:  # noqa: BLE001 - absent, gated or unreachable: unknown
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    found: set[str] = set()
+    for entry in (cfg.get("added_tokens_decoder") or {}).values():
+        if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+            found.add(entry["content"])
+    for key, value in cfg.items():
+        if key.endswith("_token"):
+            content = value.get("content") if isinstance(value, dict) else value
+            if isinstance(content, str) and content:
+                found.add(content)
+    return tuple(sorted(found))
 
 
 def fetch_model(model_id: str, token: str | None) -> ModelSpec:
@@ -322,6 +347,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_quant_method=ckpt_method,
         checkpoint_bytes=ckpt_bytes,
         has_remote_code=bool(cfg.get("auto_map")),
+        special_tokens=special_tokens(model_id, token),
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
         active_params=int(arch.reconcile_active(moe_facts.active_params, arch.named_active_params(model_id)))
