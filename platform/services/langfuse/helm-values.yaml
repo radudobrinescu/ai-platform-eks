@@ -172,6 +172,20 @@ clickhouse:
 # password from langfuse-valkey-auth (key `default`).
 redis:
   deploy: true
+  # Valkey keeps its data on one EBS volume, which attaches to one node. The
+  # sub-chart's default, RollingUpdate, starts the new pod before it stops the
+  # old one: on another node the new pod waits for the volume for ever (half of
+  # the upgrades to v2026.12.2 in testing), and on the same node two Valkey
+  # processes share one data directory. Recreate stops the old pod first.
+  deploymentStrategy: Recreate
+  # A name of its own (the chart's default is langfuse-redis, used up to
+  # v2026.12.1): the strategy of an existing Deployment cannot become Recreate
+  # through Argo CD's server-side apply (the API server rejects it while the
+  # object carries the rollingUpdate defaults it wrote itself, and the app
+  # stays in ComparisonError). Under a new name Argo CD creates the Deployment
+  # with Recreate and removes the old one with its volume. Langfuse's Redis URL
+  # follows the name. Do not rename it back. tests/test_single_writer_volumes.py
+  fullnameOverride: langfuse-valkey
   auth:
     username: default
     existingSecret: langfuse-valkey-auth
