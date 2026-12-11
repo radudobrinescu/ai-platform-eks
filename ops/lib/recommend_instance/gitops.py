@@ -34,28 +34,33 @@ from .paths import (
 )
 from .ux import _palette, _should_use_colour
 
-# ArgoCD Application naming for deploy/undeploy sync targets. The
-# workloads-models ApplicationSet uses a git *directory* generator: it creates
-# ONE Application per workloads/models/<namespace>/ subdir, named
-# "models-<namespace>" (e.g. models-inference, models-team-foo). There is no
-# single "models" app — the per-namespace name is derived in _app_for_path;
-# this constant is just the shared prefix.
+# ArgoCD Application naming for deploy/undeploy sync targets. Models are served
+# from workloads/models/inference/ by the Application "models-inference" (the
+# workloads-models ApplicationSet, one fixed element); the name is derived from
+# the path in _app_for_path, and this constant is its prefix.
 ARGOCD_NAMESPACE = "argocd"
 ARGOCD_MODELS_APP = "models"
 # The llm-d scale tier lives in a separate dir owned by its own ArgoCD app.
 ARGOCD_SCALE_MODELS_APP = "scale-models"
-# The ApplicationSet that owns the models-<ns> apps, and the annotation that
-# makes its controller re-read git now instead of on its ~3-minute poll.
-ARGOCD_MODELS_APPSET = "workloads-models"
-APPSET_REFRESH_ANNOTATION = "argocd.argoproj.io/application-set-refresh"
+# Git keeps no empty directory, and an Argo CD application whose directory is
+# not in git reports "app path does not exist" and syncs nothing: the last
+# model removed would keep running. The platform's repository ships this file
+# in workloads/models/inference/; --undeploy writes it where it is missing (a
+# separate workloads repository). Argo CD reads .yaml, .yml and .json only.
+KEEP_FILE = "README.md"
+KEEP_FILE_TEXT = """# Models served by this environment
+
+One YAML file per model. Keep this file: it keeps the directory in git when no
+model is deployed, and Argo CD reports "app path does not exist" for a directory
+that is not in git. Argo CD ignores the file itself.
+"""
 
 
 def _app_for_path(yaml_path: str) -> str:
     # Scale tier (workloads/scale-models/) is a single list-generator app.
     if yaml_path.startswith(SCALE_MODELS_DIR):
         return ARGOCD_SCALE_MODELS_APP
-    # vLLM tier: workloads/models/<namespace>/<name>.yaml -> "models-<namespace>"
-    # (one app per subdir, from the workloads-models directory generator).
+    # vLLM tier: workloads/models/inference/<name>.yaml -> "models-inference".
     ns = os.path.relpath(yaml_path, MODELS_ROOT).split(os.sep)[0]
     return f"{ARGOCD_MODELS_APP}-{ns}"
 
@@ -88,24 +93,44 @@ def _confirm(prompt: str, assume_yes: bool) -> bool:
         return False
 
 
-def _git_commit_push(root: str, rel_path: str, commit_msg: str, C: type) -> int:
-    """Stage exactly `rel_path` (a create, modify, OR delete), commit, and push.
-    Returns a process exit code. `-A` is required so a deletion stages cleanly —
-    a plain `git add -- <path>` errors with 'pathspec did not match' once the
-    file is gone, which is what silently broke --undeploy."""
-    add = _run(["git", "add", "-A", "--", rel_path], cwd=root)
+def _keep_dir_in_git(root: str, rel_path: str) -> str | None:
+    """Called after the model file `rel_path` is removed: when nothing else is
+    left in its directory, write KEEP_FILE there and return its path (to commit
+    with the removal). None when the directory still has a file."""
+    rel_dir = os.path.dirname(rel_path)
+    abs_dir = os.path.join(root, rel_dir)
+    if os.path.isdir(abs_dir) and os.listdir(abs_dir):
+        return None
+    os.makedirs(abs_dir, exist_ok=True)
+    with open(os.path.join(abs_dir, KEEP_FILE), "w", encoding="utf-8") as f:
+        f.write(KEEP_FILE_TEXT)
+    return os.path.join(rel_dir, KEEP_FILE)
+
+
+def _commit_paths(rel_path: str, also: str | None) -> list[str]:
+    """The paths one deploy/undeploy commit is limited to."""
+    return [rel_path, also] if also else [rel_path]
+
+
+def _git_commit_push(root: str, rel_path: str, commit_msg: str, C: type, also: str | None = None) -> int:
+    """Stage exactly `rel_path` (a create, modify, OR delete) and `also` when
+    given, commit, and push. Returns a process exit code. `-A` is required so a
+    deletion stages cleanly — a plain `git add -- <path>` errors with 'pathspec
+    did not match' once the file is gone, which is what silently broke --undeploy."""
+    paths = _commit_paths(rel_path, also)
+    add = _run(["git", "add", "-A", "--", *paths], cwd=root)
     if add.returncode != 0:
         print(f"{C.RED}git add failed:{C.RESET} {add.stderr.strip()}", file=sys.stderr)
         return 1
 
     # Nothing staged (e.g. file content identical / already absent) → no-op.
-    staged = _run(["git", "diff", "--cached", "--quiet", "--", rel_path], cwd=root)
+    staged = _run(["git", "diff", "--cached", "--quiet", "--", *paths], cwd=root)
     if staged.returncode == 0:
         print(f"{C.YELLOW}No change to commit{C.RESET} — {rel_path} already in the "
               f"desired state. Nothing pushed.")
         return 0
 
-    commit = _run(["git", "commit", "-m", commit_msg, "--", rel_path], cwd=root)
+    commit = _run(["git", "commit", "-m", commit_msg, "--", *paths], cwd=root)
     if commit.returncode != 0:
         print(f"{C.RED}git commit failed:{C.RESET} {commit.stderr.strip()}", file=sys.stderr)
         return 1
@@ -128,30 +153,14 @@ def _pushed_sha(root: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 
-def _refresh_models_appset(root: str) -> bool:
-    """Best-effort: ask the workloads-models ApplicationSet to re-read git now.
-
-    Its git directory generator otherwise polls every ~3 minutes (and through
-    the repo server's revision cache), so a namespace's FIRST model, whose
-    models-<ns> app does not exist yet, could take ~5 minutes to appear (seen in
-    testing). Removing a namespace's LAST model has the mirror-image delay before
-    models-<ns> is deleted. The annotation bypasses the cache and the
-    controller removes it after reconciling."""
-    r = _run(["kubectl", "annotate", "applicationset", ARGOCD_MODELS_APPSET,
-              "-n", ARGOCD_NAMESPACE, f"{APPSET_REFRESH_ANNOTATION}=true", "--overwrite"], cwd=root)
-    return r.returncode == 0
-
-
 def _argocd_sync(root: str, C: type, app: str = ARGOCD_MODELS_APP) -> None:
     """Best-effort: trigger an explicit ArgoCD sync of the `models` app, pinned to
     the just-pushed commit, via `kubectl patch ... operation`.
 
-    Why this exists (two reasons, both observed on --undeploy):
-      1. Speed — skips ArgoCD's ~3-minute git poll; the change lands in seconds.
-      2. Correctness — ArgoCD's *automated* sync refuses to prune an app to zero
-         resources. Deleting the last model's YAML renders an empty dir, so
-         auto-sync silently skips the prune and the serving endpoint is
-         stranded. A *manual* sync operation has no empty-prune guard.
+    Why this exists: speed. It skips ArgoCD's ~3-minute git poll, so the change
+    lands in seconds. Automated sync applies the same commit by itself when this
+    request is missed (the models app allows a sync to zero resources, so the
+    last model is removed too).
 
     This is advisory, never fatal: the push already succeeded (git is the source
     of truth). If kubectl is missing or the cluster is unreachable, we say so and
@@ -161,13 +170,10 @@ def _argocd_sync(root: str, C: type, app: str = ARGOCD_MODELS_APP) -> None:
               f"git poll (~3 min).{C.RESET}")
         return
 
-    refreshed = app != ARGOCD_SCALE_MODELS_APP and _refresh_models_appset(root)
-
     sha = _pushed_sha(root)
     # prune=true is mandatory for --undeploy (the resource must be removed).
     # Pin to the pushed SHA when known so ArgoCD doesn't sync a stale cached HEAD;
-    # otherwise let it resolve the target branch's HEAD itself (still a manual
-    # sync → still bypasses the empty-prune guard).
+    # otherwise let it resolve the target branch's HEAD itself.
     sync_spec = {"prune": True}
     if sha:
         sync_spec["revision"] = sha
@@ -184,15 +190,11 @@ def _argocd_sync(root: str, C: type, app: str = ARGOCD_MODELS_APP) -> None:
     if patch.returncode != 0:
         err = patch.stderr.strip()
         if "NotFound" in err or "not found" in err:
-            # First model in this namespace: the "models-<ns>" app is created
-            # per-namespace by the workloads-models ApplicationSet from the new
-            # workloads/models/<ns>/ directory, then auto-synced. The refresh
-            # above makes that happen now rather than on the next git poll.
-            when = ("now (ApplicationSet refresh requested)" if refreshed
-                    else "on the ApplicationSet's next git poll (~3 min)")
-            print(f"{C.DIM}ArgoCD app '{app}' doesn't exist yet — the "
-                  f"workloads-models ApplicationSet creates it for the first model "
-                  f"in that namespace {when}, then auto-syncs it.{C.RESET}")
+            # The workloads ApplicationSets make this app when the platform is
+            # installed; it is missing only while Argo CD is still starting.
+            print(f"{C.YELLOW}ArgoCD app '{app}' does not exist{C.RESET} — the commit is "
+                  f"pushed, and Argo CD applies it once the app is there.")
+            print(f"{C.DIM}Check the platform's apps: ./platformctl status{C.RESET}")
         else:
             print(f"{C.YELLOW}Could not trigger an ArgoCD sync{C.RESET} "
                   f"({err or 'kubectl failed'}).")
@@ -412,11 +414,11 @@ def undeploy_model(name: str, args) -> int:
         print(f"{C.RED}could not remove {rel_path}:{C.RESET} {e}", file=sys.stderr)
         return 1
 
-    rc = _git_commit_push(root, rel_path, f"chore: undeploy {name}", C)
+    # The last model of the directory: keep the directory in git (KEEP_FILE).
+    rc = _git_commit_push(root, rel_path, f"chore: undeploy {name}", C, _keep_dir_in_git(root, rel_path))
     if rc == 0:
-        # The push alone is NOT enough on undeploy: if this was the last model,
-        # workloads/models/ renders empty and ArgoCD's automated sync won't prune
-        # to zero. The explicit sync below is what actually removes the endpoint.
+        # Asks Argo CD to remove the endpoint now; automated sync would do it on
+        # its next poll.
         _argocd_sync(root, C, _app_for_path(rel_path))
         print(f"\n{C.DIM}Confirm removal:{C.RESET} "
               f"kubectl get vllmendpoints,llmdendpoints,llmddisaggendpoints,multinodeendpoints -n inference")
