@@ -131,6 +131,9 @@ class TestServingTiers:
             # The disaggregated pools use role-specific tensor parallelism;
             # compare the rest of the command with the old common expression.
             stripped = TP_PIECE.sub('"--max-model-len"', stripped)
+            # A shared VLLMEndpoint asks for one share of the GPU (test_shared_gpu_memory.py);
+            # any other model keeps 0.9.
+            stripped = stripped.replace('(schema.spec.shared ? "0.22" : "0.9")', '"0.9"')
             old_args = TP_PIECE.sub('"--max-model-len"', old_args)
             for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, *(load_format_piece(g) for g in GPUS[name])]:
                 stripped = stripped.replace(" " + piece, "")

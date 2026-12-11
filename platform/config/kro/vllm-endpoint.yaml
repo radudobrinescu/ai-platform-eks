@@ -238,13 +238,18 @@ spec:
                   # flags. Built as a single CEL list so the optional parts
                   # append cleanly — an empty toolCallParser / extraArgs adds
                   # nothing, so existing endpoints are unaffected.
+                  # GPU memory: a shared model (time-sliced, 4 pods per GPU on
+                  # the gpu-shared pool) asks for one share, 0.22; time-slicing
+                  # does not divide memory, and a second model asking for 0.9
+                  # never started. new-model marks a model shared only when it
+                  # fits one share. tests/test_shared_gpu_memory.py
                   args: >-
                     ${[(schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? "s3://" + platformConfig.data.?modelCacheBucket.orValue("") + "/weights/" + schema.spec.model : schema.spec.model),
                        "--served-model-name", schema.spec.model,
                        "--tensor-parallel-size", string(schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : schema.spec.gpuCount),
                        "--pipeline-parallel-size", string(schema.spec.pipelineParallelSize),
                        "--max-model-len", string(schema.spec.maxModelLen),
-                       "--gpu-memory-utilization", "0.9",
+                       "--gpu-memory-utilization", (schema.spec.shared ? "0.22" : "0.9"),
                        "--port", "8000"]
                     + (schema.spec.?toolCallParser.orValue("") != "" ? ["--enable-auto-tool-choice", "--tool-call-parser", schema.spec.?toolCallParser.orValue("")] : [])
                     + (schema.spec.dataParallelSize > 1 ? ["--data-parallel-size", string(schema.spec.dataParallelSize)] : [])
