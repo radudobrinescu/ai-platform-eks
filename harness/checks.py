@@ -1306,9 +1306,58 @@ def chk_keda_autoscaling(c: Ctx):
 
 # --- SSO / UI logins (gateway domain: the UIs and oauth2-proxy live there) --- #
 
+# The UI whose own log says why a sign-in failed: check -> deployment.
+SSO_FAILURE_LOGS = {"chk_langfuse_logins": "langfuse-web"}
+SSO_LOG_SINCE = "10m"
+SSO_LOG_ERRORS = 4
+# Langfuse logs one line per NextAuth event: "[NEXT_AUTH] <CODE>" and the error
+# as a payload (web/src/server/utils/nextAuthLogger.ts); plain NextAuth writes
+# "[next-auth][error][<CODE>]".
+_NEXTAUTH_CODE = re.compile(r"\[NEXT_AUTH\]\s+([A-Z][A-Z_]+)|\[next-auth\]\[\w+\]\[([A-Z][A-Z_]+)\]")
+_ERROR_MESSAGE = re.compile(r"""["']?message["']?\s*[:=]\s*(["'])((?:(?!\1)[^\\]|\\.){1,300})\1""")
+# An authorization code, a state or nonce value, a token segment: never a word
+# or a host name label.
+_OPAQUE = re.compile(r"[A-Za-z0-9_\-+/=]{24,}")
+
+
+def nextauth_errors(log_text: str) -> list[str]:
+    """`CODE: message` for each NextAuth error in a log, oldest first. Only the
+    error code and the error's message are kept, with long opaque values cut
+    out: the rest of such a line can carry the authorization code, the state
+    and tokens of the sign-in that failed."""
+    out = []
+    for line in log_text.splitlines():
+        code = _NEXTAUTH_CODE.search(line)
+        if not code:
+            continue
+        message = _ERROR_MESSAGE.search(line, code.end())
+        text = _OPAQUE.sub("[cut]", message.group(2)).strip() if message else ""
+        entry = f"{code.group(1) or code.group(2)}: {text}" if text else (code.group(1) or code.group(2))
+        if not out or out[-1] != entry:
+            out.append(entry)
+    return out
+
+
+def sso_failure_log(deployment: str) -> str:
+    """What the UI logged about sign-ins that failed, on one line. Fresh /
+    default of run 48758814655: two Langfuse sign-ins failed and, with the
+    cluster gone, nothing said which call had failed."""
+    r = sh(["kubectl", "logs", "-n", NS_PLATFORM, f"deployment/{deployment}", f"--since={SSO_LOG_SINCE}"],
+           check=False, timeout=60)
+    errors = nextauth_errors(r.stdout or "")
+    return scrub_log(" / ".join(errors[-SSO_LOG_ERRORS:])) or "no sign-in error logged"
+
+
 def _sso_check(name):
     def fn(c: Ctx):
-        return getattr(sso, name)(c, c.sso())
+        ok, detail = getattr(sso, name)(c, c.sso())
+        if not ok and name in SSO_FAILURE_LOGS:
+            deployment = SSO_FAILURE_LOGS[name]
+            try:
+                detail += f" || {deployment} log: {sso_failure_log(deployment)}"
+            except Exception as e:  # noqa: BLE001 - diagnostics must never fail the check further
+                detail += f" || {deployment} log unreadable: {type(e).__name__}: {e}"
+        return ok, detail
     fn.__name__ = name
     return fn
 
@@ -1527,6 +1576,30 @@ def previous_log(ns: str, pod: str, container: str) -> str:
     return scrub_log(text)[-CRASH_LOG_CHARS:] or "no log"
 
 
+EVENT_LINES = 8
+EVENT_CHARS = 110
+STUCK_EVENT_CHARS = 300   # "Multi-Attach error for volume ... is already used by pod(s) ..." whole
+
+
+def event_lines(events: list[dict], stuck: set[str]) -> list[str]:
+    """The newest Warning event per (reason, object), EVENT_LINES of them: first
+    those of the pods in `stuck` (not Ready), then the rest. A pod that cannot
+    start says why in its own events, and newer events of other objects (a node
+    shutting down) pushed those out of the list."""
+    newest = sorted(events, key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or "")[::-1]
+    seen, own, others = set(), [], []
+    for e in newest:
+        name = (e.get("involvedObject") or {}).get("name")
+        key = (e.get("reason"), name)
+        if key in seen:
+            continue
+        seen.add(key)
+        mine = name in stuck
+        (own if mine else others).append(
+            f"event {name}: {key[0]} {(e.get('message') or '')[:STUCK_EVENT_CHARS if mine else EVENT_CHARS]}")
+    return (own + others)[:EVENT_LINES]
+
+
 def diagnose(limit: int = 2400) -> str:
     """What is stuck right now: Argo CD apps that are not Synced+Healthy (with their
     unhealthy resources), pods that are not Ready (with the waiting/termination
@@ -1534,6 +1607,7 @@ def diagnose(limit: int = 2400) -> str:
     because a converge timeout left nothing to go on once the cluster was gone."""
     parts = []
     pods: list[dict] = []
+    stuck: set[str] = set()
     try:
         for a in kubectl_json("get", "applications", "-n", NS_ARGOCD).get("items", []):
             st = a.get("status") or {}
@@ -1574,6 +1648,7 @@ def diagnose(limit: int = 2400) -> str:
             sched = conds.get("PodScheduled") or {}
             if sched.get("status") == "False":
                 why.append(f"unscheduled: {sched.get('message', '')[:90]}")
+            stuck.add(meta["name"])
             parts.append(f"pod {meta['namespace']}/{meta['name']} {st.get('phase')}: {'; '.join(why) or 'not Ready'}")
     except Exception as e:  # noqa: BLE001
         parts.append(f"pods unreadable: {e}")
@@ -1603,18 +1678,9 @@ def diagnose(limit: int = 2400) -> str:
     except Exception as e:  # noqa: BLE001
         parts.append(f"nodeclaims unreadable: {e}")
     try:
-        evs = [e for e in kubectl_json("get", "events", "-A", "--field-selector", "type=Warning").get("items", [])
-               if (e.get("involvedObject") or {}).get("namespace") in DIAG_NAMESPACES]
-        evs.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or "")
-        seen = set()
-        for e in reversed(evs):
-            key = (e.get("reason"), (e.get("involvedObject") or {}).get("name"))
-            if key in seen:
-                continue
-            seen.add(key)
-            parts.append(f"event {key[1]}: {key[0]} {(e.get('message') or '')[:110]}")
-            if len(seen) >= 8:
-                break
+        parts += event_lines(
+            [e for e in kubectl_json("get", "events", "-A", "--field-selector", "type=Warning").get("items", [])
+             if (e.get("involvedObject") or {}).get("namespace") in DIAG_NAMESPACES], stuck)
     except Exception as e:  # noqa: BLE001
         parts.append(f"events unreadable: {e}")
     # Last: what a crash-looping container said before it died. In run

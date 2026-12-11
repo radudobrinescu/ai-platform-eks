@@ -1579,3 +1579,92 @@ def test_logs_are_kept_for_failed_job_pods_and_running_init_containers():
     other_ns = dict(failed, metadata={"namespace": "team-a", "name": "x"})
     assert checks.log_targets([failed, init, done, other_ns]) == [
         ("ai-platform", "langfuse-bucket-hook-x", "bucket"), ("ai-platform", "langfuse-redis-1", "langfuse-redis-init")]
+
+
+# --------------------------------------------------------------------------- #
+# The stuck pod's own events come first. On upgrade / managed of run            #
+# 48758814655 (2026-12-11) langfuse-redis stayed in PodInitializing for 30      #
+# minutes; the eight events kept were all about a node Karpenter was shutting   #
+# down, newer than the one event that said why the pod could not start.         #
+# --------------------------------------------------------------------------- #
+def _event(name, reason, message, ts, kind="Pod"):
+    return {"involvedObject": {"kind": kind, "name": name, "namespace": "ai-platform"}, "reason": reason,
+            "message": message, "lastTimestamp": ts}
+
+
+def test_the_events_of_a_stuck_pod_come_before_newer_events_of_other_objects():
+    import checks
+    noise = [_event(f"kube-proxy-{i}", "NodeShutdown", "Pod was rejected as the node is shutting down.",
+                    f"2026-12-11T11:2{i}:00Z") for i in range(9)]
+    why = _event("langfuse-redis-6c676f89b6-mzjxm", "FailedAttachVolume",
+                 'Multi-Attach error for volume "pvc-1" Volume is already used by pod(s) langfuse-redis-65b79d6c78-abcde',
+                 "2026-12-11T10:55:00Z")
+    lines = checks.event_lines(noise + [why], stuck={"langfuse-redis-6c676f89b6-mzjxm"})
+    assert lines[0] == ("event langfuse-redis-6c676f89b6-mzjxm: FailedAttachVolume Multi-Attach error for volume "
+                        '"pvc-1" Volume is already used by pod(s) langfuse-redis-65b79d6c78-abcde')
+    assert len(lines) == checks.EVENT_LINES and all("NodeShutdown" in ln for ln in lines[1:])
+
+
+def test_without_a_stuck_pod_the_newest_events_are_kept_as_before():
+    import checks
+    evs = [_event(f"p{i}", "Failed", "x", f"2026-12-11T11:0{i}:00Z") for i in range(3)]
+    assert checks.event_lines(evs, stuck=set()) == ["event p2: Failed x", "event p1: Failed x", "event p0: Failed x"]
+
+
+LANGFUSE_LOG = "\n".join([
+    "2026-12-11T10:29:10.000Z info  Listening on port 3000",
+    '2026-12-11T10:29:16.512Z error [NEXT_AUTH] OAUTH_CALLBACK_ERROR {"error":{"name":"RPError","message":'
+    '"outgoing request timed out after 3500ms","stack":"RPError: outgoing request timed out after 3500ms\\n    at x"},'
+    '"providerId":"custom","nextAuthErrorCode":"OAUTH_CALLBACK_ERROR"}',
+    "2026-12-11T10:29:20.000Z info  GET /api/public/health 200",
+])
+
+
+def test_a_failed_langfuse_sign_in_check_adds_what_langfuse_logged(monkeypatch):
+    import checks
+    monkeypatch.setattr(checks.sso, "chk_langfuse_logins", lambda c, s: (False, "developer: ✗ no Langfuse session"))
+    monkeypatch.setattr(checks, "sh", lambda *a, **k: subprocess.CompletedProcess(a, 0, LANGFUSE_LOG, ""))
+
+    class Ctx:
+        def sso(self):
+            return None
+    assert checks._sso_check("chk_langfuse_logins")(Ctx()) == (
+        False, "developer: ✗ no Langfuse session || langfuse-web log: "
+               "OAUTH_CALLBACK_ERROR: outgoing request timed out after 3500ms")
+
+
+def test_only_the_error_code_and_message_of_a_sign_in_error_are_kept():
+    """The rest of the line can carry what the failed sign-in used: the
+    authorization code, the state, tokens, the client secret."""
+    import checks
+    code, state = "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "Zk3vR8sQw1xY7uT5pL2mN9bV4cX6zA0dF8gH1jK3lM5"
+    jwt = "eyJhbGciOiJSUzI1NiIsImtpZCI6IjEyMzQ1Njc4OTAifQ.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.c2lnbmF0dXJlLXZhbHVlLWxvbmctZW5vdWdo"
+    log = "\n".join([
+        f'error [NEXT_AUTH] OAUTH_CALLBACK_ERROR {{"error":{{"message":"state mismatch, expected {state}, got: {state[::-1]}"}},'
+        f'"params":{{"code":"{code}","state":"{state}"}},"client":{{"clientSecret":"hunter2"}},"id_token":"{jwt}"}}',
+        f"[next-auth][error][OAUTH_CALLBACK_ERROR] access_token: '{jwt}'",
+        "error [NEXT_AUTH] OAUTH_CALLBACK_ERROR {\"error\":{\"message\":\"getaddrinfo EAI_AGAIN cognito-idp.eu-central-1.amazonaws.com\"}}",
+        f"info GET /api/auth/callback/custom?code={code}&state={state} 302",
+    ])
+    out = " / ".join(checks.nextauth_errors(log))
+    for secret in (code, state, state[::-1], jwt, jwt.split(".")[1], "hunter2", "clientSecret", "id_token", "access_token"):
+        assert secret not in out, secret
+    assert out == ("OAUTH_CALLBACK_ERROR: state mismatch, expected [cut], got: [cut] / OAUTH_CALLBACK_ERROR / "
+                   "OAUTH_CALLBACK_ERROR: getaddrinfo EAI_AGAIN cognito-idp.eu-central-1.amazonaws.com")
+
+
+def test_a_log_without_a_sign_in_error_says_so(monkeypatch):
+    import checks
+    monkeypatch.setattr(checks, "sh", lambda *a, **k: subprocess.CompletedProcess(a, 0, "info Listening on port 3000\n", ""))
+    assert checks.sso_failure_log("langfuse-web") == "no sign-in error logged"
+
+
+def test_a_passed_sign_in_check_reads_no_log(monkeypatch):
+    import checks
+    monkeypatch.setattr(checks.sso, "chk_langfuse_logins", lambda c, s: (True, "admin: ✓"))
+    monkeypatch.setattr(checks, "sh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no log is read")))
+
+    class Ctx:
+        def sso(self):
+            return None
+    assert checks._sso_check("chk_langfuse_logins")(Ctx()) == (True, "admin: ✓")

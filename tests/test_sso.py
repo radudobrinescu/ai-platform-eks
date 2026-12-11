@@ -121,3 +121,48 @@ def test_per_user_never_retries_a_wrong_answer(monkeypatch):
 
     ok, _ = sso._per_user(env, flow, lambda e, g, r: (e != "user@example.com", "role mismatch"))
     assert not ok and calls["user@example.com"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# A failed Langfuse sign-in names NextAuth's reason. NextAuth sends the browser #
+# back to the sign-in page with ?error=<code>; the check kept only the path,    #
+# so fresh / default of run 48758814655 (2026-12-11) reported "landed on        #
+# /auth/sign-in" for two users and nothing said why.                            #
+# --------------------------------------------------------------------------- #
+class _ScriptedBrowser:
+    COGNITO = "https://e2e.auth.eu-central-1.amazoncognito.com/login?client_id=x"
+
+    def __init__(self, landed_on):
+        self.landed_on = landed_on
+
+    def request(self, method, url, data=None, headers=None, json_body=None):
+        if url.endswith("/api/auth/csrf"):
+            return 200, url, json.dumps({"csrfToken": "t"})
+        if url.endswith("/api/auth/signin/custom"):
+            return 200, url, json.dumps({"url": self.COGNITO})
+        if url == self.COGNITO:
+            return 200, url, '<form action="/login"><input name="username"><input name="password"></form>'
+        if method == "POST":                         # the Cognito form, redirected back to Langfuse
+            return 200, self.landed_on, ""
+        if url.endswith("/api/auth/session"):
+            return 200, url, "{}"
+        raise AssertionError(f"unexpected request {method} {url}")
+
+
+def test_a_failed_langfuse_sign_in_names_the_nextauth_error():
+    b = _ScriptedBrowser("http://localhost:3000/auth/sign-in?callbackUrl=http%3A%2F%2Flocalhost%3A3000%2F&error=OAuthCallback")
+    try:
+        sso.login_langfuse(b, "developer@example.com", "pw")
+    except AssertionError as e:
+        assert str(e) == "no Langfuse session after callback (landed on /auth/sign-in, NextAuth error OAuthCallback)"
+    else:
+        raise AssertionError("the sign-in should have failed")
+
+
+def test_a_failed_langfuse_sign_in_without_an_error_code_reads_as_before():
+    try:
+        sso.login_langfuse(_ScriptedBrowser("http://localhost:3000/auth/sign-in"), "developer@example.com", "pw")
+    except AssertionError as e:
+        assert str(e) == "no Langfuse session after callback (landed on /auth/sign-in)"
+    else:
+        raise AssertionError("the sign-in should have failed")

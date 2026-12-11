@@ -1,6 +1,7 @@
 """Survival compare logic on recorded snapshots (design section 4)."""
 
 import copy
+import urllib.error
 
 import survival
 
@@ -172,3 +173,116 @@ def test_the_upgrade_tells_the_snapshot_about_a_planned_reset():
     block = text[text.index("def do_compare():"):text.index('self.step("survival-snapshot", do_compare)')]
     assert block.index("survival.planned_resets(") < block.index("survival.snapshot(")
     assert 'traces_reset="langfuse-traces-kept" in resets' in block
+
+
+# --------------------------------------------------------------------------- #
+# Open WebUI restarts when its node is replaced (one replica, one volume). On  #
+# upgrade / default of run 48758814655 (2026-12-11) Karpenter replaced that    #
+# node a minute before the snapshot after the upgrade: the three sign-ins got  #
+# "Connection refused", the ids were recorded as missing, and the rule failed  #
+# with "0/3 Open WebUI user ids unchanged; changed: [...]". No id had changed  #
+# (a chat through Open WebUI passed 9 minutes later).                          #
+# --------------------------------------------------------------------------- #
+def test_an_id_that_could_not_be_read_is_not_reported_as_changed():
+    after = copy.deepcopy(BEFORE)
+    after["openwebui_user_ids"] = {email: None for email in BEFORE["openwebui_user_ids"]}
+    name, ok, detail = _rule(survival.compare(BEFORE, after), "openwebui-users-kept")
+    assert not ok                                    # survival is not proven
+    assert "; changed:" not in detail
+    assert "could not sign in after the upgrade: admin@example.com, developer@example.com, user@example.com" in detail
+
+
+def test_a_changed_id_is_reported_as_changed():
+    after = copy.deepcopy(BEFORE)
+    after["openwebui_user_ids"]["admin@example.com"] = "u99"
+    name, ok, detail = _rule(survival.compare(BEFORE, after), "openwebui-users-kept")
+    assert not ok and "2/3 Open WebUI user ids unchanged; changed: admin@example.com" in detail
+    assert "could not sign in" not in detail
+
+
+def test_an_id_that_was_never_read_before_the_upgrade_says_so():
+    before = copy.deepcopy(BEFORE)
+    before["openwebui_user_ids"]["user@example.com"] = None
+    name, ok, detail = _rule(survival.compare(before, copy.deepcopy(BEFORE)), "openwebui-users-kept")
+    assert not ok and "could not sign in before the upgrade: user@example.com" in detail
+
+
+class _Sso:
+    def __init__(self):
+        self.forward_sets = 0
+
+    def forwards(self):
+        self.forward_sets += 1
+        return {"localhost:8080": 1}, lambda: None
+
+
+class _SsoCtx:
+    def __init__(self):
+        self.s = _Sso()
+
+    def sso(self):
+        return self.s
+
+
+def _open_webui(monkeypatch, replicas, logins):
+    """Open WebUI as the snapshot sees it: its Deployment reports `replicas`
+    (one value per read, the last one from then on), and each sign-in takes the
+    next entry of `logins` (an exception is raised, a string is the user's id;
+    the last entry repeats). Returns the counters the tests assert on."""
+    seen = {"logins": 0, "sleeps": 0, "reads": 0, "replicas": list(replicas), "logins_left": list(logins)}
+
+    def kubectl_json(*_args):
+        seen["reads"] += 1
+        if len(seen["replicas"]) > 1:
+            return {"status": {"availableReplicas": seen["replicas"].pop(0)}}
+        return {"status": {"availableReplicas": seen["replicas"][0]}}
+
+    def login(_browser, email, _pw):
+        seen["logins"] += 1
+        step = seen["logins_left"].pop(0) if len(seen["logins_left"]) > 1 else seen["logins_left"][0]
+        if isinstance(step, BaseException):
+            raise step
+        return {"id": step, "email": email}
+
+    monkeypatch.setattr(survival.checks, "kubectl_json", kubectl_json)
+    monkeypatch.setattr(survival.sso, "login_open_webui", login)
+    monkeypatch.setattr(survival.sso, "_users", lambda s: iter([("admin@example.com", "g", "pw")]))
+    monkeypatch.setattr(survival.sso, "Browser", lambda mapping: object())
+    monkeypatch.setattr(survival.time, "sleep", lambda s: seen.__setitem__("sleeps", seen["sleeps"] + 1))
+    monkeypatch.setattr("common.time.sleep", lambda s: seen.__setitem__("sleeps", seen["sleeps"] + 1))
+    monkeypatch.setattr(survival, "log", lambda *_: None)
+    return seen
+
+
+REFUSED = urllib.error.URLError("[Errno 111] Connection refused")
+
+
+def test_the_snapshot_waits_for_open_webui_and_signs_in_again_after_a_refused_connection(monkeypatch):
+    seen = _open_webui(monkeypatch, replicas=[0, 0, 1], logins=[REFUSED, REFUSED, "u1"])
+    c = _SsoCtx()
+    assert survival.openwebui_ids(c) == {"admin@example.com": "u1"}
+    assert seen["reads"] == 3                        # waited until the Deployment had a replica
+    assert seen["logins"] == 3
+    assert seen["sleeps"] == 4                       # twice for the Deployment, twice between sign-ins
+    assert c.s.forward_sets == 3                     # a port-forward to a pod that left is not used again
+
+
+def test_an_answer_from_open_webui_is_not_asked_for_again(monkeypatch):
+    seen = _open_webui(monkeypatch, replicas=[1], logins=[AssertionError("no Open WebUI session after callback")])
+    assert survival.openwebui_ids(_SsoCtx()) == {"admin@example.com": None}
+    assert seen["logins"] == 1
+
+
+def test_open_webui_that_stays_away_is_recorded_as_unread(monkeypatch):
+    seen = _open_webui(monkeypatch, replicas=[1], logins=[REFUSED])
+    assert survival.openwebui_ids(_SsoCtx()) == {"admin@example.com": None}
+    assert seen["logins"] == survival.OPENWEBUI_LOGIN_ATTEMPTS == 6
+    assert seen["sleeps"] == 5                       # between sign-ins, not after the last
+
+
+def test_once_open_webui_is_down_the_next_users_get_one_try(monkeypatch):
+    seen = _open_webui(monkeypatch, replicas=[1], logins=[REFUSED])
+    users = [(f"{name}@example.com", "g", "pw") for name in ("admin", "developer", "user")]
+    monkeypatch.setattr(survival.sso, "_users", lambda s: iter(users))
+    assert survival.openwebui_ids(_SsoCtx()) == {email: None for email, _g, _pw in users}
+    assert seen["logins"] == survival.OPENWEBUI_LOGIN_ATTEMPTS + 2
