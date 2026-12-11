@@ -793,13 +793,25 @@ _ARCH_TOOL_PARSERS: list[tuple[str, str]] = [
 ]
 
 
-def tool_call_parser_for(architecture: str) -> str:
+# Tokens a parser cannot start without (vLLM v0.33.0): Llama3JsonToolParser
+# raises at startup when the tokenizer has no '<|python_tag|>', and many
+# Llama-architecture models (SmolLM2, TinyLlama, ...) use another tokenizer.
+# The other parsers above start without their tokens.
+_PARSER_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {"llama3_json": ("<|python_tag|>",)}
+
+
+def tool_call_parser_for(architecture: str, special_tokens: tuple[str, ...] | None = None) -> str:
     """Best-effort vLLM tool-call parser for a model architecture, or "" if none
     is known (deploy chat-only). Prefix match on the lowercased architecture,
-    most specific first."""
+    most specific first. With the tokenizer's special tokens known, a parser
+    whose required tokens are missing is not chosen (vLLM would not start);
+    unknown tokens (None) keep the parser."""
     a = (architecture or "").lower()
     for prefix, parser in _ARCH_TOOL_PARSERS:
         if a.startswith(prefix):
+            needs = _PARSER_REQUIRED_TOKENS.get(parser, ())
+            if special_tokens is not None and any(t not in special_tokens for t in needs):
+                return ""
             return parser
     return ""
 
@@ -1244,7 +1256,7 @@ def build_endpoint_yaml(
         parser = recipe.tool_call_parser
         origin = "from the model's recipe"
     else:
-        parser = tool_call_parser_for(model.architecture)
+        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
         origin = f"auto-detected from {model.architecture}"
     if parser:
         lines.append(f"  toolCallParser: {parser}   # {origin} — enables tool calling; remove for chat-only")
@@ -1413,7 +1425,7 @@ def _print_serving(model: ModelSpec, vram: VramEstimate, best: Option,
         else:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {ov} (via --tool-call-parser).{C.RESET}")
     elif recipe_for(model.architecture, model.model_id) is None:
-        parser = tool_call_parser_for(model.architecture)
+        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
         if parser:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parser} "
                   f"(auto-detected from {model.architecture}; remove toolCallParser for chat-only).{C.RESET}")
