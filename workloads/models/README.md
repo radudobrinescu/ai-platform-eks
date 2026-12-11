@@ -14,6 +14,11 @@ exist only there). Argo CD syncs that directory and no other under
 `workloads/models/`, and `litellm-sync` registers models of the `inference`
 namespace only.
 
+Argo CD's `models-inference` application always exists and follows the directory
+exactly: removing a model's file removes the model, and a commit that leaves no
+model file removes every model. Keep `inference/README.md`: it keeps the
+directory in git when no model is deployed.
+
 Do **not** set `metadata.namespace` in the model YAML — it inherits the
 directory's namespace. Copy `TEMPLATE.yaml.example` into `workloads/models/inference/`,
 e.g. `workloads/models/inference/qwen3-3b.yaml`.
