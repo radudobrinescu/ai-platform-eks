@@ -65,6 +65,11 @@ langfuse:
       valueFrom: { secretKeyRef: { name: sso-secrets, key: langfuse-client-secret, optional: true } }
     - name: AUTH_CUSTOM_ISSUER
       valueFrom: { secretKeyRef: { name: sso-secrets, key: issuer, optional: true } }
+    # How long a sign-in waits for each answer from the identity provider, in
+    # milliseconds. NextAuth's own limit is 3.5 s: one slow answer (a DNS
+    # lookup retried after 5 s) sends the user back to the sign-in page.
+    - name: AUTH_SSO_TIMEOUT
+      value: "15000"
     # Auto-provision SSO users into the platform org with a baseline role.
     # OSS Langfuse supports only ONE default role (no per-group mapping — that
     # needs Enterprise/SCIM); the break-glass init admin remains OWNER.
