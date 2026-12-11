@@ -1539,3 +1539,43 @@ def test_a_timed_out_model_check_is_diagnosed_before_its_model_is_removed(monkey
     r = checks.run_check("inference", "x", times_out, c)
     assert order[:2] == ["diagnose", "undeploy"] and order.count("diagnose") == 1, order
     assert "stuck: pod inference/m-1: vllm crash log" in r.detail
+
+
+def test_diagnose_names_the_sync_tasks_that_failed(monkeypatch):
+    """2026-12-11: both upgrade jobs stopped on 'app langfuse: Synced/Degraded'
+    and 'one or more synchronization tasks completed unsuccessfully (retried 5
+    times)', and nothing said which task failed or why."""
+    import checks
+    app = {"metadata": {"name": "langfuse"},
+           "status": {"sync": {"status": "Synced"}, "health": {"status": "Degraded"},
+                      "operationState": {"phase": "Failed", "message": "one or more synchronization tasks completed unsuccessfully (retried 5 times)",
+                                         "syncResult": {"resources": [
+                                             {"kind": "Deployment", "name": "langfuse-web", "status": "Synced"},
+                                             {"kind": "Job", "name": "langfuse-bucket-hook", "status": "Synced", "hookPhase": "Failed",
+                                              "message": "Job has reached the specified backoff limit"},
+                                             {"kind": "StatefulSet", "name": "x", "status": "SyncFailed",
+                                              "message": "StatefulSet.apps \"x\" is invalid: spec: Forbidden"}]}}}}
+    monkeypatch.setattr(checks, "kubectl_json", lambda *a: {"items": [app]} if a[:2] == ("get", "applications") else {"items": []})
+    monkeypatch.setattr(checks, "log", lambda *_: None)
+    out = checks.diagnose()
+    assert "Job/langfuse-bucket-hook Failed: Job has reached the specified backoff limit" in out, out
+    assert "StatefulSet/x SyncFailed: StatefulSet.apps \"x\" is invalid: spec: Forbidden" in out
+    assert "Deployment/langfuse-web" not in out
+
+
+def test_logs_are_kept_for_failed_job_pods_and_running_init_containers():
+    """A hook Job's pod ends Failed (it never crash-loops), and a pod stuck in
+    its init container is still Running it: both are what to read."""
+    import checks
+    failed = {"metadata": {"namespace": "ai-platform", "name": "langfuse-bucket-hook-x"},
+              "status": {"phase": "Failed", "containerStatuses": [
+                  {"name": "bucket", "state": {"terminated": {"reason": "Error", "exitCode": 1}}}]}}
+    init = {"metadata": {"namespace": "ai-platform", "name": "langfuse-redis-1"},
+            "status": {"phase": "Pending", "conditions": [{"type": "Ready", "status": "False"}],
+                       "initContainerStatuses": [{"name": "langfuse-redis-init", "state": {"running": {}}}],
+                       "containerStatuses": [{"name": "langfuse-redis", "state": {"waiting": {"reason": "PodInitializing"}}}]}}
+    done = {"metadata": {"namespace": "ai-platform", "name": "ok-job"},
+            "status": {"phase": "Succeeded", "containerStatuses": [{"name": "c", "state": {"terminated": {"exitCode": 0}}}]}}
+    other_ns = dict(failed, metadata={"namespace": "team-a", "name": "x"})
+    assert checks.log_targets([failed, init, done, other_ns]) == [
+        ("ai-platform", "langfuse-bucket-hook-x", "bucket"), ("ai-platform", "langfuse-redis-1", "langfuse-redis-init")]

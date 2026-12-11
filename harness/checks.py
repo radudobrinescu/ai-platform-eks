@@ -1428,11 +1428,58 @@ DIAG_NAMESPACES = ("ai-platform", "inference", "argocd", "keda", "gpu-operator",
 
 CRASH_LOG_PODS = 3
 CRASH_LOG_LINES = 20
-CRASH_LOG_CHARS = 600
+CRASH_LOG_CHARS = 2000   # a traceback's end with its exception (600 cut the vLLM one, 2026-12-10)
 
 
 # Characters kept of an Argo CD app's condition / operation message.
 APP_MESSAGE_CHARS = 600
+
+
+def sync_failures(app: dict) -> list[str]:
+    """The tasks of an app's last sync that failed: a resource Argo CD could not
+    apply (status other than Synced) or a hook that failed (hookPhase Failed /
+    Error), with Argo CD's message. 'one or more synchronization tasks completed
+    unsuccessfully' alone named none of them (2026-12-11, Langfuse on upgrade)."""
+    res = (((app.get("status") or {}).get("operationState") or {}).get("syncResult") or {}).get("resources") or []
+    out = []
+    for r in res:
+        state = r.get("hookPhase") if r.get("hookPhase") in ("Failed", "Error") else \
+            r.get("status") if r.get("status") not in (None, "Synced", "Pruned", "PruneSkipped") else None
+        if state:
+            out.append(f"{r.get('kind')}/{r.get('name')} {state}: {(r.get('message') or '')[:APP_MESSAGE_CHARS]}")
+    return out
+
+
+def log_targets(pods: list[dict]) -> list[tuple[str, str, str]]:
+    """(namespace, pod, container) whose current log says why something is stuck,
+    in the namespaces diagnose() watches, at most CRASH_LOG_PODS: a pod that ended
+    Failed (a hook Job's pod never crash-loops), and an init container still
+    running in a pod that is not Ready (a pod stuck in PodInitializing)."""
+    out = []
+    for p in pods:
+        meta, st = p.get("metadata") or {}, p.get("status") or {}
+        if meta.get("namespace") not in DIAG_NAMESPACES:
+            continue
+        if st.get("phase") == "Failed":
+            failed = [cs for cs in st.get("containerStatuses") or []
+                      if ((cs.get("state") or {}).get("terminated") or {}).get("exitCode") not in (None, 0)]
+            if failed:
+                out.append((meta["namespace"], meta["name"], failed[0]["name"]))
+            continue
+        ready = any(cd.get("type") == "Ready" and cd.get("status") == "True" for cd in st.get("conditions") or [])
+        if not ready:
+            for cs in st.get("initContainerStatuses") or []:
+                if "running" in (cs.get("state") or {}):
+                    out.append((meta["namespace"], meta["name"], cs["name"]))
+                    break
+    return out[:CRASH_LOG_PODS]
+
+
+def current_log(ns: str, pod: str, container: str) -> str:
+    """The last lines the container wrote (it is running or ended), on one line, scrubbed."""
+    r = sh(["kubectl", "logs", "-n", ns, pod, "-c", container, f"--tail={CRASH_LOG_LINES}"], check=False, timeout=30)
+    text = " / ".join(ln.strip() for ln in (r.stdout or r.stderr).splitlines() if ln.strip())
+    return scrub_log(text)[-CRASH_LOG_CHARS:] or "no log"
 
 
 def crash_looping(pods: list[dict]) -> list[tuple[str, str, str]]:
@@ -1501,9 +1548,11 @@ def diagnose(limit: int = 2400) -> str:
             # the operation message hid it (2026-12-10).
             conds = [f"{cd.get('type')}: {(cd.get('message') or '')[:APP_MESSAGE_CHARS]}"
                      for cd in st.get("conditions") or [] if cd.get("message")]
+            failed = sync_failures(a)
             parts.append(f"app {a['metadata']['name']}: {sync}/{health}" + (f" [{', '.join(bad[:4])}]" if bad else "")
                          + (f" ({'; '.join(conds)})" if conds else
-                            f" ({msg})" if msg and "successfully" not in msg else ""))
+                            f" ({msg})" if msg and "successfully" not in msg else "")
+                         + (f" failed: {'; '.join(failed[:4])}" if failed else ""))
     except Exception as e:  # noqa: BLE001 - diagnostics must never fail the check further
         parts.append(f"apps unreadable: {e}")
     try:
@@ -1577,6 +1626,11 @@ def diagnose(limit: int = 2400) -> str:
             parts.append(f"crash log {ns}/{pod} {container}: {previous_log(ns, pod, container)}")
         except Exception as e:  # noqa: BLE001
             parts.append(f"crash log {ns}/{pod} {container} unreadable: {e}")
+    for ns, pod, container in log_targets(pods):
+        try:
+            parts.append(f"log {ns}/{pod} {container}: {current_log(ns, pod, container)}")
+        except Exception as e:  # noqa: BLE001
+            parts.append(f"log {ns}/{pod} {container} unreadable: {e}")
     text = " | ".join(parts) or "nothing unhealthy found"
     log(f"[diagnose] {text}")
     return text if len(text) <= limit else text[:limit] + " ..."
