@@ -126,7 +126,7 @@ def test_per_user_never_retries_a_wrong_answer(monkeypatch):
 # --------------------------------------------------------------------------- #
 # A failed Langfuse sign-in names NextAuth's reason. NextAuth sends the browser #
 # back to the sign-in page with ?error=<code>; the check kept only the path,    #
-# so fresh / default of run 48758814655 (2026-12-11) reported "landed on        #
+# so fresh / self-managed of run 48758814655 (2026-12-11) reported "landed on        #
 # /auth/sign-in" for two users and nothing said why.                            #
 # --------------------------------------------------------------------------- #
 class _ScriptedBrowser:

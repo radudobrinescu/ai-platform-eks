@@ -6,7 +6,7 @@ deployed and removed through the subject's own `./platformctl new-model ...
 throwaway branch e2e/<run-id>, instead of `--emit` + kubectl.
 
 Domains and checks (COMPATIBILITY.md "Upgrade domains"):
-  gitops     Argo CD Applications Synced+Healthy; kro RGDs Active; (managed) Argo
+  gitops     Argo CD Applications Synced+Healthy; kro RGDs Active; (eks-capabilities) Argo
              CD login hands off to IAM Identity Center
   infra      EKS version == tfvars; managed addons ACTIVE; ALB provisioned; a
              Karpenter NodeClaim became Ready (observed during the GPU check)
@@ -100,7 +100,7 @@ class CheckResult:
 class Ctx:
     subject: Subject
     cluster: str
-    profile: str = "default"
+    profile: str = "self-managed"
     with_llmd: bool = False
     # bedrock: enrol or remove a model end to end (git push -> Argo CD -> litellm-sync
     # -> every LiteLLM replica). Removing a namespace's last model also rolls LiteLLM.
@@ -759,7 +759,7 @@ def _only_multinode(c: Ctx) -> str | None:
     # One group per E2E run is enough (what it proves depends on neither mode
     # nor profile), and the account's Spot quota for G instances (64 vCPU in
     # eu-central-1) holds one group of 2x g6.8xlarge, not four in parallel.
-    if c.mode and (c.mode, c.profile) != ("fresh", "default"):
+    if c.mode and (c.mode, c.profile) != ("fresh", "self-managed"):
         return "runs once per E2E run: in the fresh install, default profile"
     return None
 
@@ -813,7 +813,9 @@ def _check_multinode_group(c: Ctx, name: str, instance_type: str) -> tuple[bool 
         short = capacity_shortage(f"{name}-mn", time.time() - CAPACITY_LOOKBACK)
         if short:
             return None, f"the cloud had no {instance_type} capacity: {short}"
-        return False, str(e)
+        # Diagnose now: the caller removes the model next, and the state that
+        # was stuck goes with it (run 48807169280).
+        return False, f"{e} || stuck: {diagnose()}"
     pods = kubectl_json("get", "pods", "-n", NS_INFERENCE, "-l",
                         f"leaderworkerset.sigs.k8s.io/name={name}-mn").get("items", [])
     ready = [p for p in pods if any(s.get("name") == "vllm" and s.get("ready")
@@ -1380,7 +1382,7 @@ def chk_argocd_sso(c: Ctx):
 
 
 def _only_managed(c: Ctx) -> str | None:
-    return None if c.profile == "managed" else "profile default runs self-managed Argo CD (no Identity Center)"
+    return None if c.profile == "eks-capabilities" else "profile self-managed: the platform installs Argo CD itself (no Identity Center)"
 
 
 def _only_llmd(c: Ctx) -> str | None:
@@ -1612,6 +1614,12 @@ def diagnose(limit: int = 2400) -> str:
         for a in kubectl_json("get", "applications", "-n", NS_ARGOCD).get("items", []):
             st = a.get("status") or {}
             sync, health = (st.get("sync") or {}).get("status"), (st.get("health") or {}).get("status")
+            # An Application its ApplicationSet no longer generates is deleted;
+            # until its resources are gone it exists and syncs nothing.
+            deleting = (a.get("metadata") or {}).get("deletionTimestamp")
+            if deleting:
+                parts.append(f"app {a['metadata']['name']}: {sync}/{health}, being deleted since {deleting}")
+                continue
             if sync == "Synced" and health == "Healthy":
                 continue
             bad = [f"{r.get('kind')}/{r.get('name')}={(r.get('health') or {}).get('status')}"
@@ -1711,7 +1719,7 @@ def run_check(domain: str, name: str, fn, c: Ctx, prefix: str = "") -> CheckResu
     except (Exception, subprocess.SubprocessError) as e:  # noqa: BLE001 - a check fails, never aborts the suite
         ok, detail = False, f"{type(e).__name__}: {e}"
         early = getattr(e, "diagnosis", None)   # taken before the check's cleanup (undeploy_model)
-    if not ok and "timed out" in str(detail):
+    if not ok and "timed out" in str(detail) and "|| stuck:" not in str(detail):
         detail = f"{detail} || stuck: {early or diagnose()}"
     r = CheckResult(domain, prefix + name, bool(ok), str(detail), time.time() - t0)
     log(f"[{domain}] {r.name}: {'PASS' if ok else 'FAIL'} ({r.seconds:.0f}s) {redact(r.detail)}")

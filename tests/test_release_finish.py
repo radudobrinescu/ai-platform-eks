@@ -29,7 +29,7 @@ def git(repo, *args):
 
 def green(url="https://ci/run/1", base="main", llmd="true"):
     return {c: {"state": "success", "target_url": url,
-                "description": release.status_description(c.split("/")[1].split("-")[0], c.split("-")[1], "passed",
+                "description": release.status_description(*c.split("/")[1].split("-", 1), "passed",
                                                           base=base, llmd=llmd)}
             for c in release.E2E_CONTEXTS}
 
@@ -181,7 +181,7 @@ def test_dry_run_changes_nothing(repos):
 
 def test_refuses_without_four_green_runs(repos):
     work, origin, fake = repos
-    fake.statuses = {**green(), "e2e/upgrade-managed": {"state": "failure", "target_url": "", "description": ""}}
+    fake.statuses = {**green(), "e2e/upgrade-eks-capabilities": {"state": "failure", "target_url": "", "description": ""}}
     with pytest.raises(release.ReleaseError, match="not every E2E run passed"):
         release.finish(str(work), V, SLUG)
     assert f"release/{V}" in git(origin, "branch", "--list") and not fake.merged
@@ -200,7 +200,7 @@ def test_refuses_runs_that_tested_something_else(repos):
     git(work, "push", "-q", "origin", f"release/{V}")
     git(work, "switch", "-q", "main")
     fake.statuses = green(base="main")
-    with pytest.raises(release.ReleaseError, match="e2e/upgrade-default=upgraded from main, not v2026.10.3"):
+    with pytest.raises(release.ReleaseError, match="e2e/upgrade-self-managed=upgraded from main, not v2026.10.3"):
         release.finish(str(work), V, SLUG)
     fake.statuses = green(base="v2026.10.3", llmd="false")
     with pytest.raises(release.ReleaseError, match="without the llm-d tier"):
@@ -303,7 +303,7 @@ def test_publish_adds_platform_changes_to_pages_of_older_releases(repos, tmp_pat
 def test_if_green_is_quiet_while_e2e_has_not_passed_and_loud_about_everything_else(repos, capsys):
     """The workflow that runs after every E2E run: not green yet is not an error."""
     work, origin, fake = repos
-    fake.statuses = {**green(), "e2e/upgrade-managed": {"state": "pending", "target_url": "", "description": ""}}
+    fake.statuses = {**green(), "e2e/upgrade-eks-capabilities": {"state": "pending", "target_url": "", "description": ""}}
     assert release.main(["--repo", str(work), "finish", V, "--github", SLUG, "--if-green"]) == 0
     assert "not finishing" in capsys.readouterr().out and not fake.merged
     assert release.main(["--repo", str(work), "finish", V, "--github", SLUG]) == 2          # by hand: an error

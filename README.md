@@ -45,7 +45,7 @@ services' HTTP APIs.
    `main`), the env-scoped orphan sweep, branch deletion. Skipped with `keep`.
 
 Env names are `e2e<m><p><run number>` (`m` = f/u, `p` = d/m, run number mod
-10000), cluster `ai-platform-e2eud17`: EKS caps the system node group's name
+10000), cluster `ai-platform-e2eus17`: EKS caps the system node group's name
 prefix at 37 characters. Reports (`reports/<env>.md|json`) and the streamed
 command output redact account ids, ARNs and AWS hostnames.
 
@@ -68,7 +68,7 @@ command output redact account ids, ARNs and AWS hostnames.
    - label `hold` (keeps a Renovate PR out of the next release)
    - variable `E2E_REGION` (optional, default `eu-central-1`)
    - variables `E2E_IDC_INSTANCE_ARN`, `E2E_IDC_REGION`, `E2E_IDC_GROUP_ID`
-     (Identity Center instance and the group mapped to Argo CD ADMIN, profile `managed`)
+     (Identity Center instance and the group mapped to Argo CD ADMIN, profile `eks-capabilities`)
    - environment `e2e` with a required reviewer, deployments allowed from the branch `lifecycle` only (the
      cloud role is reachable through this environment, so no other branch's workflow may use it)
 3. Make `lifecycle` the default branch (Renovate reads its config there, and
@@ -84,9 +84,9 @@ without calling AWS.
 
 Actions -> e2e -> Run workflow: `modes` (fresh | upgrade | fresh,upgrade),
 `subject` (the ref under test; in upgrade mode the candidate), `base` (upgrade
-mode, default `main`), `profiles` (default `default,managed`), `keep`,
+mode, default `main`), `profiles` (default `self-managed,eks-capabilities`), `keep`,
 `with_llmd`, `note` (free text put first in the run's name). The run is named after these, e.g.
-`e2e fresh,upgrade · release/v2026.11.8 (from v2026.11.7) · default,managed`, so the approval screen says
+`e2e fresh,upgrade · release/v2026.11.8 (from v2026.11.7) · self-managed,eks-capabilities`, so the approval screen says
 what it tests. One approval of the `e2e` environment starts every
 (mode, profile) job of the run in parallel (each env uses 3 Elastic IPs; the
 account quota is 15).
@@ -100,7 +100,7 @@ the run. The report is in the job summary and the `e2e-report-*` artifact.
 ```bash
 git worktree add --detach subject origin/main      # the product ref under test
 export AWS_PROFILE=<provisioning profile>            # credentials for the E2E account
-python3 harness/e2e.py fresh main --profile default --run-number 1 \
+python3 harness/e2e.py fresh main --profile self-managed --run-number 1 \
   --repo-url https://github.com/OWNER/REPO.git \
   --operator-cidr "$(curl -fsS https://checkip.amazonaws.com)/32"
 ```
@@ -112,7 +112,7 @@ Dry run (offline, no git, AWS or cluster calls): prints every planned command
 and the rendered tfvars.
 
 ```bash
-python3 harness/e2e.py upgrade v2026.11.7 release/v2026.11.8 --profile managed --dry-run
+python3 harness/e2e.py upgrade v2026.11.7 release/v2026.11.8 --profile eks-capabilities --dry-run
 ```
 
 ### Checks only, against an env that already runs
@@ -272,7 +272,7 @@ python3 tools/release.py --repo subject notes v2027.01.0 --base <public main SHA
 git -C subject push -u origin release/v2027.01.0
 gh pr create --base main --head release/v2027.01.0 --title "release: v2027.01.0" --label publish --body "First public release"
 gh workflow run e2e.yaml --ref lifecycle -f modes=fresh,upgrade -f subject=release/v2027.01.0 \
-    -f base=<public main SHA> -f profiles=default,managed
+    -f base=<public main SHA> -f profiles=self-managed,eks-capabilities
 ```
 
 From there it is an ordinary cycle (the factory sees `release/v2027.01.0` in flight): approve E2E, and when it is
@@ -282,7 +282,7 @@ environment sits on the internal releases and cannot take this one with `upgrade
 
 ### An environment that was left behind
 
-The issue "E2E environments left behind" names a cluster (`<prefix>-<env>`, for example `ai-platform-e2eud129`).
+The issue "E2E environments left behind" names a cluster (`<prefix>-<env>`, for example `ai-platform-e2eus129`).
 It bills until a person removes it; the factory never deletes a cluster it does not own in the current job.
 With credentials for the E2E account and the Terraform version that `e2e.yaml` installs:
 
@@ -291,7 +291,7 @@ With credentials for the E2E account and the Terraform version that `e2e.yaml` i
 2. Recreate the env's variables the way the harness does (`harness/tfvars.py`): copy
    `terraform/00.global/vars/example.tfvars` to `<env>.tfvars` in the same directory, set the region, put your
    public IP (`a.b.c.d/32`) in `cluster_endpoint_public_access_cidrs`, and for an env whose name has `m` as its
-   fifth letter (profile managed) set `eks_capabilities = true` and the `capabilities_config` block.
+   fifth letter (profile eks-capabilities) set `eks_capabilities = true` and the `capabilities_config` block.
 3. `./platformctl down <env>`. It asks for the env name, destroys the Terraform modules in reverse order and
    sweeps what the controllers created. It is safe to run again.
 4. Check: `aws eks describe-cluster --name <prefix>-<env>` says the cluster does not exist, and no VPC has

@@ -32,7 +32,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-ENV_RX = re.compile(r"-(e2e[fu][dm]\d{1,4})$")
+ENV_RX = re.compile(r"-(e2e[fu][dmse]\d{1,4})$")
 EIPS_PER_ENV = 3                       # one NAT gateway per availability zone
 EIP_QUOTA_CODE = "L-0263D0A3"          # EC2-VPC Elastic IPs
 BLOCKED = 3                            # exit code: not enough Elastic IPs for this job

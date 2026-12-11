@@ -17,6 +17,9 @@ def cluster(name, hours_old):
 def test_only_e2e_environments_are_looked_at_and_never_the_job_s_own():
     assert leftovers.e2e_env("ai-platform-e2eud17") == "e2eud17"
     assert leftovers.e2e_env("ai-platform-e2efm9999") == "e2efm9999"
+    # the names since the profiles are called self-managed and eks-capabilities
+    assert leftovers.e2e_env("ai-platform-e2efs17") == "e2efs17"
+    assert leftovers.e2e_env("ai-platform-e2eue9999") == "e2eue9999"
     for other in ("ai-platform-dev", "ai-eks-prod", "ai-platform-e2e", "ai-platform-e2exd1", "e2eud17-suffix"):
         assert leftovers.e2e_env(other) is None, other
     found = leftovers.classify([cluster("ai-platform-dev", 900), cluster("ai-platform-e2eud17", 30),

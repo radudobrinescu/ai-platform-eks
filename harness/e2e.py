@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """E2E harness entry point: provision a product ref, prove it works, tear it down.
 
-  e2e.py fresh   <subject-ref>                 [--profile default|managed] [options]
-  e2e.py upgrade <base-ref> <candidate-ref>    [--profile default|managed] [options]
+  e2e.py fresh   <subject-ref>                 [--profile self-managed|eks-capabilities] [options]
+  e2e.py upgrade <base-ref> <candidate-ref>    [--profile self-managed|eks-capabilities] [options]
 
 The harness lives on the `lifecycle` branch; the product ref under test is a
 separate checkout (`--subject-dir`, default ./subject) driven only through its own
@@ -66,7 +66,7 @@ MAX_ENV_LEN = 9
 
 
 def env_name(mode: str, profile: str, run_number: str) -> str:
-    """e2e<m><p><n>: m = f fresh / u upgrade, p = d default / m managed, n = 1-4 digits."""
+    """e2e<m><p><n>: m = f fresh / u upgrade, p = s self-managed / e eks-capabilities, n = 1-4 digits."""
     if mode not in ("fresh", "upgrade") or profile not in tfvars.PROFILES:
         raise ValueError(f"bad mode/profile: {mode}/{profile}")
     if not re.fullmatch(r"\d{1,4}", str(run_number)):
@@ -238,7 +238,7 @@ class Runner:
         idc = {"instance_arn": os.environ.get("E2E_IDC_INSTANCE_ARN", ""),
                "region": os.environ.get("E2E_IDC_REGION", ""),
                "group_id": os.environ.get("E2E_IDC_GROUP_ID", "")}
-        if self.dry and self.a.profile == "managed" and not all(idc.values()):
+        if self.dry and self.a.profile == "eks-capabilities" and not all(idc.values()):
             idc = {"instance_arn": idc["instance_arn"] or "arn:aws:sso:::instance/ssoins-EXAMPLE",
                    "region": idc["region"] or "<E2E_IDC_REGION>", "group_id": idc["group_id"] or "<E2E_IDC_GROUP_ID>"}
         text = tfvars.render(self.subject.read(EXAMPLE_TFVARS), region=self.a.region, repo_url=self.a.repo_url,
@@ -564,7 +564,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     c = sub.add_parser("check", help="smoke checks against a running env (no provision/upgrade/teardown)")
     c.add_argument("--env", required=True, help="environment name (its <env>.tfvars must be in --subject-dir)")
     c.add_argument("--subject-dir", required=True, help="the checkout the env was deployed from (e.g. .worktrees/dev)")
-    c.add_argument("--profile", choices=tfvars.PROFILES, default="default")
+    c.add_argument("--profile", choices=tfvars.PROFILES, default="self-managed")
     c.add_argument("--region", default=os.environ.get("E2E_REGION") or DEFAULT_REGION)
     c.add_argument("--only", default="", help="comma-separated check names (default: all)")
     c.add_argument("--with-llmd", action="store_true", help="include the llm-d and KEDA checks")
@@ -580,7 +580,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.add_argument("--trivy", default=os.environ.get("TRIVY") or "trivy", help="trivy binary")
     gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
     for p in (f, u):
-        p.add_argument("--profile", choices=tfvars.PROFILES, default="default")
+        p.add_argument("--profile", choices=tfvars.PROFILES, default="self-managed")
         p.add_argument("--run-number", default=os.environ.get("GITHUB_RUN_NUMBER", "0"))
         p.add_argument("--region", default=os.environ.get("E2E_REGION") or DEFAULT_REGION)
         p.add_argument("--repo-url", default=f"https://github.com/{gh_repo}.git" if gh_repo else "",

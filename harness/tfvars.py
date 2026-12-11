@@ -6,9 +6,9 @@ would and changes only what a forker must (design section 3.2):
   region                                 the E2E region
   cluster_endpoint_public_access_cidrs   the runner's egress IP (uncommented)
   gitops_repo_url / gitops_revision      this repo, throwaway branch e2e/<run-id>
-  profile managed only:                  eks_capabilities = true + capabilities_config
+  profile eks-capabilities only:                  eks_capabilities = true + capabilities_config
 
-Everything else keeps the shipped defaults, so the `default` profile is exactly
+Everything else keeps the shipped defaults, so the `self-managed` profile is exactly
 what a new forker gets. Pure text functions; no file or network access.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 
 PLACEHOLDER_RX = re.compile(r"REPLACE|XXXXXXXXXX|YOUR-ORG|YOUR-REPO")
-PROFILES = ("default", "managed")
+PROFILES = ("self-managed", "eks-capabilities")
 
 
 class TfvarsError(ValueError):
@@ -103,8 +103,8 @@ def capabilities_config_block(idc_instance_arn: str, idc_region: str, idc_group_
 
 
 def render(example: str, *, region: str, repo_url: str, revision: str, operator_cidr: str,
-           profile: str = "default", idc: dict | None = None) -> str:
-    """Return the env tfvars text. `idc` (profile managed) has keys
+           profile: str = "self-managed", idc: dict | None = None) -> str:
+    """Return the env tfvars text. `idc` (profile eks-capabilities) has keys
     instance_arn, region, group_id."""
     if profile not in PROFILES:
         raise TfvarsError(f"unknown profile {profile!r} (expected one of {PROFILES})")
@@ -122,9 +122,9 @@ def render(example: str, *, region: str, repo_url: str, revision: str, operator_
     s = _set_top_level(s, "gitops_repo_url", _q(repo_url))
     s = _set_top_level(s, "gitops_revision", _q(revision))
 
-    if profile == "managed":
+    if profile == "eks-capabilities":
         if not idc or not all(idc.get(k) for k in ("instance_arn", "region", "group_id")):
-            raise TfvarsError("profile managed needs E2E_IDC_INSTANCE_ARN, E2E_IDC_REGION and E2E_IDC_GROUP_ID")
+            raise TfvarsError("profile eks-capabilities needs E2E_IDC_INSTANCE_ARN, E2E_IDC_REGION and E2E_IDC_GROUP_ID")
         s, n = re.subn(r"(?m)^(\s*eks_capabilities\s*=\s*)false\b", r"\1true", s, count=1)
         if n == 0 and not re.search(r"(?m)^\s*eks_capabilities\s*=\s*true\b", s):
             raise TfvarsError("no `eks_capabilities = false` line to switch on in example.tfvars")

@@ -87,7 +87,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "harness"))
 
 import versions  # noqa: E402
 
-E2E_CONTEXTS = ("e2e/fresh-default", "e2e/fresh-managed", "e2e/upgrade-default", "e2e/upgrade-managed")
+E2E_CONTEXTS = ("e2e/fresh-self-managed", "e2e/fresh-eks-capabilities", "e2e/upgrade-self-managed", "e2e/upgrade-eks-capabilities")
 PUBLISH_LABEL = "publish"     # on the candidate's PR: when E2E is green, also tag and publish (a release)
 FORBIDDEN_RX = re.compile(r"renovate|lifecycle|\b\d{12}\b|arn:aws", re.I)
 VALIDATED_INTRO = (

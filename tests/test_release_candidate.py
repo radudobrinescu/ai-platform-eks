@@ -75,7 +75,7 @@ def e2e(states=None, at="2026-11-10T10:00:00Z", base="v2026.11.1", llmd="true"):
     """Statuses of the four E2E jobs (newest first); `states` overrides per context."""
     out = []
     for ctx in release.E2E_CONTEXTS:
-        mode, profile = ctx.split("/")[1].split("-")
+        mode, profile = ctx.split("/")[1].split("-", 1)
         state = (states or {}).get(ctx, "success")
         out.append(st(ctx, state, at, release.status_description(
             mode, profile, "passed" if state == "success" else "failed", base=base, llmd=llmd)))
@@ -135,7 +135,7 @@ def test_checks_that_run_pass_or_are_not_ci_do_not_keep_a_group_out(repo):
     # Still running: not known to be broken. A failure mark of the factory and an E2E
     # status of an earlier candidate are not the pull request's own checks.
     prs[0] = {**prs[0], "statusCheckRollup": _checks(("terraform fmt + validate", ""), ("shellcheck", "SUCCESS"),
-                                                     ("candidate/combined", "FAILURE"), ("e2e/fresh-default", "FAILURE"))}
+                                                     ("candidate/combined", "FAILURE"), ("e2e/fresh-self-managed", "FAILURE"))}
     prs[1] = {**prs[1], "statusCheckRollup": None}
     p = rc.plan(str(clone), prs, TODAY)
     assert p["branches"] == ["renovate/gateway", "renovate/major-gateway"] and p["red"] == []
@@ -399,14 +399,14 @@ def test_green_e2e_finishes_and_only_the_release_s_own_run_counts(repo):
 def test_first_failure_is_retried_once_in_one_run(repo):
     clone, origin = repo
     head = _cut(clone, origin)
-    failed = e2e({"e2e/upgrade-default": "failure"})
+    failed = e2e({"e2e/upgrade-self-managed": "failure"})
     p = rc.plan(str(clone), PRS, date(2026, 11, 10), release_prs=[_pr(head)], statuses=failed)
-    assert p["action"] == "retry" and p["retry"] == {"modes": "upgrade", "profiles": "default"}
+    assert p["action"] == "retry" and p["retry"] == {"modes": "upgrade", "profiles": "self-managed"}
     assert p["base"] == "v2026.11.1" and p["marks"] == []
-    assert rc.retry_inputs(["e2e/fresh-managed", "e2e/upgrade-default"]) == {
-        "modes": "fresh,upgrade", "profiles": "default,managed"}
+    assert rc.retry_inputs(["e2e/fresh-eks-capabilities", "e2e/upgrade-self-managed"]) == {
+        "modes": "fresh,upgrade", "profiles": "self-managed,eks-capabilities"}
     # Other jobs of the same run are still going: wait for the run to end.
-    running = e2e({"e2e/upgrade-default": "failure", "e2e/fresh-managed": "pending"})
+    running = e2e({"e2e/upgrade-self-managed": "failure", "e2e/fresh-eks-capabilities": "pending"})
     p = rc.plan(str(clone), PRS, date(2026, 11, 10), release_prs=[_pr(head)], statuses=running)
     assert p["action"] == "wait" and "still running" in p["reason"]
     # The retry is dispatched and waits for approval: do not dispatch it again.
@@ -414,16 +414,16 @@ def test_first_failure_is_retried_once_in_one_run(repo):
     p = rc.plan(str(clone), PRS, date(2026, 11, 11), release_prs=[_pr(head)], statuses=waiting)
     assert p["action"] == "wait" and "retry dispatched" in p["reason"]
     # It ran and passed: the newest status per context wins.
-    passed = [st("e2e/upgrade-default", "success", "2026-11-10T15:00:00Z",
-                 release.status_description("upgrade", "default", "passed", base="v2026.11.1", llmd="true"))] + waiting
+    passed = [st("e2e/upgrade-self-managed", "success", "2026-11-10T15:00:00Z",
+                 release.status_description("upgrade", "self-managed", "passed", base="v2026.11.1", llmd="true"))] + waiting
     assert rc.plan(str(clone), PRS, date(2026, 11, 11), release_prs=[_pr(head)], statuses=passed)["action"] == "finish"
 
 
 def test_second_failure_abandons_and_blames_the_only_suspect(repo):
     clone, origin = repo
     head = _cut(clone, origin)
-    again = [st("e2e/upgrade-default", "failure", "2026-11-10T15:00:00Z"),
-             st(rc.RETRY, "success", "2026-11-10T12:00:00Z")] + e2e({"e2e/upgrade-default": "failure"})
+    again = [st("e2e/upgrade-self-managed", "failure", "2026-11-10T15:00:00Z"),
+             st(rc.RETRY, "success", "2026-11-10T12:00:00Z")] + e2e({"e2e/upgrade-self-managed": "failure"})
     p = rc.plan(str(clone), PRS, date(2026, 11, 11), release_prs=[_pr(head)], statuses=again)
     assert p["action"] == "abandon" and p["why"] == "failed" and p["attention"] and p["pr"] == 70
     assert p["marks"] == [{"sha": sha(clone, "origin/renovate/gateway"), "context": rc.SOLO, "what": "renovate/gateway"}]
@@ -468,7 +468,7 @@ def test_an_unapproved_candidate_is_abandoned_after_some_days_and_cut_again(repo
     assert "Nothing is marked" in rc.abandon_comment(p)
     assert rc.plan(str(clone), PRS, date(2026, 11, 14), wait_days=10, **args)["action"] == "wait"
     # A retry that nobody approves is abandoned the same way, counted from the retry.
-    stale_retry = [st(rc.RETRY, "success", "2026-11-12T12:00:00Z")] + e2e({"e2e/fresh-default": "failure"})
+    stale_retry = [st(rc.RETRY, "success", "2026-11-12T12:00:00Z")] + e2e({"e2e/fresh-self-managed": "failure"})
     args = dict(release_prs=[_pr(head)], statuses=stale_retry)
     assert rc.plan(str(clone), PRS, date(2026, 11, 16), **args)["action"] == "wait"
     p = rc.plan(str(clone), PRS, date(2026, 11, 17), **args)
@@ -689,7 +689,7 @@ class TestWorkflow:
         step = self._steps()["Dispatch E2E if the candidate has none (an earlier dispatch failed)"]
         assert step["if"] == "steps.plan.outputs.action == 'wait' && steps.plan.outputs.pr_created != ''"
         assert 'select(.createdAt >= \\"${PR_CREATED}\\")' in step["run"] and 'if [ "$runs" = 0 ]; then' in step["run"]
-        assert "-f modes=fresh,upgrade" in step["run"] and "-f profiles=default,managed" in step["run"]
+        assert "-f modes=fresh,upgrade" in step["run"] and "-f profiles=self-managed,eks-capabilities" in step["run"]
 
     def test_a_tagged_leftover_is_handed_to_release_finish(self):
         assert self._steps()["Start release-finish"]["if"] == (
@@ -719,7 +719,7 @@ class TestWorkflow:
         _, text = self._wf()
         for needle in ("tools/release_candidate.py plan", "tools/release.py --repo subject cut",
                        "tools/release.py --repo subject notes", "gh pr create",
-                       "gh workflow run e2e.yaml", "-f modes=fresh,upgrade", "-f profiles=default,managed",
+                       "gh workflow run e2e.yaml", "-f modes=fresh,upgrade", "-f profiles=self-managed,eks-capabilities",
                        "gh workflow run release-finish.yaml"):
             assert needle in text, needle
         assert "gh pr merge" not in text and "git tag" not in text     # release.py finish owns those

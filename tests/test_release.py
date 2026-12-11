@@ -306,7 +306,7 @@ class TestValidatedVersions:
 
 def details(base="v2026.10.1", llmd="true", **override):
     d = {c: {"state": "success", "target_url": f"https://example.invalid/run/{i}",
-             "description": release.status_description(c.split("/")[1].split("-")[0], c.split("-")[1], "passed",
+             "description": release.status_description(*c.split("/")[1].split("-", 1), "passed",
                                                        base=base, llmd=llmd)}
          for i, c in enumerate(release.E2E_CONTEXTS)}
     d.update(override)
@@ -321,18 +321,18 @@ class TestGreen:
         release.require_all_green(details(), previous="v2026.10.1")
 
     def test_refuses_when_any_run_did_not_pass_or_is_missing(self):
-        with pytest.raises(release.ReleaseError, match="e2e/upgrade-managed=failure"):
-            release.require_all_green(details(**{"e2e/upgrade-managed": {"state": "failure", "target_url": ""}}),
+        with pytest.raises(release.ReleaseError, match="e2e/upgrade-eks-capabilities=failure"):
+            release.require_all_green(details(**{"e2e/upgrade-eks-capabilities": {"state": "failure", "target_url": ""}}),
                                       previous="v2026.10.1")
-        missing = {k: v for k, v in details().items() if k != "e2e/fresh-managed"}
-        with pytest.raises(release.ReleaseError, match="e2e/fresh-managed=missing"):
+        missing = {k: v for k, v in details().items() if k != "e2e/fresh-eks-capabilities"}
+        with pytest.raises(release.ReleaseError, match="e2e/fresh-eks-capabilities=missing"):
             release.require_all_green(missing, previous="v2026.10.1")
 
     def test_refuses_an_upgrade_from_another_base(self):
         with pytest.raises(release.ReleaseError) as e:
             release.require_all_green(details(base="main"), previous="v2026.10.1")
-        assert "e2e/upgrade-default=upgraded from main, not v2026.10.1" in str(e.value)
-        assert "e2e/fresh-default" not in str(e.value)        # fresh runs have no base
+        assert "e2e/upgrade-self-managed=upgraded from main, not v2026.10.1" in str(e.value)
+        assert "e2e/fresh-self-managed" not in str(e.value)        # fresh runs have no base
 
     def test_first_release_has_no_previous_to_compare(self):
         release.require_all_green(details(base="main"), previous="baseline")
@@ -340,24 +340,24 @@ class TestGreen:
     def test_refuses_runs_without_the_llmd_tier_or_without_the_fields(self):
         with pytest.raises(release.ReleaseError, match="without the llm-d tier"):
             release.require_all_green(details(llmd="false"), previous="v2026.10.1")
-        old = {c: {"state": "success", "target_url": "", "description": "E2E fresh (default) passed"}
+        old = {c: {"state": "success", "target_url": "", "description": "E2E fresh (self-managed) passed"}
                for c in release.E2E_CONTEXTS}
         with pytest.raises(release.ReleaseError, match="does not say what it tested"):
             release.require_all_green(old, previous="v2026.10.1")
 
     def test_description_fits_a_commit_status_and_round_trips(self):
-        d = release.status_description("upgrade", "managed", "passed", base="release/v2026.11.12", llmd="true")
-        assert len(d) <= 140 and d.startswith("E2E upgrade (managed) passed")
+        d = release.status_description("upgrade", "eks-capabilities", "passed", base="release/v2026.11.12", llmd="true")
+        assert len(d) <= 140 and d.startswith("E2E upgrade (eks-capabilities) passed")
         assert release.status_fields(d) == {"base": "release/v2026.11.12", "llmd": "true"}
-        assert release.status_fields("E2E fresh (default) passed") == {}
+        assert release.status_fields("E2E fresh (self-managed) passed") == {}
 
     def test_a_status_text_with_a_field_twice_or_extra_text_says_nothing(self):
-        assert release.status_fields("E2E fresh (default) passed; llmd=false; llmd=true") == {}
-        assert release.status_fields("E2E upgrade (default) passed; base=main; base=v2026.10.1; llmd=true") == {}
-        assert release.status_fields("E2E fresh (default) passed; trust me; llmd=true") == {}
-        twice = details(**{"e2e/fresh-default": {"state": "success", "target_url": "",
-                                                 "description": "E2E fresh (default) passed; llmd=false; llmd=true"}})
-        with pytest.raises(release.ReleaseError, match="e2e/fresh-default=does not say what it tested"):
+        assert release.status_fields("E2E fresh (self-managed) passed; llmd=false; llmd=true") == {}
+        assert release.status_fields("E2E upgrade (self-managed) passed; base=main; base=v2026.10.1; llmd=true") == {}
+        assert release.status_fields("E2E fresh (self-managed) passed; trust me; llmd=true") == {}
+        twice = details(**{"e2e/fresh-self-managed": {"state": "success", "target_url": "",
+                                                 "description": "E2E fresh (self-managed) passed; llmd=false; llmd=true"}})
+        with pytest.raises(release.ReleaseError, match="e2e/fresh-self-managed=does not say what it tested"):
             release.require_all_green(twice, previous="v2026.10.1")
 
 
