@@ -201,7 +201,7 @@ redis:
   image:
     registry: docker.io
     repository: valkey/valkey
-    tag: "8.1.13-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f"
+    tag: "9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a"
   # Binds the cluster default StorageClass: `gp3` on classic/self-managed
   # clusters, `auto-ebs-sc` on EKS Auto Mode (terraform/30.eks/30.cluster/main.tf).
   # Do not pin a class here: `gp3` does not exist in Auto Mode.
