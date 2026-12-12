@@ -35,7 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: open-webui
-          image: ghcr.io/open-webui/open-webui:v0.13.4
+          image: ghcr.io/open-webui/open-webui:v0.14.0
           ports:
             - containerPort: 8080
           env:
@@ -280,7 +280,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mint-key
-          image: alpine/k8s:1.37.2
+          image: alpine/k8s:1.37.3
           env:
             - name: MASTER_KEY
               valueFrom:
