@@ -141,7 +141,7 @@ class TestRequestsOutliveAPodThatLeaves:
     replacement or a rollout, so any request older than 30 s failed with it: a
     cold start of a model scaled to zero, a long answer.
 
-    E2E upgrade / default, run 48758814655 (2026-12-11): the chat that wakes a
+    End-to-end test, upgrade (2026-12-11): the chat that wakes a
     model at zero got that 500 after 116 s. Reproduced with
     litellm:v1.108.30-lts: SIGTERM 10 s into a 60 s request gives the 500 at
     40 s; with GRACEFUL_SHUTDOWN_TIMEOUT=840 the request ends with 200."""
