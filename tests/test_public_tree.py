@@ -45,3 +45,26 @@ def test_the_tree_names_no_tooling_no_private_repository_and_no_account():
                 line = text.count("\n", 0, m.start()) + 1
                 found.append("{}:{}: {} ({!r})".format(rel, line, what, m.group(0)))
     assert not found, "not fit for the public tree:\n  " + "\n  ".join(found[:40])
+
+
+# A benchmark viewer the prefix-cache demo no longer uses; the demo reports its
+# results itself. Built from pieces so this file does not contain the word, and
+# checked on every tracked file (no SKIP). LiteLLM's ORM, the same letters plus
+# a trailing "a", is a different word and allowed.
+REMOVED_VIEWER = re.compile("pr" + "ism(?!a)", re.I)
+
+
+def test_the_tree_does_not_name_the_removed_benchmark_viewer():
+    out = subprocess.run(["git", "-C", REPO, "ls-files"], stdout=subprocess.PIPE, universal_newlines=True, check=True)
+    found = []
+    for rel in filter(None, out.stdout.splitlines()):
+        if REMOVED_VIEWER.search(rel):
+            found.append(rel)
+        try:
+            with open(os.path.join(REPO, rel), encoding="utf-8") as fh:
+                text = fh.read()
+        except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
+            continue
+        for m in REMOVED_VIEWER.finditer(text):
+            found.append("{}:{}: {!r}".format(rel, text.count("\n", 0, m.start()) + 1, m.group(0)))
+    assert not found, "the removed benchmark viewer is still named:\n  " + "\n  ".join(found[:40])

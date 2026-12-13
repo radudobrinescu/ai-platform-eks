@@ -335,7 +335,7 @@ prefix, and queue-depth signals, and supports prefill/decode disaggregation.
 KEDA adds replicas as requests pile up and removes them when load drops.
 [docs/demos/prefix-cache-routing.md](docs/demos/prefix-cache-routing.md) shows the
 effect: the same GPUs and traffic through the llm-d router and through plain round
-robin, measured with inference-perf and compared in llm-d's Prism.
+robin, measured with inference-perf and compared side by side in a results table.
 
 **Serving tiers.** `new-model` defaults to a **VLLMEndpoint** (a fixed replica
 count when `--users` sizes a fleet); that is what leaving `--tier` out means
