@@ -86,6 +86,22 @@ _SHORT_FLAGS = MappingProxyType({"-tp": "--tensor-parallel-size", "-dp": "--data
 _FLAG_NAME = re.compile(r"\A--[a-z0-9][a-z0-9_.-]*\Z")
 _PARSER_NAME = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 _ENV_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+# A recipe is written into the manifest new-model deploys. It may tune vLLM; it
+# may not choose what code the model pod runs. Its image comes from the vLLM
+# project's repositories on Docker Hub (`vllm/...`), and it sets none of the
+# variables that make the dynamic loader, Python or a shell load other code, nor
+# a plugin list. tests/test_recipe_trust.py
+TRUSTED_RECIPE_IMAGE = re.compile(r"\A(?:docker\.io/)?vllm/[a-z0-9][a-z0-9._-]*[:@]")
+_CODE_LOADING_ENV = frozenset({"LD_PRELOAD", "LD_AUDIT", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+                               "PYTHONUSERBASE", "PYTHONINSPECT", "BASH_ENV", "ENV", "PERL5OPT", "NODE_OPTIONS"})
+
+
+class UntrustedRecipe(ValueError):
+    """A recipe that would choose the code its model pod runs."""
+
+
+def trusted_recipe_image(ref: str) -> bool:
+    return TRUSTED_RECIPE_IMAGE.match(ref) is not None
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MOVING_TAGS = ("nightly", "latest")
 # Environment of other accelerator stacks (Huawei Ascend / HCCL, AMD ROCm).
@@ -152,6 +168,8 @@ def _read(model_id: str, architecture: str) -> tuple[Recipe | None, str]:
     try:
         page_id = str(doc.get("hf_id") or (doc.get("model") or {}).get("model_id") or model_id)
         recipe = from_json(doc, model_id, architecture, _renderings(doc, model_id, _variant(doc, model_id, page_id)[0]))
+    except UntrustedRecipe as e:
+        return None, f"the recipe for {model_id} on recipes.vllm.ai is not used: {e}. no recipe applied"
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         return None, f"could not read the recipe for {model_id} on recipes.vllm.ai ({e}): no recipe applied"
     return _image_only_if_needed(recipe, architecture), ""
@@ -221,6 +239,8 @@ def _env(value, what: str) -> dict[str, str]:
             raise ValueError(f"{what}: not an environment variable name: {k!r}")
         if not isinstance(v, (str, int, float, bool)) or _CONTROL.search(str(v)):
             raise ValueError(f"{what}.{k}: not a plain value")
+        if k in _CODE_LOADING_ENV or k.endswith("_PLUGINS"):
+            raise UntrustedRecipe(f"it sets {k}, which loads other code into the model's processes")
         if not k.startswith(_OTHER_ACCELERATOR_ENV):
             env[k] = str(v)
     return env
@@ -262,6 +282,9 @@ def _image(model: dict) -> str:
     ref = img if isinstance(img, str) else str(img.get("nvidia") or "") if isinstance(img, dict) else ""
     if ref and not is_valid_image_ref(ref):
         raise ValueError(f"docker_image is not a valid image reference: {ref!r}")
+    if ref and not trusted_recipe_image(ref):
+        raise UntrustedRecipe(f"its image {ref} is not one of the vLLM project's (vllm/... on Docker Hub); "
+                              "pass --vllm-image to choose an image yourself")
     return ref
 
 

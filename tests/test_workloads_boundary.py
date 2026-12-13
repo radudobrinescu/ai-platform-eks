@@ -114,9 +114,9 @@ class TestApplications:
         directory, the ApplicationSet deleted the Application, and that deletion
         removed the model. A model deployed while the deletion ran was created,
         deleted with it, and created again minutes later, or never when the
-        earlier sync was still running (E2E fresh / self-managed, run
-        48807169280: a model pushed 6 s after the last one was removed did not
-        exist 25 minutes later). The Application is now always there: a list
+        earlier sync was still running (end-to-end test, 2026-12-11: a model
+        pushed 6 s after the last one was removed did not exist 25 minutes
+        later). The Application is now always there: a list
         generator, and a file that keeps the directory in git."""
         (generator,) = _appset("workloads-models")["spec"]["generators"]
         assert "git" not in generator
