@@ -32,7 +32,11 @@ class TestTerraform:
         text = CAP.read_text(encoding="utf-8")
         imports = re.findall(r"import \{\n(.*?)\n\}", text, flags=re.S)
         targets = sorted(re.search(r"to\s*=\s*(\S+)", b).group(1) for b in imports)
-        assert targets == sorted(_addrs())
+        # The TLS-only bucket policy stays on a kept bucket but is not imported:
+        # a bucket kept by an older release has none (an import would fail), and
+        # creating it again only writes the same policy over the kept one.
+        not_imported = {"aws_s3_bucket_policy.model_cache[0]"}
+        assert targets == sorted(a for a in _addrs() if a not in not_imported)
         for b in imports:
             assert "var.adopt_model_cache_bucket" in b, "only when platformctl up asks"
 

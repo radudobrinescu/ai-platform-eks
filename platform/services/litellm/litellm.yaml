@@ -60,6 +60,13 @@ spec:
               value: litellm-redis
             - name: REDIS_PORT
               value: "6379"
+            # LiteLLM reads REDIS_PASSWORD with REDIS_HOST / REDIS_PORT
+            # (Terraform: litellm-redis-auth).
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-redis-auth
+                  key: password
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:

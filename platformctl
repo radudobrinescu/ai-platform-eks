@@ -277,11 +277,14 @@ _up_record_release() {
 # 626 GB). `down` keeps it unless the operator says otherwise, by taking its
 # bucket out of the Terraform state; the next `up` of the environment adopts
 # it again (TF_VAR_adopt_model_cache_bucket, import blocks in capabilities.tf).
+# The bucket policy (TLS only) stays on a kept bucket; `up` writes it again
+# instead of importing it.
 MODEL_CACHE_TF_ADDRS=(
   'aws_s3_bucket.model_cache[0]'
   'aws_s3_bucket_public_access_block.model_cache[0]'
   'aws_s3_bucket_server_side_encryption_configuration.model_cache[0]'
   'aws_s3_bucket_lifecycle_configuration.model_cache[0]'
+  'aws_s3_bucket_policy.model_cache[0]'
 )
 
 # Terraform in the cluster module, on the env's workspace and backend.
