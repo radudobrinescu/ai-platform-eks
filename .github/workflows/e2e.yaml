@@ -222,7 +222,9 @@ jobs:
           base_sha="$(git -C subject rev-parse HEAD)"
           if [ "$MODE" = upgrade ]; then
             git -C subject fetch --quiet origin "$SUBJECT_REF"
-            status_sha="$(git -C subject rev-parse FETCH_HEAD)"
+            # The commit, also for an annotated tag (FETCH_HEAD is then the tag
+            # object, and GitHub posts statuses on commits only).
+            status_sha="$(git -C subject rev-parse 'FETCH_HEAD^{commit}')"
           else
             status_sha="$base_sha"
           fi
