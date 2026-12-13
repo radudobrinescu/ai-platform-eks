@@ -10,7 +10,7 @@ spec:
   minVramPerGpuGiB: 2
   workerMemory: "8Gi"
   minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start
-  scaleToZeroAfterSeconds: 660   # idle time before the last replica stops; at least a cold start, so the first load finishes
+  scaleToZeroAfterSeconds: 60   # E2E: scale-to-zero check
   coldStartTimeoutSeconds: 660   # how long a request waits for the model to start (expected cold start ~8 min)
   maxReplicas: 2   # E2E: KEDA autoscaling check
   targetInflight: 2   # E2E: KEDA autoscaling check
