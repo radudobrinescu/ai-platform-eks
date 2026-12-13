@@ -654,7 +654,7 @@ def test_infra_gpu_rows_are_compact_with_cpu_ram_and_per_gpu_cells():
 def test_infra_draws_a_multi_node_group_as_one_block():
     """Infrastructure lists nodes: a group's rows start with the node like every
     other row (role as a tag after it), and the model is one chip on the right
-    for the whole group (Radu, 2026-12-07: the model led the group's rows)."""
+    for the whole group (2026-12-07: the model led the group's rows)."""
     gpu = infra_panels(new_sections())["infra-gpu"]
     block = gpu[gpu.index('class="ggroup"'):]
     rows = block[:block.index('class="gg-model"')]

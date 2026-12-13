@@ -14,13 +14,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
 FORBIDDEN = {
-    "update tooling": re.compile(r"renovate", re.I),
-    "private repository": re.compile(r"radudobrinescu|ai-platform-eks\b", re.I),
+    "update tooling": re.compile("re" + "novate", re.I),
+    # Built from parts, so this file does not name them either.
+    "private repository": re.compile("|".join(("radu" + "dobrinescu", "ai-platform" + r"-eks\b")), re.I),
+    "private CI run": re.compile(r"\bruns?\s+[0-9]{10,}\b|actions/runs/[0-9]+"),
     "AWS account id": re.compile(r"(?<![0-9A-Za-z_.-])[0-9]{12}(?![0-9A-Za-z_-])"),
     "internal hostname": re.compile(r"[A-Za-z0-9.-]+\.(?:corp\.amazon\.com|a2z\.com|aws\.dev|amazon\.dev)\b", re.I),
 }
 # Provider lock files and recorded Terraform plans hold hashes and sample ids; this file names the words.
-SKIP = re.compile(r"(\.terraform\.lock\.hcl$|^tests/fixtures/|^tests/test_public_tree\.py$|^THIRD-PARTY-LICENSES$)")
+SKIP = re.compile(r"(\.terraform\.lock\.hcl$|^tests/fixtures/|^THIRD-PARTY-LICENSES$)")
 # Documentation examples that are not real accounts.
 EXAMPLE_IDS = {"123456789012", "111122223333", "000000000000"}
 
