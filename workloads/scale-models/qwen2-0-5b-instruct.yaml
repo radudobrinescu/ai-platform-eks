@@ -1,0 +1,18 @@
+apiVersion: kro.run/v1alpha1
+kind: LLMDEndpoint
+metadata:
+  name: qwen2-0-5b-instruct
+  namespace: inference
+spec:
+  model: "Qwen/Qwen2-0.5B-Instruct"
+  gpuCount: 1
+  maxModelLen: 2048
+  minVramPerGpuGiB: 2
+  workerMemory: "8Gi"
+  minReplicas: 0   # scale to zero when idle; the first request after that waits for a cold start
+  scaleToZeroAfterSeconds: 660   # idle time before the last replica stops; at least a cold start, so the first load finishes
+  coldStartTimeoutSeconds: 660   # how long a request waits for the model to start (expected cold start ~8 min)
+  maxReplicas: 2
+  targetInflight: 16   # requests in flight per replica before KEDA adds one
+  routingProfile: balanced   # EPP KV/prefix/load-aware weights for this workload
+  toolCallParser: hermes   # auto-detected from Qwen2ForCausalLM — enables tool calling; remove for chat-only
