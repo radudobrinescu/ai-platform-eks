@@ -498,3 +498,28 @@ def test_e2e_terraform_matches_the_subject_ci(subject_root):
         ci = fh.read()
     want = re.search(r'terraform_version: "([^"]+)"', ci).group(1)
     assert f'terraform_version: "{want}"' in e2e_text, f"e2e.yaml should pin Terraform {want} like main's ci.yaml"
+
+
+def test_an_annotated_tag_as_subject_reports_on_the_commit_it_points_to(tmp_path):
+    """Run 49121292391 (2026-12-13) tested the tag v2026.12.2: both upgrade jobs
+    stopped in their first minute, because the subject resolved to the tag
+    object and GitHub posts commit statuses on commits only ("No commit found
+    for SHA"). The fresh jobs, which take the checked-out commit, ran."""
+    wf, _ = _load("e2e.yaml")
+    step = _step(wf["jobs"]["e2e"], "Resolve SHAs and env name")
+    repo = tmp_path / "subject"
+
+    def run(*a):
+        return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
+    commit = run("rev-parse", "HEAD")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "v9.9.9", "-m", "Release v9.9.9")
+    assert run("rev-parse", "v9.9.9") != commit                         # an annotated tag is its own object
+    run("remote", "add", "origin", str(repo))
+    out = tmp_path / "env"
+    env = {"PATH": os.environ["PATH"], "MODE": "upgrade", "PROFILE": "self-managed", "SUBJECT_REF": "v9.9.9",
+           "GITHUB_RUN_NUMBER": "7", "GITHUB_ENV": str(out), "HOME": str(tmp_path)}
+    subprocess.run(["bash", "-c", step["run"]], check=True, env=env, cwd=tmp_path)
+    assert f"STATUS_SHA={commit}" in out.read_text().splitlines()

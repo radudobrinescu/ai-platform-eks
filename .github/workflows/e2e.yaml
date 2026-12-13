@@ -222,7 +222,9 @@ jobs:
           base_sha="$(git -C subject rev-parse HEAD)"
           if [ "$MODE" = upgrade ]; then
             git -C subject fetch --quiet origin "$SUBJECT_REF"
-            status_sha="$(git -C subject rev-parse FETCH_HEAD)"
+            # The commit, also for an annotated tag (FETCH_HEAD is then the tag
+            # object, and GitHub posts statuses on commits only).
+            status_sha="$(git -C subject rev-parse 'FETCH_HEAD^{commit}')"
           else
             status_sha="$base_sha"
           fi
@@ -247,7 +249,7 @@ jobs:
           python-version: "3.12"
       - uses: hashicorp/setup-terraform@v4
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
           terraform_wrapper: false
       - uses: azure/setup-kubectl@v5
       - uses: azure/setup-helm@v5
