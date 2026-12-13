@@ -1,0 +1,14 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: smollm2-360m-instruct
+  namespace: inference
+spec:
+  model: "HuggingFaceTB/SmolLM2-360M-Instruct"
+  gpuCount: 1
+  streamFromCache: true   # weights streamed from the S3 model cache into GPU memory
+  shared: true          # fits with headroom — up to 4 models share the GPU
+  maxModelLen: 2048
+  minVramPerGpuGiB: 4
+  workerMemory: "8Gi"
+  replicas: 1
