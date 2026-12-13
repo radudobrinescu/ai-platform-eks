@@ -6,8 +6,7 @@ compute, not its memory, and every vLLM was started with
 `--gpu-memory-utilization 0.9`: the second model on a GPU found 90% of it in
 use, and vLLM v0.33.0 refuses to start then ("Free memory on device ... on
 startup is less than desired GPU memory utilization"). It crash-looped for as
-long as the first one ran. E2E upgrade / self-managed, run 48851741233
-(2026-12-11): the seeded shared model sat on a g6.8xlarge, which had room for a
+long as the first one ran. End-to-end test, upgrade (2026-12-11): the seeded shared model sat on a g6.8xlarge, which had room for a
 second pod, and the streamed shared model crash-looped beside it for 25
 minutes; on 8-vCPU nodes the second pod did not fit and got a node of its own,
 so the check passed.

@@ -308,6 +308,39 @@ resource "aws_s3_bucket_public_access_block" "model_cache" {
   restrict_public_buckets = true
 }
 
+# TLS only: every request made without TLS is refused, to the bucket and to its
+# objects. Access itself stays with the IAM roles (inference_worker,
+# model_cache_writer); this policy allows nothing, so it is not public. Every
+# client of the cache uses HTTPS already (s5cmd, the Run:ai streamer, the AWS
+# CLI, Terraform), through the S3 gateway endpoint or not.
+# `platformctl down` keeps it on a kept bucket (MODEL_CACHE_TF_ADDRS); it is
+# not imported on adoption: a bucket kept by an older release has no policy,
+# and creating it again writes the same policy over the kept one.
+resource "aws_s3_bucket_policy" "model_cache" {
+  count  = local.capabilities.gitops ? 1 : 0
+  bucket = aws_s3_bucket.model_cache[0].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyWithoutTLS"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource = [
+        aws_s3_bucket.model_cache[0].arn,
+        "${aws_s3_bucket.model_cache[0].arn}/*",
+      ]
+      Condition = {
+        Bool = { "aws:SecureTransport" = "false" }
+      }
+    }]
+  })
+
+  # S3 rejects a policy while the public access block is being written.
+  depends_on = [aws_s3_bucket_public_access_block.model_cache]
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "model_cache" {
   count  = local.capabilities.gitops ? 1 : 0
   bucket = aws_s3_bucket.model_cache[0].id
@@ -572,6 +605,32 @@ resource "kubernetes_secret" "litellm_secrets" {
 
   data = {
     master-key = random_password.litellm_master_key[0].result
+  }
+
+  depends_on = [kubernetes_namespace.ai_platform]
+}
+
+################################################################################
+# LiteLLM Redis — password for the shared rate-limit counters
+# (platform/services/litellm/litellm-scaling.yaml). Read by redis-server
+# (--requirepass) and by LiteLLM (REDIS_PASSWORD).
+################################################################################
+resource "random_password" "litellm_redis" {
+  count   = local.capabilities.gitops ? 1 : 0
+  length  = 32
+  special = false
+}
+
+resource "kubernetes_secret" "litellm_redis_auth" {
+  count = local.capabilities.gitops ? 1 : 0
+
+  metadata {
+    name      = "litellm-redis-auth"
+    namespace = "ai-platform"
+  }
+
+  data = {
+    password = random_password.litellm_redis[0].result
   }
 
   depends_on = [kubernetes_namespace.ai_platform]

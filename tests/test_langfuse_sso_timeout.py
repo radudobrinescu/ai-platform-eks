@@ -6,7 +6,7 @@ example a DNS lookup that is retried after 5 seconds, fails the sign-in: the
 user lands back on the sign-in page. Langfuse reads a longer limit from
 AUTH_SSO_TIMEOUT (milliseconds).
 
-E2E fresh / default, run 48758814655 (2026-12-11): two of three Cognito
+End-to-end test, fresh install (2026-12-11): two of three Cognito
 sign-ins to Langfuse failed this way ("no Langfuse session after callback
 (landed on /auth/sign-in)"), each about 4 seconds slower than a sign-in that
 works; the third, and the same check in the other jobs, passed. The run kept
