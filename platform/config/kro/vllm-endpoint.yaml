@@ -160,9 +160,13 @@ spec:
           replicas: ${schema.spec.replicas}
           # The default (25% / 25%), or no surge: old pod down, then the new up.
           # true: the Kubernetes defaults, as before. false: Recreate, new pods
-          # only once the old ones are gone. dyn(): one map per value (kro
-          # type-checks a map literal; proven on a probe RGD, 2026-12-06).
-          strategy: '${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
+          # only once the old ones are gone. A shared model is always
+          # Recreate: its new pod would start on the same GPU while the old one
+          # still holds its memory, and vLLM refuses to start then
+          # (tests/test_shared_gpu_memory.py). dyn(): one map per value (kro
+          # type-checks a map literal; proven on a probe RGD, 2026-12-06; the
+          # switch of a running Deployment both ways on kro 0.10.0, 2026-12-14).
+          strategy: '${dyn(schema.spec.surgeOnUpdate && !schema.spec.shared ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}
