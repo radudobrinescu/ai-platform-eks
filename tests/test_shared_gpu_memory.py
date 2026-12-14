@@ -55,3 +55,31 @@ def test_the_pool_time_slices_as_many_pods_as_the_recommender_assumes():
     replicas = re.search(r"\[settings\.kubelet-device-plugins\.nvidia\.time-slicing\]\s*\n\s*replicas = (\d+)",
                          POOL.read_text(encoding="utf-8"))
     assert replicas and int(replicas.group(1)) == TIME_SLICE_REPLICAS
+
+
+# --------------------------------------------------------------------------- #
+# An update of a shared model never runs its old and new pod side by side.    #
+# The upgrade restarts every shared model (0.9 -> 0.22). With a rolling update #
+# the new pod started beside the old one, on the same GPU when the node had    #
+# room (a g6.8xlarge), while the old one still held 90% of it: "Free memory on #
+# device cuda:0 (2.11/22.04 GiB) on startup is less than desired GPU memory    #
+# utilization (0.22, 4.85 GiB)" (reproduced on an L4 with vLLM v0.33.0,        #
+# 2026-12-14). The new pod crash-looped for good and the old one kept 90% of   #
+# the GPU from the next shared model. A rolling update without surge is not   #
+# enough: its new pod is created while the old one is still terminating.      #
+# Recreate starts the new pod once the old one is gone; kro switches a running #
+# Deployment to it and back (probe on kro 0.10.0, 2026-12-14).                 #
+# --------------------------------------------------------------------------- #
+RECREATE = '{"type": "Recreate"}'
+DEFAULT = '{"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}'
+
+
+def _strategy() -> str:
+    import yaml
+    rgd = yaml.safe_load(RGD.read_text(encoding="utf-8"))
+    dep = next(r for r in rgd["spec"]["resources"] if (r.get("template") or {}).get("kind") == "Deployment")
+    return dep["template"]["spec"]["strategy"]
+
+
+def test_a_shared_model_is_updated_without_a_second_pod():
+    assert _strategy() == f"${{dyn(schema.spec.surgeOnUpdate && !schema.spec.shared ? {DEFAULT} : {RECREATE})}}"
