@@ -160,13 +160,16 @@ spec:
           replicas: ${schema.spec.replicas}
           # The default (25% / 25%), or no surge: old pod down, then the new up.
           # true: the Kubernetes defaults, as before. false: Recreate, new pods
-          # only once the old ones are gone. A shared model is always
-          # Recreate: its new pod would start on the same GPU while the old one
-          # still holds its memory, and vLLM refuses to start then
-          # (tests/test_shared_gpu_memory.py). dyn(): one map per value (kro
-          # type-checks a map literal; proven on a probe RGD, 2026-12-06; the
-          # switch of a running Deployment both ways on kro 0.10.0, 2026-12-14).
-          strategy: '${dyn(schema.spec.surgeOnUpdate && !schema.spec.shared ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
+          # only once the old ones are gone. A shared model (surgeOnUpdate
+          # true) is a rolling update without surge: its old pod stops before
+          # the new one is made, which would otherwise start on the same GPU
+          # while the old one holds its memory (vLLM refuses to start then).
+          # Not Recreate: a Deployment made by v2026.12.1 carries the
+          # rollingUpdate defaults the API server wrote, which no apply can
+          # remove, so kro could not switch it (E2E upgrade, 2026-12-14).
+          # tests/test_shared_gpu_memory.py. dyn() per branch: the maps differ
+          # in type (kro type-checks a map literal; proven on kro 0.10.0).
+          strategy: '${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"}) : (schema.spec.shared ? dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}) : dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}))}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}
