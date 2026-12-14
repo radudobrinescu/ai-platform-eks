@@ -404,6 +404,12 @@ spec:
                 router:
                   epp:
                     replicas: 1
+                    # A model at zero is woken through this router (it holds the
+                    # request while the model starts): Karpenter must not move it
+                    # while it consolidates the CPU pool, as the model's own pods.
+                    # Other models' routers are unchanged (no restart on upgrade).
+                    # tests/test_llmd_scale_to_zero.py
+                    podAnnotations: '${schema.spec.minReplicas == 0 ? dyn({"karpenter.sh/do-not-disrupt": "true"}) : dyn({})}'
                     flags:
                       v: 2
                     pluginsConfigFile: "optimized-baseline-plugins.yaml"
