@@ -72,6 +72,8 @@ def attention(cfg: dict) -> Attention:
         elems, latent = 2 * kv_heads * head_dim, False
 
     window = _int(cfg, "sliding_window")
+    if window and window >= context_window(cfg):
+        window = 0                                   # wider than the context: full attention (Phi-4-mini)
     full, window_layers = layers, 0
     types = cfg.get("layer_types")
     pattern = cfg.get("hybrid_override_pattern")

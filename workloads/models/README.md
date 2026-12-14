@@ -14,18 +14,24 @@ exist only there). Argo CD syncs that directory and no other under
 `workloads/models/`, and `litellm-sync` registers models of the `inference`
 namespace only.
 
+Argo CD's `models-inference` application always exists and follows the directory
+exactly: removing a model's file removes the model, and a commit that leaves no
+model file removes every model. Keep `inference/README.md`: it keeps the
+directory in git when no model is deployed.
+
 Do **not** set `metadata.namespace` in the model YAML — it inherits the
 directory's namespace. Copy `TEMPLATE.yaml.example` into `workloads/models/inference/`,
 e.g. `workloads/models/inference/qwen3-3b.yaml`.
 
 A team does not deploy models itself. An operator deploys the model here and
-gives the team access to it with `./platformctl onboard-team <name> --models <model>`.
+gives the team access to it with `./platformctl onboard-team <name> --models <model> --deploy`.
 
 ## Model names
 
 A model is called by its name on the `/v1` API, so a name belongs to one
-resource: the `VLLMEndpoint`, `LLMDEndpoint` or `LLMDDisaggEndpoint` of that name,
-or the `BedrockModel` whose `spec.modelName` (or name) it is. A second resource
+resource: the `VLLMEndpoint`, `LLMDEndpoint`, `LLMDDisaggEndpoint` or
+`MultiNodeEndpoint` of that name, or the `BedrockModel` whose `spec.modelName`
+(or name) it is. A second resource
 that asks for a name already held is not registered and gets a Warning Event
 (`kubectl describe` it: reason `NameTaken`); the first one keeps answering.
 Rename or remove one of the two.
@@ -68,7 +74,9 @@ a token). The platform serves models; it does not train them.
 - `--users N` is the number of requests running at the same time, not people
   signed in. If one instance would give them less than a usable speed (10 tok/s
   each, about reading speed), or if replicas of a smaller type cost less, it plans
-  a fleet of replicas. The speed it shows is at that load.
+  a fleet of replicas. The speed it shows is at that load. Without `--tier` the
+  fleet is a `VLLMEndpoint` with a fixed replica count; `--tier llm-d` autoscales
+  it and can scale it to zero.
 - `--target-tok-s X` sets the speed per user instead of the 10 tok/s floor.
   `--target-tok-s 0` removes the floor.
 - `--workload chat|rag|code|summarization|batch` fills in what you did not pass:
@@ -105,7 +113,7 @@ never makes a recommendation more expensive. `new-model` prints what to expect,
 for example for Ergo on 8x H200:
 
 ```text
-context: about 706,043 of the model's 1,048,576 tokens (what the KV cache holds; vLLM fits maxModelLen to it at start ...)
+│    Context  up to ~678,400 tokens per request
 ```
 
 The estimate counts every layer as full attention, so a model with sliding-window
@@ -131,23 +139,27 @@ reasoning parsers, extra flags, and the layout per GPU type (`tensorParallelSize
 `dataParallelSize`, with the flags and environment that GPU type needs, such as
 the MoE kernel).
 
-Recipes come from two places:
-
-- **recipes.vllm.ai**, for any model. `new-model` reads the model's recipe there
-  (`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs. It applies the
-  parsers, base flags and environment, the single-node layouts for GPUs that EC2
-  offers, and the flags per GPU generation. It uses the recipe's image only when the
-  platform's vLLM release cannot load the model; a model the platform's image
-  serves stays on it. It leaves out speculative decoding (a draft model the sizing
-  does not count), opt-in features, and the flags the platform sets itself, and says
-  so. The site is external data, so every value is checked first: image
-  reference, parser, flag and variable names. A recipe that fails a check is not
-  used. A model without a recipe there, or a site that cannot be reached, is sized
-  and served as before.
-- **The platform's built-in recipes** (`ops/lib/recommend_instance/recipes.py`), for
-  the models proven live on the platform. They take precedence, because they also
-  carry what was learned on the platform's nodes (Ergo's Marlin experts on L4, for
-  example).
+Recipes come from **recipes.vllm.ai**, for every model. There are no built-in
+recipes: Ergo's is the site's too. `new-model` reads the model's recipe there
+(`https://recipes.vllm.ai/<org>/<model>.json`) each time it runs, and the
+command the site resolves for each EC2 GPU type it renders the model on
+(`/<org>/<model>/hw/<gpu>.json`, or the GPU's default preset when it has one). It applies the parsers, base flags and
+environment, the flags per GPU generation, and on a GPU type the site renders,
+that command's layout (TP x DP, expert parallelism) with its flags and
+environment. An engine smaller than the node is repeated with data parallelism
+to fill it (the site's TP2 for a 70B model on H100 becomes TP2 x DP4 on an
+8-GPU p5.48xlarge), when it fits the GPU memory. The pick stays the cheapest type
+that fits: on a GPU type the recipe does not render, the recommender's own
+layout is used and the output says which types the recipe documents (the table
+marks them `recipe layout`). Only a model that needs the recipe's own image is
+kept on the recipe's GPU types. It uses the recipe's image only when the
+platform's vLLM release cannot load the model; a model the platform's image
+serves stays on it. Speculative decoding is used only where it pays, opt-in
+features are left out, and so are the flags the platform sets itself and the
+environment of other accelerators (Ascend, ROCm). The site is external data, so
+every value is checked first: image reference, parser, flag and variable names.
+A recipe that fails a check is not used. A model without a recipe there, or a
+site that cannot be reached, is sized and served as before.
 
 A model's own image is usually built for a newer CUDA than the GPU nodes' NVIDIA
 driver. `new-model` therefore puts the image's CUDA forward-compatibility libraries
@@ -264,8 +276,19 @@ it with `--nodes N`:
 
 The group runs as a LeaderWorkerSet (the `lws` platform app) on EFA-capable
 types (the `efa-device-plugin` app). Every node of a group is the same type, so
-the manifest pins `instanceType`. A model whose recipe documents no multi-node
-layout gets a warning: tensor x pipeline parallel across nodes is untested for it.
+the manifest pins `instanceType`.
+
+When the model's recipe on recipes.vllm.ai renders a multi-node layout,
+`new-model` follows it. `multi_node_tp_pp` is the layout above.
+`multi_node_tp` and `multi_node_tep` put tensor parallelism across every GPU of
+the group (for example TP16 on two 8-GPU nodes). They are followed only on
+p5, p5e, p5en, p6-b200 and p6-b300, whose EFA carries an all-reduce on every
+layer, and only when the attention heads split over all the group's GPUs.
+Without `--instance-type`, the cheapest group that runs the recipe's layout is
+picked, even when a group on another GPU type costs less. That group is shown
+as a Tip with its command. A group that does not run the recipe's layout, or a
+model whose recipe documents none, gets a warning: the layout is untested for
+that model. `multi_node_dep` (data parallel across nodes) is not supported.
 
 ## Tool / function calling
 

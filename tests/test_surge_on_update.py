@@ -26,14 +26,19 @@ import pytest
 KRO = Path(__file__).resolve().parents[1] / "platform/config/kro"
 STRATEGY = ('${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollingUpdate": '
             '{"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}')
+# A VLLMEndpoint can share a GPU (shared: true), and a shared model is always
+# Recreate (tests/test_shared_gpu_memory.py).
+STRATEGY_VLLM = ('${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"}) : (schema.spec.shared ? '
+                 'dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}) : '
+                 'dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}))}')
 
 
-@pytest.mark.parametrize("rgd", ["vllm-endpoint", "llmd-endpoint"])
-def test_the_strategy(rgd):
+@pytest.mark.parametrize("rgd, strategy", [("vllm-endpoint", STRATEGY_VLLM), ("llmd-endpoint", STRATEGY)])
+def test_the_strategy(rgd, strategy):
     doc = yaml.safe_load((KRO / f"{rgd}.yaml").read_text(encoding="utf-8"))
     assert doc["spec"]["schema"]["spec"]["surgeOnUpdate"].startswith("boolean | default=true")
     deploy = next(r for r in doc["spec"]["resources"] if r["id"] == "vllmdeployment")["template"]["spec"]
-    assert deploy["strategy"] == STRATEGY
+    assert deploy["strategy"] == strategy
 
 
 def test_a_whole_node_model_is_updated_without_surge(new_model):  # noqa: F811

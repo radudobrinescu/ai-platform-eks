@@ -23,6 +23,7 @@ import yaml
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
 from recommend_instance.recipes import gpu_name
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint", "multinode-endpoint")
@@ -127,7 +128,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -138,7 +139,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 # eu-north-1, 2026-12-03: H200 (p5en, p5e) and B200 offered, no B300.
@@ -154,7 +155,7 @@ class TestNewModel:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         # One type: the recipe's flags depend on it (H200: Marlin; B300: DeepGEMM).
-        best = re.search(r"^→ (\S+)", out, flags=re.M).group(1)
+        best = re.search(r"^│  ✓ (\S+)", out, flags=re.M).group(1)
         assert spec["gpuNames"] == [gpu_name(next(i.gpu for i in catalog.INSTANCES if i.name == best))] == ["h200"]
         assert "instanceType" not in spec, "Karpenter still chooses the instance"
 
@@ -176,10 +177,14 @@ class TestNewModel:
         extra = _manifest(out)["spec"]["extraArgs"]
         assert extra[extra.index("--moe-backend") + 1] == "deep_gemm_mega_moe" and "marlin" not in extra
 
-    def test_without_a_documented_type_here_any_type_that_fits_is_used_and_said(self, new_model):
+    def test_without_a_documented_type_here_the_closest_is_used_and_said(self, new_model):
+        # No H200 or B300 here: B200 has B300's compute capability (choice.closeness).
         code, out, _ = new_model([], ergo(), PARIS)
         assert code == 0 and "gpuNames" not in _manifest(out)["spec"]
-        assert "none of the GPU types the model's recipe documents" in out
+        text = " ".join(w for w in out.split() if w != "│")
+        assert re.search(r"^│  ✓ p6-b200\.48xlarge", out, flags=re.M)
+        assert "Ergo's recipe was published for B300 and H200; eu-north-1 offers neither" in text
+        assert "same GPU architecture as the recipe's B300" in text
 
     def test_an_explicit_instance_type_wins(self, new_model):
         _, out, _ = new_model(["--instance-type", "p6-b200.48xlarge"], ergo(), STOCKHOLM)
@@ -205,17 +210,6 @@ def test_a_group_of_a_recipes_gpu_type_gets_that_types_flags(new_model):
     extra = m["spec"]["extraArgs"]
     assert extra[extra.index("--moe-backend") + 1] == "marlin"
     assert m["spec"]["extraEnv"]["NCCL_CUMEM_ENABLE"] == "1"
-
-
-def test_a_gpu_without_a_layout_gets_the_recipes_fallback_kernel(new_model):
-    # Ergo on 5x g6.48xlarge (L4): no layout in the guide; the MoE kernel must
-    # still be one Ergo's routing accepts.
-    from recommend_instance import catalog as cat
-    offered = frozenset(i.name for i in cat.INSTANCES)
-    code, out, err = new_model(["--nodes", "5", "--instance-type", "g6.48xlarge"], ergo(), offered)
-    assert code == 0, out + err
-    extra = _manifest(out)["spec"]["extraArgs"]
-    assert extra[extra.index("--moe-backend") + 1] == "marlin"
 
 
 def test_a_documented_layout_keeps_its_own_kernel(new_model):

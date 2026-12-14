@@ -40,7 +40,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))

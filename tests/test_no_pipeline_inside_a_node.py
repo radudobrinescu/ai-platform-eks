@@ -8,7 +8,10 @@ MoE the step model preferred it, because it avoids tensor parallelism's
 all-reduce. Pipeline parallelism is for spanning nodes, or for a model whose
 attention heads do not divide for tensor parallelism (vLLM's guidance); inside
 a node it spreads the weights over the same GPUs as tensor parallelism, so
-memory is never the reason. An explicit --tp keeps the layout it asks for.
+memory is never the reason. Where the heads do not divide, the node runs
+copies of the model (data parallel) when one fits the GPUs tensor
+parallelism can use, and stages only when none does (test_five_model_review).
+An explicit --tp keeps the layout it asks for.
 """
 from __future__ import annotations
 
@@ -24,16 +27,17 @@ INSTANCE = {i.name: i for i in catalog.INSTANCES}
 
 
 def test_no_pipeline_stages_when_tensor_parallel_fits():
-    assert all(pp == 1 for _, pp in _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 16, None))
+    assert all(pp == 1 and dp == 1 for _, pp, dp in _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 16, None))
 
 
-def test_pipeline_stages_when_the_heads_do_not_divide():
-    # 6 heads: TP2 is the most, so 8 GPUs need stages
-    assert any(pp > 1 for _, pp in _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 6, None))
+def test_stages_or_copies_when_the_heads_do_not_divide():
+    # 6 heads: TP2 is the most, so 8 GPUs need stages or copies (find_options picks by fit)
+    configs = _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 6, None)
+    assert {(2, 4, 1), (2, 1, 4)} <= set(configs)
 
 
 def test_an_explicit_tp_is_honoured():
-    assert (1, 8) in _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 16, 1)
+    assert _valid_parallelism_configs(INSTANCE["p6-b200.48xlarge"], 16, 1) == [(1, 8, 1)]
 
 
 def test_qwen4_on_a_b200_node_is_not_pipelined(new_model):  # noqa: F811

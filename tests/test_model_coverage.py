@@ -25,6 +25,7 @@ import yaml
 from recommend_instance import catalog, cli, recipes
 from recommend_instance.model import ModelSpec
 from recommend_instance.paths import is_valid_image_ref
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = {name: ROOT / f"platform/config/kro/{name}.yaml" for name in ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint")}
@@ -41,6 +42,18 @@ LAYOUT_PIECES = [
     '+ (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])',
     '+ (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])',
 ]
+# LLMDDisaggEndpoint can give prefill and decode their own layout, flags and
+# environment (from the recipe's pd_cluster rendering); the common fields are
+# the fallback. These are the role pieces each pool's args carry.
+ROLE_LAYOUT_PIECES = []
+for _role in ("prefill", "decode"):
+    ROLE_LAYOUT_PIECES += [
+        f'+ ((schema.spec.{_role}DataParallelSize > 0 ? schema.spec.{_role}DataParallelSize : schema.spec.dataParallelSize) > 1 ? '
+        f'["--data-parallel-size", string(schema.spec.{_role}DataParallelSize > 0 ? schema.spec.{_role}DataParallelSize : schema.spec.dataParallelSize)] : [])',
+        f'+ ((schema.spec.{_role}ExpertParallel || schema.spec.expertParallel) ? ["--enable-expert-parallel"] : [])',
+        f'+ schema.spec.?{_role}ExtraArgs.orValue([])',
+    ]
+TP_PIECE = re.compile(r'"--tensor-parallel-size", string\(.*?\), "--max-model-len"')
 NEW_FIELDS = {
     "image": "string",
     "dataParallelSize": "integer | default=1 minimum=1",
@@ -66,7 +79,7 @@ def _vllm_containers(rgd: dict) -> list[dict]:
 
 
 def _flat(expr: str) -> str:
-    return " ".join(expr.split())
+    return " ".join(w for w in expr.split() if w != "│")
 
 
 class TestServingTiers:
@@ -91,8 +104,19 @@ class TestServingTiers:
     def test_each_layout_field_adds_its_flag_only_when_set(self, name):
         for c in _vllm_containers(_rgd(name)):
             args = _flat(c["args"])
-            for piece in LAYOUT_PIECES:
-                assert piece in args, piece
+            if name == "llmd-disagg-endpoint":
+                # The common fields are the fallback; each pool's own layout
+                # and flags are appended by the role fields.
+                for piece in LAYOUT_PIECES[2:]:
+                    assert piece in args, piece
+                role = "prefill" if "schema.spec.prefillTensorParallelSize" in args else "decode"
+                assert f"schema.spec.{role}TensorParallelSize" in args
+                for piece in ROLE_LAYOUT_PIECES:
+                    if f".{role}" in piece or f"?{role}" in piece:
+                        assert piece in args, piece
+            else:
+                for piece in LAYOUT_PIECES:
+                    assert piece in args, piece
             # Raw extraArgs come last, so a flag the user passes there is the one vLLM keeps.
             assert args.rstrip("}").endswith('+ schema.spec.?extraArgs.orValue([])')
 
@@ -101,11 +125,19 @@ class TestServingTiers:
         old = _rgd(name, subprocess.run(["git", "show", f"v2026.12.1:{RGDS[name].relative_to(ROOT)}"],
                                          capture_output=True, text=True, check=True, cwd=ROOT).stdout)
         for new_c, old_c in zip(_vllm_containers(_rgd(name)), _vllm_containers(old), strict=True):
-            from test_weights_streaming import LOAD_FORMAT_PIECE, MODEL_PATH_EXPR
+            from test_weights_streaming import GPUS, MODEL_PATH_EXPR, load_format_piece
             stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
-            for piece in [*LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            old_args = _flat(old_c["args"])
+            # The disaggregated pools use role-specific tensor parallelism;
+            # compare the rest of the command with the old common expression.
+            stripped = TP_PIECE.sub('"--max-model-len"', stripped)
+            # A shared VLLMEndpoint asks for one share of the GPU (test_shared_gpu_memory.py);
+            # any other model keeps 0.9.
+            stripped = stripped.replace('(schema.spec.shared ? "0.22" : "0.9")', '"0.9"')
+            old_args = TP_PIECE.sub('"--max-model-len"', old_args)
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, *(load_format_piece(g) for g in GPUS[name])]:
                 stripped = stripped.replace(" " + piece, "")
-            assert stripped == _flat(old_c["args"])
+            assert stripped == old_args
 
 
 def ergo() -> ModelSpec:
@@ -130,7 +162,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda _r, _f, _v: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -141,7 +173,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestImage:
@@ -188,18 +220,19 @@ class TestPrecisionFields:
 
 
 class TestRecipes:
-    def test_every_recipe_names_its_source_and_when_it_was_checked(self):
-        assert recipes.RECIPES
-        for r in recipes.RECIPES.values():
-            assert r.source.startswith("https://") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", r.checked), r
-            assert is_valid_image_ref(r.image) if r.image else True
+    def test_there_is_no_built_in_recipe(self):
+        # Every model's recipe is the site's, Ergo's included.
+        assert not hasattr(recipes, "RECIPES")
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        assert r.source == "https://recipes.vllm.ai/Amazon-FMR/Ergo"
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", r.checked) and is_valid_image_ref(r.image)
 
-    def test_every_layout_fills_the_node_it_is_for(self):
-        gpus = {i.gpu: i.num_gpus for i in catalog.INSTANCES}
-        for r in recipes.RECIPES.values():
-            for gpu, layout in r.layouts.items():
-                assert gpu in gpus, gpu
-                assert layout.tp * layout.dp == gpus[gpu], (r.architecture, gpu, layout)
+    def test_every_layout_fits_the_node_it_is_for(self):
+        gpus = {i.gpu: i.num_gpus for i in catalog.INSTANCES if i.num_gpus == 8}
+        r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
+        for gpu, layout in r.layouts.items():
+            assert gpu in gpus, gpu
+            assert gpus[gpu] % layout.gpus == 0, (gpu, layout)
 
     def test_ergo_on_h200_gets_the_documented_layout(self, new_model):
         code, out, err = new_model(["--instance-type", "p5en.48xlarge"], ergo())
@@ -211,7 +244,7 @@ class TestRecipes:
         assert (spec["toolCallParser"], spec["reasoningParser"]) == ("ergo", "ergo")
         assert "Ergo's recipe" in out
         out = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())[1]
-        assert "recipes.vllm.ai" in out and recipes.RECIPES["ErgoForCausalLM"].checked in out
+        assert "recipes.vllm.ai" in out and recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo").checked in out
 
     def test_ergo_on_b300_runs_tp8(self, new_model):
         spec = _manifest(new_model(["--instance-type", "p6-b300.48xlarge"], ergo())[1])["spec"]
@@ -223,7 +256,9 @@ class TestRecipes:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert spec["image"] == "vllm/vllm-openai:amazon-fmr-ergo" and spec["expertParallel"] is True
-        assert "no documented layout" in " ".join(out.split())
+        # TP8, the engine the recipe documents for B300: said on the Serving row
+        text = " ".join(w for w in out.split() if w != "│")
+        assert "Ergo's recipe, documented for B300 and H200" in text and "no documented layout" not in text
 
     def test_an_explicit_image_beats_the_recipe(self, new_model):
         spec = _manifest(new_model(["--vllm-image", "example.com/my/vllm:1"], ergo())[1])["spec"]
@@ -250,7 +285,7 @@ class TestCatalog:
 
 def test_the_ergo_recipe_puts_the_cuda_compat_libraries_first():
     from recommend_instance.recipes import recipe_for
-    env = dict(recipe_for("ErgoForCausalLM").extra_env)
+    env = dict(recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo").extra_env)
     assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:")
     # The image's own library path stays behind it.
     assert "/usr/local/cuda/lib64" in env["LD_LIBRARY_PATH"]

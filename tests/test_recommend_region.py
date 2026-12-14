@@ -14,10 +14,10 @@ import json
 import time
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli, pricing
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 # EC2, 2026-12-03: what eu-central-1 offers of the large GPU types.
@@ -49,7 +49,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -60,7 +60,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestRecommendations:
@@ -75,9 +75,12 @@ class TestRecommendations:
         m = _manifest(out)
         assert m["kind"] == "MultiNodeEndpoint" and m["spec"]["instanceType"] in FRANKFURT
 
-    def test_a_group_for_a_model_whose_recipe_documents_no_group_is_flagged(self, new_model):
+    def test_a_group_for_a_model_whose_recipe_documents_no_group_it_runs_is_flagged(self, new_model):
+        # Ergo's recipe documents multi_node_dep only (data parallel across
+        # nodes), which MultiNodeEndpoint does not run.
         _, out, _ = new_model([], ergo(), FRANKFURT)
-        assert "documents no multi-node layout" in out
+        text = " ".join(w for w in out.split() if w != "│")
+        assert "documents only multi_node_dep" in text and "tested" not in text
 
     def test_without_the_list_nothing_is_left_out(self, new_model):
         _, out, _ = new_model([], ergo(), None)

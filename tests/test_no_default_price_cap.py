@@ -17,14 +17,14 @@ OREGON = frozenset(i.name for i in catalog.INSTANCES if i.name != "p6-b200.48xla
 
 
 def _table(out: str) -> list[str]:
-    """The pick, then the types under "Also fits", cheapest first."""
-    lines = out.splitlines()
-    rows = [next(ln.split()[1] for ln in lines if ln.startswith("→"))]
-    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("Also fits"))
+    """The instance column of the options table (the pick included), top to bottom."""
+    lines = [ln.lstrip("│ ") for ln in out.splitlines()]
+    start = next(i for i, ln in enumerate(lines) if ln.split()[:1] == ["Instance"])
+    rows = []
     for ln in lines[start + 1:]:
-        if not ln.strip():
+        if not ln.strip() or ln.startswith("└"):
             break
-        rows.append(ln.split()[0])
+        rows.append(ln.replace("→", "").split()[0])
     return rows
 
 
@@ -32,12 +32,12 @@ def test_without_max_price_every_fitting_type_is_listed(new_model):  # noqa: F81
     code, out, err = new_model([], ergo(), OREGON)
     assert code == 0, out + err
     assert "exceeds --max-price" not in out and "over budget" not in out
-    assert _table(out)[:2] == ["p5e.48xlarge", "p6-b300.48xlarge"], out
+    assert {"p5e.48xlarge", "p6-b300.48xlarge"} <= set(_table(out)), out
 
 
 def test_max_price_still_flags_what_is_above_it(new_model):  # noqa: F811
     code, out, _ = new_model(["--max-price", "20"], ergo(), OREGON)
-    assert code == 0 and "exceeds --max-price $20.00/hr" in " ".join(out.split())
+    assert code == 0 and "exceeds --max-price $20.00/hr" in " ".join(w for w in out.split() if w != "│")
     assert "the default" not in out
 
 

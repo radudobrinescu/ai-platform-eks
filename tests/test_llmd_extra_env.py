@@ -27,6 +27,7 @@ import yaml
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
 from recommend_instance.render import cold_start_seconds, scale_to_zero_after
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -65,9 +66,27 @@ class TestServingKinds:
             env_from = vllm_container(resource(doc, rid))["envFrom"]
             # dyn(): kro type-checks a map literal against EnvFromSource (its bool
             # field fails a map of strings); proven live, kro renders no envFrom
-            # without extraEnv (2026-12-05).
-            assert env_from == ('${dyn(schema.spec.?extraEnv.orValue({}).size() > 0 ? '
-                                '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])}')
+            # without extraEnv (2026-12-05). The disaggregated pools also read
+            # their role's ConfigMap, after the common one.
+            common = ('(schema.spec.?extraEnv.orValue({}).size() > 0 ? '
+                      '[{"configMapRef": {"name": schema.metadata.name + "-llmd-env"}}] : [])')
+            if name == "llmd-disagg-endpoint":
+                role = "prefill" if rid.startswith("prefill") else "decode"
+                role_env = (f'(schema.spec.?{role}ExtraEnv.orValue({{}}).size() > 0 ? '
+                            f'[{{"configMapRef": {{"name": schema.metadata.name + "-{role}-env"}}}}] : [])')
+                assert env_from == "${dyn(" + common + " + " + role_env + ")}"
+            else:
+                assert env_from == "${dyn(" + common[1:-1] + ")}"
+
+
+class TestDisaggregatedRoleEnvironment:
+    def test_each_role_has_its_configmap(self):
+        doc = rgd("llmd-disagg-endpoint")
+        for rid, field, suffix in (("llmprefillenv", "prefillExtraEnv", "prefill-env"),
+                                   ("llmdecodeenv", "decodeExtraEnv", "decode-env")):
+            cm = resource(doc, rid)["template"]
+            assert cm["metadata"]["name"] == "${schema.metadata.name}-" + suffix
+            assert cm["data"] == "${schema.spec.?" + field + ".orValue({})}"
 
 
 def qwen4() -> ModelSpec:
@@ -96,7 +115,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "eu-north-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -107,7 +126,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestNewModel:
@@ -125,7 +144,7 @@ class TestNewModel:
         assert code == 0, out + err
         spec = _manifest(out)["spec"]
         assert 600 <= spec["coldStartTimeoutSeconds"] <= 900
-        assert "cold start" in " ".join(out.split()).lower()
+        assert "cold start" in " ".join(w for w in out.split() if w != "│").lower()
 
     def test_a_model_that_loads_fast_idles_about_ten_minutes(self):
         # node + image + engine alone are ~8.5 min; with the margin, 11 min

@@ -13,13 +13,12 @@ import textwrap
 from .catalog import CATALOG_PRICING_REGION, TIME_SLICE_REPLICAS, dedicated_nodepool, nodepool_refusal, region_offers
 from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
-from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines
-from .decision import print_decision
+from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines, with_platform_env
+from .decision import decision_lines
 from . import cpu, speculative
 from .context import AUTO_MAX_MODEL_LEN
-from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, flag_names, gpu_name, recipe_env,
-                      recipe_extra_args,
-                      recipe_for)
+from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, Disaggregated, Layout, flag_names,
+                      gpu_name, layout_extra_args, recipe_env, recipe_extra_args, recipe_for)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -63,41 +62,21 @@ def _mode_line(args: argparse.Namespace) -> str:
     return "cheapest fit (1 user)"
 
 
-def _next_steps_lines(
+def _next_steps_tips(
     args:    argparse.Namespace,
     best:    "Option | None",
     scaling: "list[ScalingRecommendation] | None",
 ) -> list[str]:
-    """Suggest next-step CLI flags the user might want to try.
-
-    Returns a list of suggestion strings (one per useful next step).
-    Suggestions are tailored to what the user *didn't* set, not generic.
-    """
-    suggestions: list[str] = []
-
-    # Default mode: tell user how to add users/SLO
-    if args.users <= 1:
-        suggestions.append(
-            "Production sizing:    --users N --target-tok-s X"
-        )
-
-    # No workload set → suggest one
+    """Tips for what the command did not set: how to size for a load, the
+    workload presets, sharing a GPU."""
+    from .render_summary import sizing_tip
+    tips = [sizing_tip(args)]
     if not args.workload:
-        suggestions.append(
-            "Workload presets:  --workload chat | rag | code | summarization | batch"
-        )
-
-    # If shared-eligible single-GPU model → mention shared mode
-    if best is not None and best.shared_eligible and best.total_gpus == 1 \
-            and not (scaling and len(scaling) > 0):
-        suggestions.append(
-            f"Reduce $/model by {TIME_SLICE_REPLICAS}×:  add 'shared: true' "
-            f"(time-slice up to {TIME_SLICE_REPLICAS} models per GPU)"
-        )
-
-    suggestions.append("Full options:  --help | --verbose")
-
-    return suggestions[:4]
+        tips.append("workload presets size for a typical load: --workload chat | rag | code | summarization | batch")
+    if best is not None and best.shared_eligible and best.total_gpus == 1 and not scaling:
+        tips.append(f"up to {TIME_SLICE_REPLICAS} models can share one GPU: add 'shared: true' to the manifest "
+                    f"({TIME_SLICE_REPLICAS}× less per model)")
+    return [t for t in tips if t]
 
 
 def _explain_recommendation(
@@ -122,17 +101,27 @@ def _explain_recommendation(
                     f"(+{100 * (nxt.fleet_cost_usd_h / fleet.fleet_cost_usd_h - 1):.0f}%).")
         return why[0].upper() + why[1:]
     users = max(1, args.users)
-    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step or best.moe)
+    speed = per_user_tok_s(best.single_stream_tok_s, users, best.step)
     floor = getattr(args, "speed_floor", 0.0) or 0.0
     why = ("The cheapest type that holds the model" + (" at a usable speed." if floor else "."))
-    if floor and best is not all_opts[0]:
+    chosen = getattr(args, "choice", None)
+    if chosen and chosen[2] and chosen[1] is not None and chosen[1].closeness is not None:
+        # The recipe ties the model to its GPUs (choice.pins_hardware).
+        from . import choice
+        recipe = recipe_for(model.architecture or "", model.model_id)
+        names = choice._and(g.split()[0] for g in choice.recipe_gpus(recipe))
+        why = (f"The cheapest of the GPUs the model's recipe was published for ({names}) that holds it at a "
+               f"usable speed." if chosen[1].closeness == choice.RECIPE_GPU else
+               f"None of the GPUs the model's recipe was published for ({names}) is available here: the closest "
+               f"that holds it at a usable speed.")
+    elif floor and best is not all_opts[0]:
         cheap = all_opts[0]
         why = (f"The cheapest type that gives a usable speed: {cheap.instance.name} costs less but gives "
-               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step or cheap.moe):.0f} tok/s.")
+               f"~{per_user_tok_s(cheap.single_stream_tok_s, users, cheap.step):.0f} tok/s.")
     faster = next((o for o in all_opts if o.price_usd_h > best.price_usd_h
-                   and per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe) >= 1.5 * speed), None)
+                   and per_user_tok_s(o.single_stream_tok_s, users, o.step) >= 1.5 * speed), None)
     if faster and faster.price_usd_h <= 2 * best.price_usd_h:
-        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step or faster.moe)
+        f_speed = per_user_tok_s(faster.single_stream_tok_s, users, faster.step)
         why += (f" Faster: {faster.instance.name}, ~{f_speed:.0f} tok/s for "
                 f"${faster.price_usd_h - best.price_usd_h:,.2f}/hr more "
                 f"(+{100 * (faster.price_usd_h / best.price_usd_h - 1):.0f}%).")
@@ -297,6 +286,11 @@ def _int4_savings_hint(
 HF_TOKEN_PLACEHOLDER = "<your-hf-token>"
 
 
+# Flags that change only what is printed, not what is deployed: the command
+# printed to deploy (or to try a tip) leaves them out.
+DISPLAY_FLAGS = frozenset({"--show-manifest", "--verbose"})
+
+
 def _deploy_command(args: argparse.Namespace, model_id: str) -> str:
     """The arguments of the command that deploys what this preview shows: the
     ones the preview was run with, so no option can be lost on the way. A
@@ -313,7 +307,7 @@ def _deploy_command(args: argparse.Namespace, model_id: str) -> str:
             skip_value = True
         elif word.startswith("--hf-token="):
             shown.append(f"--hf-token={HF_TOKEN_PLACEHOLDER}")
-        else:
+        elif word not in DISPLAY_FLAGS:
             shown.append(word)
     return shlex.join(shown)
 
@@ -333,144 +327,151 @@ def print_human(
         print_summary(model, vram, opts, best, args, price_src, scaling, prices)
         return
     C      = _palette(_should_use_colour(args))
-
-    # -------- 1. Recommendation banner ----------------------------------- #
     if best is None:
         print(f"\n  {C.RED}✗ No catalog instance fits {model.model_id} as configured.{C.RESET}")
         _diagnose_no_fit(model, args, prices, C)
         return
-
+    from . import summary_parts as sp
+    from .render_summary import load_words, pick_line, short_cost, short_speed, tier_tips
     fleet_best = scaling[0] if scaling else None
     is_fleet_mode = args.target_users is not None and fleet_best is not None
+    fleet = scaling if is_fleet_mode else None
     banner_opt = fleet_best.option if is_fleet_mode else best
-    print_decision(model, vram, best, args, scaling, C, warnings=_decision_warnings(best, banner_opt, args))
+    tier = pick_tier(args, best, scaling)
+    kind = resolve_kind(tier, args, scaling)
+    name, yaml_path, yaml_body, _msg = build_endpoint_yaml(kind, model, vram, best, args, scaling)
 
-    # -------- 1b. Why this recommendation? ------------------------------- #
+    out = ["", sp.headline_line(model, args.quant, C), ""]
+
+    # The decision: the pick, its rows and warnings, why, and the MoE note.
+    warned = _decision_warnings(best, banner_opt, args)
+    rec = decision_lines(model, vram, best, args, scaling, C, warnings=warned)
     rationale = None if getattr(args, "instance_type", None) else _explain_recommendation(best, opts, args, model, scaling)
+    notes = []
     if rationale:
-        print()
-        for i, line in enumerate(textwrap.wrap(rationale, width=94)):
-            print(f"  {C.BOLD}Why:{C.RESET} {line}" if i == 0 else f"       {line}")
-    if not is_fleet_mode:
-        hint = _int4_savings_hint(model, best, args, prices, C)
-        if hint:
-            for i, line in enumerate(textwrap.wrap(hint, width=90)):
-                print(f"  {C.BOLD}Cheaper:{C.RESET} {line}" if i == 0 else f"           {line}")
-    if getattr(args, "_preset_applied", None):
-        print(f"  {C.DIM}Workload preset '{args.workload}' applied: "
-              f"{', '.join(args._preset_applied)}{C.RESET}")
-
-    # -------- 2. MoE callout (if applicable) ----------------------------- #
+        notes.append(f"Why: {rationale}")
     if model.is_moe and model.num_experts:
         active = model.active_params or int(model.params * (model.active_experts or 0) / model.num_experts)
-        print(f"  {C.DIM}Mixture of experts ({model.num_experts} experts, {model.active_experts} per token): all "
-              f"{_fmt_params(model.params)} parameters sit in GPU memory, each token reads ~{_fmt_params(active)}."
-              f"{C.RESET}")
+        notes.append(f"Mixture of experts ({model.num_experts} experts, {model.active_experts} per token): all "
+                     f"{_fmt_params(model.params)} parameters sit in GPU memory, each token reads ~{_fmt_params(active)}.")
+    if getattr(args, "_preset_applied", None):
+        notes.append(f"Workload preset '{args.workload}' applied: {', '.join(args._preset_applied)}")
+    for text in notes:
+        rec += [f"  {C.DIM}{ln}{C.RESET}" for ln in textwrap.wrap(text, width=sp.WIDTH - sp.RAIL - 2)]
+    out += sp.section("Recommendation", load_words(args, fleet), rec, C)
 
-    # -------- 3. Model + request summary (compact) ----------------------- #
+    # The model and the memory it needs.
     gqa = f"GQA {model.num_kv_heads}KV/{model.num_heads}Q" \
           if model.num_kv_heads and model.num_kv_heads != model.num_heads else \
           f"MHA {model.num_heads} heads"
-    detail = f", {model.num_layers} layers, {gqa}" if args.verbose else ""
-    info = (f"{_fmt_params(model.params)} parameters{detail}; weights {args.quant}, KV cache {args.kv_quant}; "
-            f"prices: {_price_words(price_src)}")
-    lines = textwrap.wrap(f"{model.model_id} ({info})", width=92)
-    print(f"\n{C.BOLD}Model:{C.RESET} {C.DIM}{lines[0]}{C.RESET}")
-    for line in lines[1:]:
-        print(f"       {C.DIM}{line}{C.RESET}")
+    mem = [f"{C.DIM}GPU memory it needs, before it is split over the GPUs:{C.RESET}"]
+    total = vram.total_gb or 1e-9
+    for label, gb in (("weights", vram.weights_gb), ("kv-cache", vram.kv_cache_gb),
+                      ("activations", vram.activations_gb), ("overhead", vram.overhead_gb)):
+        mem.append(f"{label:<12}{_bar(gb, total, 24)}  {gb:>7.2f} GB  ({100.0 * gb / total:>4.1f}%)")
+    mem.append(f"{C.BOLD}{'total':<12}{_bar(total, total, 24)}  {total:>7.2f} GB{C.RESET}")
     if "⚠" in price_src:
-        print(f"  {C.YELLOW}⚠ Pricing fallback: catalog prices may not reflect "
-              f"{args.region}. Use --refresh-prices with valid AWS credentials "
-              f"for accurate pricing.{C.RESET}")
-    for w in model.warnings:
-        print(f"  {C.YELLOW}⚠{C.RESET} {w}")
+        mem.append(f"{C.YELLOW}⚠ Pricing fallback: catalog prices may not reflect {args.region}. Use "
+                   f"--refresh-prices with valid AWS credentials for accurate pricing.{C.RESET}")
+    mem += [f"{C.YELLOW}⚠{C.RESET} {w}" for w in model.warnings]
+    out += [""] + sp.section("Model", f"{_fmt_params(model.params)} parameters, {model.num_layers} layers, {gqa} · "
+                                      f"weights {args.quant} · KV cache {args.kv_quant}", mem, C)
 
-    # -------- 4. VRAM breakdown (verbose only) --------------------------- #
-    if args.verbose:
-        print(f"\n{C.BOLD}VRAM usage{C.RESET} (TP=1, per-GPU before sharding)")
-        total = vram.total_gb or 1e-9
-        rows  = [
-            ("weights",     vram.weights_gb),
-            ("kv-cache",    vram.kv_cache_gb),
-            ("activations", vram.activations_gb),
-            ("overhead",    vram.overhead_gb),
-        ]
-        for label, gb in rows:
-            pct = 100.0 * gb / total
-            print(f"  {label:<12}{_bar(gb, total, 24)}  "
-                  f"{gb:>6.2f} GB  ({pct:>4.1f}%)")
-        print(f"  {C.BOLD}{'total':<12}{_bar(total, total, 24)}  "
-              f"{total:>6.2f} GB{C.RESET}")
+    # The options, or the fleets that serve the users asked.
+    footnote = (f"{C.DIM}estimates ±{SPEED_UNCERTAINTY:.0%}: validate with `vllm bench serve` · "
+                f"monthly = hourly × 730 h · prices: {price_src}{C.RESET}")
+    from .render_summary import alternatives_table, options_note
+    table, common, rows = alternatives_table(args, C, shown=banner_opt, everything=True)
+    if table and is_fleet_mode:
+        target = (f"{args.target_tok_s:.0f} tok/s or more each" if args.target_tok_s > 0 else "a usable speed each")
+        note = f"{args.target_users:,} users, {target} · {100 - int(args.utilization * 100)}% headroom for bursts"
+        out += [""] + sp.section("Fleet options", note, table + [footnote], C)
+    elif table:
+        out += [""] + sp.section("Options", options_note(args, model, rows, common), table + [footnote], C)
+    else:
+        out += ["", footnote]
 
-    # -------- 5. Alternatives table -------------------------------------- #
-    # In fleet mode, skip the single-instance table (fleet alternatives
-    # are shown below and the single-instance table sends mixed signals).
-    if not is_fleet_mode:
-        rows = table_options(opts, best, args, verbose=args.verbose)
-        # A table only with an alternative: one row would repeat the
-        # recommendation (e.g. the region offers one fitting type).
-        if any(o is not best for o, _ in rows):
-            print(f"\n{C.BOLD}Alternatives{C.RESET} "
-                  f"{C.DIM}(--verbose for full table){C.RESET}\n")
-            header = (f"  {'INSTANCE':<15} {'GPU':<12} {'STRATEGY':<10} "
-                      f"{'VRAM':<12} {'TOK/S':>6}  {'$/HR':>7}  {'MONTHLY':>9}  NOTE")
-            print(f"{C.DIM}{header}{C.RESET}")
-            print(f"{C.DIM}  {'-'*15} {'-'*12} {'-'*10} "
-                  f"{'-'*12} {'-'*6}  {'-'*7}  {'-'*9}  {'-'*10}{C.RESET}")
-            for o, over in rows:
-                _print_table_row(o, C, over=over, users=args.users, region=args.region, chosen=o is best)
+    # How it is served: the tier, the recipe and what the manifest sets.
+    serving = _captured(_print_serving, model, vram, best, args, C, scaling)
+    out += [""] + sp.section("Serving", f"{kind} · {_tier_reason(kind, args)}", _wrapped(_dedent(serving, 2)), C)
 
-    # -------- 6. Fleet scaling (when auto-fleet is triggered) ------------ #
-    if scaling:
-        _print_scaling_section(scaling, args, C)
-        if prices is not None and scaling[0] is not None:
-            _print_cost_levers(args, model, scaling[0], prices, C)
+    # What to try: other tiers, a cheaper fleet or checkpoint, how to size for a load.
+    tips = tier_tips(model, banner_opt, args, kind)
+    if is_fleet_mode and prices is not None and fleet_best is not None:
+        tips += _cost_lever_tips(args, model, fleet_best, prices)
+    elif not is_fleet_mode:
+        hint = _int4_savings_hint(model, best, args, prices, C)
+        if hint:
+            tips.append(f"cheaper: {hint}")
+    tips += _next_steps_tips(args, best, scaling)
+    tips = [t for t in tips if t]
+    if tips:
+        out.append("")
+        for t in tips:
+            out += sp.tip(t, C)
 
-    # -------- 7. YAML artifact + next steps ------------------------------ #
-    _print_yaml_snippet(model, vram, best, args, C, scaling)
-
-    # -------- 7b. Next steps suggestions --------------------------------- #
-    suggestions = _next_steps_lines(args, best, scaling)
-    if suggestions:
-        print(f"\n{C.BOLD}Next steps:{C.RESET}")
-        for s in suggestions:
-            print(f"  • {s}")
-
-    # -------- 8. Footnotes (one line) ------------------------------------ #
-    print(f"\n{C.DIM}Throughput estimates ±{SPEED_UNCERTAINTY:.0%} — validate with `vllm bench serve`. "
-          f"Monthly = hourly × 730h. Prices: {price_src}{C.RESET}")
+    # The decision in one line, then the manifest (--verbose shows everything) and the command.
+    pick_name = pick_line(banner_opt, kind, args, fleet, price_src, _palette(False)).split(" · ")[0][2:]
+    out += ["", sp.summary_line([pick_name, short_cost(banner_opt, kind, args, fleet),
+                                 short_speed(banner_opt, vram, args, kind, fleet)], len(warned), C)]
+    placement = sp.placement_note(kind, banner_opt.instance.name, bool(getattr(args, "instance_type", None))
+                                  and kind == "VLLMEndpoint")
+    if not getattr(args, "deploy", False):
+        out += [""] + sp.manifest_block(yaml_path, yaml_body, C)
+        out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="",
+                                    placement=placement)
+        out.append(f"        {C.DIM}remove it later: ./platformctl new-model --undeploy {name}{C.RESET}")
+    elif placement:
+        out += [""] + [f"        {C.DIM}{ln}{C.RESET}" for ln in textwrap.wrap(placement, width=sp.WIDTH - 8)]
+    sp.print_lines(out)
 
 
-def table_options(opts: list[Option], best: Option, args: argparse.Namespace,
-                  verbose: bool) -> list[tuple[Option, bool]]:
-    """The options a table lists, as (option, over the price ceiling or with a
-    quant warning). One per GPU type and layout (the cheapest). Without
-    --verbose: at most four, and none that costs more than a cheaper one but
-    is no faster (only more memory headroom); over-ceiling ones only when a
-    --max-price is set, flagged."""
-    seen: set[tuple] = set()
-    deduped: list[Option] = []
-    for o in opts:
-        k = (o.instance.gpu, o.instance.num_gpus, o.tp_degree, o.dp_degree, o.pp_degree)
-        if k not in seen:
-            seen.add(k)
-            deduped.append(o)
-    within = [o for o in deduped if not o.over_price_ceiling and o.quant_warning is None]
-    over = [o for o in deduped if o.over_price_ceiling or o.quant_warning is not None]
-    if not verbose:
-        useful: list[Option] = []
-        fastest = 0.0
-        for o in within:
-            speed = per_user_tok_s(o.single_stream_tok_s, args.users, o.step or o.moe)
-            if speed > fastest or o is best:
-                useful.append(o)
-                fastest = max(fastest, speed)
-        within = useful
-    limit = args.limit if verbose else min(4, args.limit)
-    rows = [(o, False) for o in within[:limit]]
-    if verbose or not math.isinf(getattr(args, "max_price", math.inf)):
-        rows += [(o, True) for o in over[:max(0, limit - len(rows))]]
-    return rows
+def _captured(fn, *a, **k) -> list[str]:
+    """What `fn` prints, as lines (the colours are those of the palette passed in)."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*a, **k)
+    return buf.getvalue().splitlines()
+
+
+_LEAD = re.compile(r"^((?:\x1b\[[0-9;]*m)*)( *)")
+
+
+def _dedent(lines: list[str], n: int) -> list[str]:
+    """Take up to `n` leading spaces off each line, after any colour codes;
+    drop blank lines at the start."""
+    out = []
+    for ln in lines:
+        m = _LEAD.match(ln)
+        codes, spaces = m.group(1), m.group(2)
+        out.append(codes + spaces[n:] + ln[m.end():])
+    while out and not _ANSI_STRIP.sub("", out[0]).strip():
+        out.pop(0)
+    return out
+
+
+_ANSI_STRIP = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _wrapped(lines: list[str]) -> list[str]:
+    """Lines of one colour each, wrapped to fit a section, the continuation
+    two spaces further in."""
+    from .summary_parts import RAIL, WIDTH
+    out = []
+    for ln in lines:
+        m = _LEAD.match(ln)
+        codes, indent = m.group(1), m.group(2)
+        text = _ANSI_STRIP.sub("", ln[m.end():])
+        if len(indent) + len(text) <= WIDTH - RAIL:
+            out.append(ln)
+            continue
+        reset = "\x1b[0m" if codes else ""
+        parts = textwrap.wrap(text, width=WIDTH - RAIL - len(indent), break_on_hyphens=False,
+                              subsequent_indent="  ") or [""]
+        out += [f"{codes}{indent}{p}{reset}" for p in parts]
+    return out
 
 
 def _price_words(src: str) -> str:
@@ -498,37 +499,9 @@ def _decision_warnings(best: Option, banner_opt: Option, args: argparse.Namespac
         out.append(f"{banner_opt.instance.name} cannot be launched by this cluster (the gpu-inference NodePool "
                    f"requires {nodepool_refusal(banner_opt.instance, 'gpu-inference')}) and no type it allows "
                    f"fits: the pod would stay Pending.")
+    if getattr(args, "quota_note", ""):
+        out.append(args.quota_note)
     return out
-
-
-def _print_table_row(o: Option, C: type, over: bool, users: int = 1, region: str = "",
-                     chosen: bool = False) -> None:
-    strategy = o.parallelism_label or "1 GPU"
-    usage  = f"{o.per_gpu_need_gb:.0f}/{o.instance.vram_gb} GB"
-    tok_s  = (f"{per_user_tok_s(o.single_stream_tok_s, users, o.step or o.moe):.0f}"
-              if o.single_stream_tok_s > 0 else "?")
-    price  = f"${o.price_usd_h:.2f}"
-    month  = _fmt_monthly(o.price_usd_h)
-
-    # Only flag exceptional states — shared eligibility or issues.
-    note_parts: list[str] = []
-    if over:
-        note_parts.append(f"{C.YELLOW}over budget{C.RESET}")
-    if o.shared_eligible:
-        amort = o.amortised_price_usd_h
-        if amort is not None:
-            note_parts.append(f"shared ok ({C.DIM}${amort:.2f}/hr ea{C.RESET})")
-    if o.quant_warning:
-        note_parts.append(f"{C.YELLOW}⚠ quant{C.RESET}")
-    if not o.in_cluster:
-        note_parts.append(f"{C.DIM}out-of-cluster{C.RESET}")
-    if o.no_regional_price:
-        note_parts.append(f"{C.YELLOW}⚠ {_no_price_flag(region)}{C.RESET}")
-    note = " · ".join(note_parts) if note_parts else ""
-
-    lead = f"{C.GREEN}→{C.RESET} " if chosen else "  "
-    print(f"{lead}{o.instance.name:<15} {o.instance.gpu:<12} {strategy:<10} "
-          f"{usage:<12} {tok_s:>6}  {price:>7}  {month:>9}  {note}".rstrip())
 
 
 def _compute_alt_fleet_cost(
@@ -586,13 +559,12 @@ def _compute_alt_fleet_cost(
     return scaling_alt[0]
 
 
-def _print_cost_levers(
+def _cost_lever_tips(
     args:        argparse.Namespace,
     model:       ModelSpec,
     fleet_best:  "ScalingRecommendation",
     prices:      dict[str, float | None],
-    C:           type,
-) -> None:
+) -> list[str]:
     """Print 'what if?' alternatives showing how cost changes with knob tweaks.
 
     Only runs in fleet mode. Computes 2-3 alternative fleet configurations
@@ -656,71 +628,13 @@ def _print_cost_levers(
                            f"{alt.replicas}× {alt.option.instance.name}",
                            "for short Q&A workloads"))
 
-    if not levers:
-        return
-
-    print(f"\n{C.BOLD}Cost levers{C.RESET} {C.DIM}(impact on monthly fleet cost){C.RESET}")
+    tips = []
     for label, alt_cost, alt_instance, note in levers:
         delta = (alt_cost - base_cost) / base_cost * 100
         sign = "+" if delta > 0 else ""
-        alt_monthly = alt_cost * 730
         inst_note = f" on {alt_instance}" if alt_instance else ""
-        print(f"  {label:<22}  ${alt_monthly:>7,.0f}/mo "
-              f"{C.DIM}({sign}{delta:.0f}%{inst_note}){C.RESET}  "
-              f"{C.DIM}— {note}{C.RESET}")
-
-
-def _print_scaling_section(
-    scaling: list[ScalingRecommendation],
-    args:    argparse.Namespace,
-    C:       type,
-) -> None:
-    best_s = scaling[0] if scaling else None
-    if not best_s:
-        return
-
-    target = (f"at least {args.target_tok_s:.0f} tok/s each" if args.target_tok_s > 0
-              else "a usable speed each")
-    print(f"\n{C.BOLD}Fleet options{C.RESET} {C.DIM}for {args.target_users:,} users, {target} "
-          f"(replicas run at {int(args.utilization * 100)}% of their capacity, for bursts){C.RESET}")
-    strat = best_s.option.parallelism_label
-    strat_info = f", {strat}" if strat else ""
-    print(f"  {C.DIM}Selected: {best_s.replicas}× {best_s.option.instance.name} "
-          f"({best_s.option.instance.gpu}{strat_info}), "
-          f"{best_s.replicas * best_s.option.total_gpus} GPUs in all{C.RESET}")
-
-    seen: set[tuple] = set()
-    deduped_scaling: list[ScalingRecommendation] = []
-    for s in scaling:
-        k = (s.option.instance.gpu, s.option.instance.num_gpus, s.option.tp_degree, s.option.pp_degree)
-        if k not in seen:
-            seen.add(k)
-            deduped_scaling.append(s)
-    shown = deduped_scaling[: args.limit]
-    pools = {s.option.nodepool for s in shown}
-    pool_col = len(pools) > 1
-    print()
-    header = (f"  {'  INSTANCE':<17} {'GPU':<12} {'STRATEGY':<10} {'USERS/REPLICA':>13}  {'REPLICAS':>8}  "
-              f"{'TOK/S':>5}  {'$/HR':>8}  {'MONTHLY':>9}" + (f"  {'NODEPOOL':<14}" if pool_col else ""))
-    print(f"{C.DIM}{header.rstrip()}{C.RESET}")
-    for s in shown:
-        tone = C.GREEN if s is best_s else (C.YELLOW if s.slo_unmet else "")
-        reset = C.RESET if tone else ""
-        marker = "→ " if s is best_s else ("⚠ " if s.slo_unmet else "  ")
-        s_strat = s.option.parallelism_label or "1 GPU"
-        tok_s_str = f"{s.estimated_tok_s_per_user:.0f}" if s.estimated_tok_s_per_user > 0 else "?"
-        suffix = ""
-        if s.option.quant_warning:
-            suffix = f" {C.YELLOW}⚠ quant{C.RESET}"
-        if s.option.no_regional_price:
-            suffix += f" {C.YELLOW}⚠ {_no_price_flag(args.region)}{C.RESET}"
-        line = (f"  {tone}{marker}{s.option.instance.name:<15} {s.option.instance.gpu:<12} {s_strat:<10} "
-                f"{s.effective_capacity:>13}  {s.replicas:>8}  {tok_s_str:>5}  "
-                f"{'$' + format(s.fleet_cost_usd_h, ',.2f'):>8}  {_fmt_monthly(s.fleet_cost_usd_h):>9}"
-                + (f"  {s.option.nodepool:<14}" if pool_col else ""))
-        print(f"{line.rstrip()}{suffix}{reset}")
-    if any(s.slo_unmet for s in shown):
-        print(f"  {C.DIM}⚠ = does not reach the speed at any load{C.RESET}")
+        tips.append(f"cost lever {label}: ~${alt_cost * 730:,.0f}/mo ({sign}{delta:.0f}%{inst_note}), {note}")
+    return tips
 
 
 def model_name_from_id(model_id: str) -> str:
@@ -750,20 +664,17 @@ ROUTING_PROFILE_BY_WORKLOAD = {
 
 
 def pick_tier(args, best, scaling) -> str:
-    """Choose the serving CRD. Explicit --tier wins; otherwise a fleet (2+
-    replicas) goes to the llm-d scale tier for KV/prefix/load-aware routing, and
-    a single replica goes to plain vLLM. Pipeline parallelism forces vLLM (the
-    LLMDEndpoint RGD is single-node tensor-parallel only)."""
+    """The serving tier: the user's explicit choice, else the simple default.
+
+    auto is VLLMEndpoint for every model that fits one node (a fixed replica
+    count when --users asks for a fleet). llm-d is the scale-out/scale-to-zero
+    tier, and llm-d-disagg the recipe-backed prefill/decode tier; both are
+    chosen explicitly. Pipeline parallelism forces vLLM."""
     t = (getattr(args, "tier", "auto") or "auto")
     if t != "auto":
         return t
     if getattr(args, "min_replicas", None) is not None:
         return "llm-d"   # --min-replicas (scale to zero) exists on the llm-d tier only
-    # The layout that goes into the manifest: the fleet's when there is one.
-    chosen = scaling[0].option if scaling else best
-    pp = getattr(chosen, "pp_degree", 1) or 1
-    if scaling and scaling[0].replicas >= 2 and pp <= 1:
-        return "llm-d"
     return "vllm"
 
 
@@ -839,8 +750,8 @@ def disagg_maxima(args, scaling) -> tuple[int, int]:
 
 # Long prompts make prefill (compute-bound) contend with decode (bandwidth-bound)
 # on the same replicas, hurting TTFT. Prefill/decode disaggregation splits them
-# into separate pools. We recommend it above this typical-context threshold.
-DISAGG_CONTEXT_THRESHOLD = 8192
+# into separate pools. The operator asks for it with --tier llm-d-disagg; it is
+# not chosen automatically (the recipe must provide the two pools' settings).
 
 
 # Heterogeneous prefill/decode nodepools only pay off at scale: a large model
@@ -855,18 +766,10 @@ def disagg_context(args) -> int:
     return getattr(args, "avg_context", None) or (getattr(args, "seq", 0) // 4)
 
 
-def should_disaggregate(args) -> bool:
-    return disagg_context(args) >= DISAGG_CONTEXT_THRESHOLD
-
-
 def resolve_kind(tier: str, args, scaling) -> str:
-    """Map the chosen tier to a CRD kind. The llm-d tier auto-splits into
-    aggregated (LLMDEndpoint) vs disaggregated (LLMDDisaggEndpoint): a
-    long-context fleet benefits from prefill/decode disaggregation."""
-    if tier == "llm-d":
-        if getattr(args, "min_replicas", None) is not None:
-            return "LLMDEndpoint"   # minReplicas / scale to zero: aggregated tier only
-        return "LLMDDisaggEndpoint" if (scaling and should_disaggregate(args)) else "LLMDEndpoint"
+    """The CRD for the chosen tier. Tiers are explicit now: auto is vllm,
+    --tier llm-d is LLMDEndpoint (also for a long-context fleet), and
+    --tier llm-d-disagg is LLMDDisaggEndpoint."""
     return TIER_KIND[tier]
 
 
@@ -890,13 +793,25 @@ _ARCH_TOOL_PARSERS: list[tuple[str, str]] = [
 ]
 
 
-def tool_call_parser_for(architecture: str) -> str:
+# Tokens a parser cannot start without (vLLM v0.33.0): Llama3JsonToolParser
+# raises at startup when the tokenizer has no '<|python_tag|>', and many
+# Llama-architecture models (SmolLM2, TinyLlama, ...) use another tokenizer.
+# The other parsers above start without their tokens.
+_PARSER_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {"llama3_json": ("<|python_tag|>",)}
+
+
+def tool_call_parser_for(architecture: str, special_tokens: tuple[str, ...] | None = None) -> str:
     """Best-effort vLLM tool-call parser for a model architecture, or "" if none
     is known (deploy chat-only). Prefix match on the lowercased architecture,
-    most specific first."""
+    most specific first. With the tokenizer's special tokens known, a parser
+    whose required tokens are missing is not chosen (vLLM would not start);
+    unknown tokens (None) keep the parser."""
     a = (architecture or "").lower()
     for prefix, parser in _ARCH_TOOL_PARSERS:
         if a.startswith(prefix):
+            needs = _PARSER_REQUIRED_TOKENS.get(parser, ())
+            if special_tokens is not None and any(t not in special_tokens for t in needs):
+                return ""
             return parser
     return ""
 
@@ -1025,6 +940,92 @@ def _deployed_for(best, recipe, model, args, user_args: list[str]):
     return deployed_layout(best, recipe, getattr(args, "tp", None), user_args, args.kv_quant, kv_set)
 
 
+def _disaggregated_for(model, recipe, gpu: str) -> Disaggregated | None:
+    """The recipe's prefill/decode pools for `gpu`, when the site documents
+    them."""
+    from . import vllm_recipes
+    return vllm_recipes.disaggregated_for(recipe, getattr(model, "model_id", ""), gpu)
+
+
+def _disagg_role_layouts(disagg: Disaggregated | None, tp_pin: int | None,
+                         instance_gpus: int | None = None) -> dict[str, Layout]:
+    """The roles' layouts as the recipe states them. An explicit --tp wins
+    over both (the caller then uses the recommender's own layout). A role
+    wider than the node cannot be scheduled there."""
+    if disagg is None:
+        return {}
+    if tp_pin is not None and (disagg.prefill.tp != tp_pin or disagg.decode.tp != tp_pin):
+        return {}
+    if instance_gpus is not None and (disagg.prefill.gpus > instance_gpus
+                                      or disagg.decode.gpus > instance_gpus):
+        return {}
+    return {"prefill": disagg.prefill, "decode": disagg.decode}
+
+
+def require_disaggregated(model, recipe, best, args) -> tuple[Disaggregated, dict[str, Layout]]:
+    """The PD recipe and role layouts a disaggregated deployment needs.
+
+    Disaggregation is not a generic fallback: its two pools need the recipe's
+    own parallelism, flags and environment. Refuse to emit a manifest when
+    the site has no pd_cluster rendering for the chosen GPU, or when that
+    rendering cannot run on it."""
+    from . import vllm_recipes
+    inst = getattr(best, "instance", None)
+    if inst is None:
+        raise SystemExit("error: no GPU instance is selected for the disaggregated model")
+    disagg = _disaggregated_for(model, recipe, inst.gpu)
+    if disagg is None:
+        note = vllm_recipes.lookup_disaggregated_note(model.model_id, inst.gpu)
+        detail = f" ({note})" if note else ""
+        raise SystemExit(
+            f"error: {model.model_id} has no disaggregated recipe for {inst.gpu}{detail}; "
+            f"use --tier vllm or --tier llm-d")
+    roles = _disagg_role_layouts(disagg, getattr(args, "tp", None), inst.num_gpus)
+    if not roles:
+        raise SystemExit(
+            f"error: the disaggregated recipe for {model.model_id} cannot be used on "
+            f"{inst.name} with these flags; use --tier vllm or --tier llm-d")
+    return disagg, roles
+
+
+def _split_role_env(prefill: dict[str, str], decode: dict[str, str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """(common, prefill-only, decode-only), preserving the roles' order. A key
+    whose value differs between roles is not common: the role ConfigMaps are
+    applied after the common one."""
+    common_keys = {k for k in prefill.keys() & decode.keys() if prefill[k] == decode[k]}
+    common = {k: v for k, v in prefill.items() if k in common_keys}
+    p_only = {k: v for k, v in prefill.items() if k not in common_keys}
+    d_only = {k: v for k, v in decode.items() if k not in common_keys}
+    return common, p_only, d_only
+
+
+def _env_field_lines(field: str, env: dict[str, str], comment: str) -> list[str]:
+    if not env:
+        return []
+    return [f"  {field}:   # {comment}"] + [f"    {k}: {_yaml_scalar(v)}" for k, v in env.items()]
+
+
+def restrict_to_disaggregated(model, recipe, opts: list[Option],
+                              tp_pin: int | None = None) -> tuple[list[Option], str]:
+    """For a disaggregated deployment, keep the GPU types for which the
+    recipe actually has a pd_cluster rendering. Otherwise the recommender
+    could pick a cheaper type that silently falls back to the aggregated
+    recipe. If the recipe documents PD for no GPU type, leave every option
+    and let the caller warn."""
+    supported: list[Option] = []
+    if recipe is None:
+        return opts, ""
+    for o in opts:
+        disagg = _disaggregated_for(model, recipe, o.instance.gpu)
+        if _disagg_role_layouts(disagg, tp_pin, o.instance.num_gpus):
+            supported.append(o)
+    if not supported or len(supported) == len(opts):
+        return opts, ""
+    names = sorted({gpu_name(o.instance.gpu) for o in supported})
+    return supported, (f"the recipe's disaggregated rendering covers {', '.join(names)}; "
+                       f"the other GPU types are left out.")
+
+
 def build_endpoint_yaml(
     kind: str,
     model: ModelSpec, vram: VramEstimate, best: Option,
@@ -1105,12 +1106,30 @@ def build_endpoint_yaml(
     inst = getattr(best, "instance", None)
     deployed = _deployed_for(best, recipe, model, args, extra)
     layout = deployed.recipe_layout
+    # A disaggregated endpoint is not the aggregated recipe with two pools:
+    # the site's pd_cluster rendering gives prefill and decode their own
+    # parallelism, vLLM flags and environment. It must exist for the GPU type
+    # being deployed, or the manifest is not emitted.
+    if is_disagg:
+        disagg, roles = require_disaggregated(model, recipe, best, args)
+    else:
+        disagg, roles = None, {}
     if deployed.tp > 1:
         lines.append(f"  tensorParallelSize: {deployed.tp}")
     if deployed.dp > 1:
         lines.append(f"  dataParallelSize: {deployed.dp}" + ("   # from the model's recipe" if layout else ""))
+    if roles:
+        # The common fields above remain the fallback for existing manifests;
+        # the role fields are authoritative for this new disaggregated one.
+        for role in ("prefill", "decode"):
+            lay = roles[role]
+            lines.append(f"  {role}GpuCount: {lay.gpus}   # from the recipe's pd_cluster rendering")
+            lines.append(f"  {role}TensorParallelSize: {lay.tp}")
+            lines.append(f"  {role}DataParallelSize: {lay.dp}")
+            lines.append(f"  {role}ExpertParallel: {str(getattr(disagg, role + '_expert_parallel')).lower()}")
     # Expert parallelism spreads experts over GPUs: meaningless on one GPU.
-    if (recipe and recipe.expert_parallel and best.total_gpus > 1
+    # With role layouts, each pool's flag above is authoritative.
+    if (not roles and recipe and recipe.expert_parallel and best.total_gpus > 1
             and EXPERT_PARALLEL_FLAG not in user_flags):
         lines.append("  expertParallel: true   # from the model's recipe")
     if getattr(args, "stream_from_cache", False):
@@ -1237,7 +1256,7 @@ def build_endpoint_yaml(
         parser = recipe.tool_call_parser
         origin = "from the model's recipe"
     else:
-        parser = tool_call_parser_for(model.architecture)
+        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
         origin = f"auto-detected from {model.architecture}"
     if parser:
         lines.append(f"  toolCallParser: {parser}   # {origin} — enables tool calling; remove for chat-only")
@@ -1254,15 +1273,38 @@ def build_endpoint_yaml(
             lines.append(f"  {fname}: {value}")
             emitted.add(FIELD_FLAGS[fname])
     gpu = inst.gpu if inst is not None else ""
-    extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, layout, gpu)]
-    if getattr(args, "speculative_on", False) and speculative.SPECULATIVE_FLAG not in user_flags:
+    # Aggregated tiers: the common recipe's flags. Disaggregated tiers: each
+    # role's own rendered flags, so decode-only flags (e.g. FULL_DECODE_ONLY)
+    # are not silently applied to prefill, and vice versa.
+    extra = [*extra, *([] if roles else recipe_extra_args(recipe, user_flags | emitted, layout, gpu))]
+    if (not roles and getattr(args, "speculative_on", False)
+            and speculative.SPECULATIVE_FLAG not in user_flags):
         extra += list(recipe.speculative)
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         for a in extra:
             lines.append(f"    - {_yaml_scalar(a)}")
-    lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
-                             streamed=bool(getattr(args, "stream_from_cache", False)))
+    if roles:
+        for role in ("prefill", "decode"):
+            role_extra = layout_extra_args(roles[role], user_flags | emitted)
+            if (getattr(args, "speculative_on", False) and recipe
+                    and speculative.SPECULATIVE_FLAG not in user_flags
+                    and speculative.SPECULATIVE_FLAG not in flag_names(role_extra)):
+                role_extra += list(recipe.speculative)
+            if role_extra:
+                lines.append(f"  {role}ExtraArgs:   # the recipe's {role} pool flags")
+                for a in role_extra:
+                    lines.append(f"    - {_yaml_scalar(a)}")
+        streamed = bool(getattr(args, "stream_from_cache", False))
+        prefill_env = with_platform_env(vram.weights_gb, roles["prefill"].env, streamed=streamed)
+        decode_env = with_platform_env(vram.weights_gb, roles["decode"].env, streamed=streamed)
+        common_env, prefill_only, decode_only = _split_role_env(prefill_env, decode_env)
+        lines += extra_env_lines(vram.weights_gb, tuple(common_env.items()), streamed=streamed)
+        lines += _env_field_lines("prefillExtraEnv", prefill_only, "the recipe's prefill pool environment")
+        lines += _env_field_lines("decodeExtraEnv", decode_only, "the recipe's decode pool environment")
+    else:
+        lines += extra_env_lines(vram.weights_gb, recipe_env(recipe, layout, gpu),
+                                 streamed=bool(getattr(args, "stream_from_cache", False)))
 
     yaml_body = "\n".join(lines) + "\n"
     return name, yaml_path, yaml_body, commit_msg
@@ -1272,16 +1314,18 @@ def _tier_reason(kind: str, args: argparse.Namespace) -> str:
     """Why this serving tier, for the "Serving tier:" line."""
     if kind == "LLMDEndpoint" and getattr(args, "min_replicas", None) == 0:
         # May well be a single replica: the tier is chosen for scale to zero.
-        return ("scale to zero (--min-replicas 0) -> needs the llm-d scale tier "
-                "(the vLLM tier has a fixed replica count)")
-    return {"LLMDDisaggEndpoint": "long-context fleet -> disaggregated llm-d (prefill/decode split + KV/prefix routing)",
-            "LLMDEndpoint": "fleet of 2+ replicas -> llm-d scale tier (KV/prefix/load-aware routing)",
-            "VLLMEndpoint": "single replica -> plain vLLM (simplest, no router)"}.get(kind, kind)
+        return "llm-d, to scale to zero (--min-replicas 0)"
+    if kind == "VLLMEndpoint" and getattr(args, "target_users", None) is not None:
+        return "fixed replicas on plain vLLM; --tier llm-d autoscales"
+    return {"LLMDDisaggEndpoint": "llm-d, prefill and decode in separate pools (the recipe's)",
+            "LLMDEndpoint": "llm-d: autoscaling, KV-, prefix- and load-aware routing",
+            "VLLMEndpoint": "one replica on plain vLLM, no router"}.get(kind, kind)
 
 
 def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommendation] | None,
                   C: type, args: argparse.Namespace | None = None) -> None:
     """Which recipe was applied, where it comes from, and what it leaves out."""
+    from . import summary_parts as sp
     recipe = recipe_for(model.architecture, model.model_id)
     if recipe is None:
         from .vllm_recipes import lookup_note
@@ -1290,22 +1334,37 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
             print(f"{C.YELLOW}  recipe: {note}.{C.RESET}")
         return
     chosen = scaling[0].option if scaling else best
-    print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source} (checked {recipe.checked}).{C.RESET}")
-    applied = [f"image {recipe.image}" if recipe.image else "",
-               "expert parallelism" if recipe.expert_parallel else "",
-               f"parsers {'/'.join(p for p in (recipe.tool_call_parser, recipe.reasoning_parser) if p)}"
-               if recipe.tool_call_parser or recipe.reasoning_parser else "",
-               " ".join(recipe.extra_args)]
-    print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
+    dated = f" (updated {recipe.checked})" if recipe.checked else ""
+    print(f"{C.DIM}  recipe: {recipe.architecture} — {recipe.source}{dated}.{C.RESET}")
+    kind = resolve_kind(pick_tier(args, best, scaling), args, scaling) if args is not None else ""
+    disagg = (_disaggregated_for(model, recipe, chosen.instance.gpu)
+              if kind == "LLMDDisaggEndpoint" and chosen.instance is not None else None)
+    roles = (_disagg_role_layouts(disagg, getattr(args, "tp", None), chosen.instance.num_gpus)
+             if disagg else {})
+    if roles:
+        print(f"{C.DIM}    disaggregated: prefill {roles['prefill'].label}, "
+              f"decode {roles['decode'].label} — {disagg.source}.{C.RESET}")
+    else:
+        applied = [f"image {recipe.image}" if recipe.image else "",
+                   "expert parallelism" if recipe.expert_parallel else "",
+                   f"parsers {'/'.join(p for p in (recipe.tool_call_parser, recipe.reasoning_parser) if p)}"
+                   if recipe.tool_call_parser or recipe.reasoning_parser else "",
+                   " ".join(recipe.extra_args)]
+        print(f"{C.DIM}    applied: {', '.join(a for a in applied if a)}.{C.RESET}")
     if getattr(args, "speculative_note", ""):
         for line in textwrap.wrap(args.speculative_note, width=94):
             print(f"{C.DIM}    {line}{C.RESET}")
     deployed = _deployed_for(chosen, recipe, model, args, _expand_extra_args(list(getattr(args, "extra_arg", None) or [])))
     layout = deployed.recipe_layout
-    if layout is not None:
+    if roles:
+        pass
+    elif layout is not None:
         print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}.{C.RESET}")
     elif not recipe.layouts:
         print(f"{C.DIM}    the recipe documents no layout for EC2 GPUs: the recommender's own layout is used.{C.RESET}")
+    elif sp.follows_documented_engine(recipe, deployed):
+        print(f"{C.DIM}    layout for {chosen.instance.gpu}: {deployed.label}, as the recipe documents it for "
+              f"{sp.documented_gpus(recipe)} (not for {chosen.instance.gpu}).{C.RESET}")
     else:
         print(f"{C.YELLOW}    no documented layout for {chosen.instance.gpu} "
               f"({chosen.total_gpus} GPUs): the recommender's own layout is used. "
@@ -1325,19 +1384,16 @@ def _print_recipe(model: ModelSpec, best: Option, scaling: list[ScalingRecommend
 _AUTO_COMMENT = "   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)"
 
 
-def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
-                        args: argparse.Namespace, C: type,
-                        scaling: list[ScalingRecommendation] | None = None) -> None:
+def _print_serving(model: ModelSpec, vram: VramEstimate, best: Option,
+                   args: argparse.Namespace, C: type,
+                   scaling: list[ScalingRecommendation] | None = None) -> None:
+    """The Serving section's lines: what the tier, the recipe and the manifest
+    set, and what to know about them. (The tier is the section's title.)"""
     tier = pick_tier(args, best, scaling)
     kind = resolve_kind(tier, args, scaling)
-    name, yaml_path, yaml_body, commit_msg = build_endpoint_yaml(
-        kind, model, vram, best, args, scaling)
-
-    why = _tier_reason(kind, args)
     problem = deploy_problem(model, args.quant, args.kv_quant)
     if problem:
-        print(f"\n{C.YELLOW}⚠ {problem}{C.RESET}")
-    print(f"\n{C.BOLD}Serving tier:{C.RESET} {C.BOLD}{kind}{C.RESET} {C.DIM}- {why}{C.RESET}")
+        print(f"  {C.YELLOW}⚠ {problem}{C.RESET}")
     if kind in ("LLMDEndpoint", "LLMDDisaggEndpoint") and getattr(args, "min_replicas", None) == 0:
         streamed = bool(getattr(args, "stream_from_cache", False))
         secs = cold_start_seconds(vram.weights_gb, streamed)
@@ -1369,7 +1425,7 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
         else:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {ov} (via --tool-call-parser).{C.RESET}")
     elif recipe_for(model.architecture, model.model_id) is None:
-        parser = tool_call_parser_for(model.architecture)
+        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
         if parser:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parser} "
                   f"(auto-detected from {model.architecture}; remove toolCallParser for chat-only).{C.RESET}")
@@ -1390,33 +1446,6 @@ def _print_yaml_snippet(model: ModelSpec, vram: VramEstimate, best: Option,
                 pct = int((1 - ROUTING_EFFICIENCY.get(prof, 0.85)) * 100)
                 print(f"{C.DIM}  routing efficiency (~{pct}% for '{prof}'): "
                       f"{eff} replicas vs {base} for round-robin vLLM.{C.RESET}")
-
-    # --deploy/--undeploy do the git work for you; the copy-paste block is the
-    # manual path. Point at the automated one so users know it exists.
-    plural = {"VLLMEndpoint": "vllmendpoints",
-              "LLMDEndpoint": "llmdendpoints", "LLMDDisaggEndpoint": "llmddisaggendpoints"}[kind]
-
-    # Manifest preview — the "you'll deploy this" box.
-    print(f"\n{C.BOLD}You'll deploy this{C.RESET} {C.DIM}→ {yaml_path}{C.RESET}")
-    for ln in yaml_body.rstrip().splitlines():
-        print(f"  {C.DIM}│{C.RESET} {ln}")
-
-    # Primary path: the native one-liner (previews + confirms before it commits).
-    print(f"\n{C.BOLD}Deploy it:{C.RESET}  "
-          f"{C.CYAN}./platformctl new-model {_deploy_command(args, model.model_id)} --deploy{C.RESET}")
-    print(f"  {C.DIM}writes the manifest, commits, pushes, and triggers an ArgoCD "
-          f"sync — you preview + confirm first.{C.RESET}")
-    print(f"  {C.DIM}Remove it later:  ./platformctl new-model --undeploy {name}{C.RESET}")
-
-    # Manual copy-paste path — only when asked (keeps the default tidy). The
-    # heredoc uses a quoted 'EOF' so the YAML is not subject to shell expansion.
-    if args.verbose:
-        print(f"\n{C.DIM}Or by hand:{C.RESET}")
-        print(f"cat > {yaml_path} <<'EOF'")
-        print(yaml_body, end="")
-        print("EOF")
-        print(f'git add {yaml_path} && git commit -m "{commit_msg}" && git push')
-        print(f"kubectl get {plural} -n inference -w   {C.DIM}# watch it come up{C.RESET}")
 
 
 def _layout_fields(o: Option) -> dict:
@@ -1567,4 +1596,20 @@ def print_json(
                 for s in scaling[: args.limit]
             ],
         }
+    payload["choice"] = choice_json(args)
+    from .quotas import as_json
+    payload["launch_check"] = as_json(getattr(args, "quota", None))
     print(json.dumps(payload, indent=2))
+
+
+def choice_json(args: argparse.Namespace) -> dict | None:
+    """The pick and the options table's rows (choice.py), as --json shows them."""
+    import math as _math
+    from . import choice
+    chosen = getattr(args, "choice", None)
+    if not chosen or chosen[1] is None:
+        return None
+    cands, pick, pins = chosen
+    rows = choice.alternatives(cands, pick, pins=pins,
+                               over_price=not _math.isinf(getattr(args, "max_price", _math.inf)))
+    return {"recipe_pins_hardware": pins, "options": choice.as_json(rows, pick, pins)}

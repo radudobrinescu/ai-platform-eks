@@ -63,6 +63,11 @@ metadata:
   namespace: ai-platform
   labels:
     app: litellm-redis
+  # Redis rolls before LiteLLM: a LiteLLM pod checks Redis once at start, and
+  # one that met a Redis with another password would count on its own for its
+  # whole life.
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   replicas: 1
   selector:
@@ -84,18 +89,32 @@ spec:
         - name: redis
           image: redis:8.12.1-alpine
           args: ["--save", "", "--appendonly", "no", "--maxmemory", "200mb", "--maxmemory-policy", "allkeys-lru",
-                 "--protected-mode", "no"]
+                 "--protected-mode", "no", "--requirepass", "$(REDIS_PASSWORD)"]
+          # The password (Terraform: litellm-redis-auth) is the second lock after
+          # the NetworkPolicy below. Not optional: without the Secret the pod
+          # waits and the running one keeps serving. redis-cli reads
+          # REDISCLI_AUTH, so the probes' PING authenticates without -a.
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-redis-auth
+                  key: password
+            - name: REDISCLI_AUTH
+              value: "$(REDIS_PASSWORD)"
           ports:
             - containerPort: 6379
           readinessProbe:
-            tcpSocket:
-              port: 6379
+            exec:
+              command: ["sh", "-c", "redis-cli -h 127.0.0.1 ping | grep -q PONG"]
             periodSeconds: 10
+            timeoutSeconds: 5
           livenessProbe:
-            tcpSocket:
-              port: 6379
+            exec:
+              command: ["sh", "-c", "redis-cli -h 127.0.0.1 ping | grep -q PONG"]
             initialDelaySeconds: 10
             periodSeconds: 20
+            timeoutSeconds: 5
           resources:
             requests:
               cpu: 50m

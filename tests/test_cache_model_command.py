@@ -19,6 +19,8 @@ import pytest
 
 import cache_model
 
+from shell_helpers import function as _function
+
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = ROOT / "terraform/30.eks/30.cluster"
 
@@ -102,13 +104,6 @@ class TestWriterRole:
     def test_it_exists_with_the_cache(self):
         # The role, its policy and the service account.
         assert len(re.findall(r"count\s*=\s*local\.capabilities\.gitops \? 1 : 0", self._tf())) == 3
-
-
-def _function(name: str) -> str:
-    text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-    assert m, name
-    return m.group(0)
 
 
 class Shell:

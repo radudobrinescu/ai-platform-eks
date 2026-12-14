@@ -24,6 +24,7 @@ import yaml
 
 from recommend_instance import catalog, cli, vllm_recipes, vllm_support
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
@@ -61,7 +62,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "eu-north-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -148,7 +149,7 @@ class TestNewModel:
         code, out, err = new_model(["--instance-type", "g7e.12xlarge"],
                                    _model("Qwen4MoeForConditionalGeneration", model_id="Qwen/Qwen4-35B-A3B"))
         assert code == 0, out + err
-        manifest = yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+        manifest = _show_manifest(out)
         spec = manifest["spec"]
         assert spec["image"] == "vllm/vllm-openai:qwen4"
         assert spec["toolCallParser"] == "qwen4" and spec["reasoningParser"] == "qwen4"

@@ -27,6 +27,9 @@ import yaml
 
 from recommend_instance import cache, catalog, cli
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
+
+from shell_helpers import function as _function
 
 ROOT = Path(__file__).resolve().parents[1]
 RGDS = {name: ROOT / f"platform/config/kro/{name}.yaml" for name in ("vllm-endpoint", "llmd-endpoint", "llmd-disagg-endpoint")}
@@ -37,8 +40,23 @@ STREAMING = f'schema.spec.streamFromCache && {BUCKET} != ""'
 MODEL_PATH_EXPR = f'({STREAMING} ? "s3://" + {BUCKET} + "/weights/" + schema.spec.model : schema.spec.model)'
 # Distributed streaming: every GPU reads only its part of the files (without
 # it 8 GPUs read a 626 GB checkpoint 8 times, live on 2026-12-03).
+# Distributed streaming (each GPU reads only its part) only with more than one
+# GPU in the pod: with one there is nothing to share, and a single-GPU model
+# streamed with it crash-looped (E2E, 2026-12-09: SmolLM2 on a shared GPU,
+# which loaded fine before the flag was added on 2026-12-04).
+def load_format_piece(gpus: str) -> str:
+    return (f'+ ({STREAMING} ? ["--load-format", "runai_streamer"] + ({gpus} > 1 ? '
+            f'["--model-loader-extra-config", \'{{"distributed":true}}\'] : []) : [])')
+
+
+# MultiNodeEndpoint: always several GPUs (one or more per node, two or more
+# nodes), so always distributed.
 LOAD_FORMAT_PIECE = (f'+ ({STREAMING} ? ["--load-format", "runai_streamer", '
                      f'"--model-loader-extra-config", \'{{"distributed":true}}\'] : [])')
+
+GPUS = {"vllm-endpoint": ["schema.spec.gpuCount"], "llmd-endpoint": ["schema.spec.gpuCount"],
+        "llmd-disagg-endpoint": ["(schema.spec.prefillGpuCount > 0 ? schema.spec.prefillGpuCount : schema.spec.gpuCount)",
+                                 "(schema.spec.decodeGpuCount > 0 ? schema.spec.decodeGpuCount : schema.spec.gpuCount)"]}
 
 
 def _containers(text: str) -> list[dict]:
@@ -52,7 +70,7 @@ def _containers(text: str) -> list[dict]:
 
 
 def _flat(expr: str) -> str:
-    return " ".join(expr.split())
+    return " ".join(w for w in expr.split() if w != "│")
 
 
 class TestServingTiers:
@@ -63,23 +81,32 @@ class TestServingTiers:
 
     @pytest.mark.parametrize("name", RGDS)
     def test_the_model_path_is_the_cache_when_streaming(self, name):
-        for c in _containers(RGDS[name].read_text(encoding="utf-8")):
+        containers = _containers(RGDS[name].read_text(encoding="utf-8"))
+        assert len(containers) == len(GPUS[name])
+        for c, gpus in zip(containers, GPUS[name]):
             args = _flat(c["args"])
             assert args.startswith("${[" + MODEL_PATH_EXPR + ",")
             assert '"--served-model-name", schema.spec.model' in args, "callers keep using the model id"
-            assert LOAD_FORMAT_PIECE in args
-            assert '\'{"distributed":true}\'' in args, "each GPU streams only its part"
+            assert load_format_piece(gpus) in args, "distributed streaming only with more than one GPU"
 
     @pytest.mark.parametrize("name", RGDS)
     def test_a_model_that_does_not_stream_gets_the_same_flags_as_before(self, name):
-        from test_model_coverage import LAYOUT_PIECES
+        from test_model_coverage import LAYOUT_PIECES, ROLE_LAYOUT_PIECES, TP_PIECE
         old = subprocess.run(["git", "show", f"v2026.12.1:{RGDS[name].relative_to(ROOT)}"],
                              capture_output=True, text=True, check=True, cwd=ROOT).stdout
         for new_c, old_c in zip(_containers(RGDS[name].read_text(encoding="utf-8")), _containers(old), strict=True):
             stripped = _flat(new_c["args"]).replace(MODEL_PATH_EXPR, "schema.spec.model", 1)
-            for piece in [*LAYOUT_PIECES, LOAD_FORMAT_PIECE]:
+            old_args = _flat(old_c["args"])
+            # Disaggregated pools may carry their own TP/DP/expert layout and
+            # role-specific flags; the rest of the command is unchanged.
+            stripped = TP_PIECE.sub('"--max-model-len"', stripped)
+            # A shared VLLMEndpoint asks for one share of the GPU (test_shared_gpu_memory.py);
+            # any other model keeps 0.9.
+            stripped = stripped.replace('(schema.spec.shared ? "0.22" : "0.9")', '"0.9"')
+            old_args = TP_PIECE.sub('"--max-model-len"', old_args)
+            for piece in [*LAYOUT_PIECES, *ROLE_LAYOUT_PIECES, *(load_format_piece(g) for g in GPUS[name])]:
                 stripped = stripped.replace(" " + piece, "")
-            assert stripped == _flat(old_c["args"])
+            assert stripped == old_args
 
 
 class TestModelPodsAccess:
@@ -118,7 +145,6 @@ class _S3:
 class TestCacheCheck:
     def test_the_marker_path(self):
         assert cache.complete_marker_key("Amazon-FMR/Ergo") == "weights/.complete/Amazon-FMR/Ergo.json"
-        assert cache.weights_prefix("Amazon-FMR/Ergo") == "weights/Amazon-FMR/Ergo/"
 
     def test_a_complete_copy_is_found(self):
         s3 = _S3(keys={"weights/.complete/org/m.json"})
@@ -160,7 +186,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda explicit: explicit or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda _r, _f, _v: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -172,7 +198,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestNewModel:
@@ -187,7 +213,7 @@ class TestNewModel:
     def test_a_large_model_that_is_not_cached_gets_the_command_to_cache_it(self, new_model):
         _, out, _ = new_model([], big(), cached=False)
         assert "streamFromCache" not in _manifest(out)["spec"]
-        assert "./platformctl cache-model org/big" in " ".join(out.split())
+        assert "./platformctl cache-model org/big" in " ".join(w for w in out.split() if w != "│")
 
     def test_a_small_model_that_is_not_cached_gets_no_advice(self, new_model):
         _, out, _ = new_model([], small(), cached=False)
@@ -205,13 +231,6 @@ class TestNewModel:
     def test_no_stream_keeps_the_download(self, new_model):
         _, out, _ = new_model(["--no-stream"], big())
         assert "streamFromCache" not in _manifest(out)["spec"] and new_model.checked == []
-
-
-def _function(name: str) -> str:
-    text = (ROOT / "platformctl").read_text(encoding="utf-8")
-    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, flags=re.S | re.M)
-    assert m, name
-    return m.group(0)
 
 
 def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
@@ -238,6 +257,31 @@ def test_new_model_is_told_the_clusters_cache_bucket(tmp_path):
     assert "BUCKET=dev-123-model-cache" in r.stdout
 
 
+def test_an_unreachable_cluster_is_said_not_taken_for_no_cache(tmp_path):
+    """Live (2026-12-08): the env's cluster was gone (kubectl: "no such host"),
+    the lookup's error was swallowed, and new-model said Ergo would download
+    from Hugging Face and should be cached, while its cache bucket held it."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "kubectl").write_text(
+        '#!/bin/sh\necho "Unable to connect to the server: dial tcp: lookup x.eks.amazonaws.com: no such host" >&2\n'
+        'exit 1\n')
+    (bin_dir / "kubectl").chmod(0o755)
+    fake = tmp_path / "recommend-instance.py"
+    fake.write_text('import os\nprint("RAN BUCKET=" + os.environ.get("PLATFORM_MODEL_CACHE_BUCKET", ""))\n')
+    script = (f'set -euo pipefail\nTF_DIR="{tmp_path}"\nLIB_DIR="{tmp_path}"\nCLUSTER_STAGE=x\n'
+              f'ACTIVE_ENV_FILE="{tmp_path}/none"\nneed(){{ :; }}\ndie(){{ echo "DIE $*"; exit 1; }}\n'
+              'resolve_env(){ echo dev; }\ntfvar_kubernetes_version(){ :; }\ncluster_of(){ echo ai-platform-dev; }\n'
+              'pin_region(){ :; }\n_context_is_cluster(){ return 0; }\n'
+              + _function("model_cache_bucket") + _function("env_source") + 'warn(){ echo "WARN $*" >&2; }\n'
+              + _function("cmd_new_model") + "cmd_new_model org/m\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env.pop("PLATFORM_MODEL_CACHE_BUCKET", None)
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and "RAN BUCKET=" in r.stdout, r.stdout + r.stderr
+    assert "WARN cannot reach" in r.stderr and "ai-platform-dev" in r.stderr and "no such host" in r.stderr, r.stderr
+
+
 class TestEngineStartTimeout:
     """vLLM's front end waits VLLM_ENGINE_READY_TIMEOUT_S (600 s) for its engine
     processes, which load the weights first; a large model loading longer
@@ -260,9 +304,19 @@ class TestEngineStartTimeout:
         assert m["spec"]["extraEnv"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
 
     @pytest.mark.parametrize("tier, kind", [("llm-d", "LLMDEndpoint"), ("llm-d-disagg", "LLMDDisaggEndpoint")])
-    def test_every_streamed_kind_gets_the_streamer_settings(self, new_model, tier, kind):
+    def test_every_streamed_kind_gets_the_streamer_settings(self, new_model, tier, kind, monkeypatch):
         # All four serving kinds have extraEnv; the disaggregated one was left
-        # out of the tuning in the belief that it had none.
+        # out of the tuning in the belief that it had none. It needs a PD
+        # recipe, so give the site a minimal one for this model.
+        if tier == "llm-d-disagg":
+            from recommend_instance import vllm_recipes
+            from test_disagg_recipe import BASE_DOC, PD_DOC
+            base = {**BASE_DOC, "hf_id": "org/big",
+                    "model": {"model_id": "org/big", "base_args": [], "base_env": {}}}
+            monkeypatch.setattr(vllm_recipes, "_fetch", lambda url: (
+                base if url.endswith("/org/big.json")
+                else PD_DOC if url.endswith("/strategies/pd_cluster.json") else None))
+            vllm_recipes.clear_cache()
         m = _manifest(new_model(["--tier", tier], big(), cached=True)[1])
         assert m["kind"] == kind
         assert m["spec"]["extraEnv"]["RUNAI_STREAMER_OBJ_CONCURRENCY"] == str(cache.STREAMER_CLIENTS)

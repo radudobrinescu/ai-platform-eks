@@ -7,3 +7,9 @@ tolerations:
   - key: nvidia.com/gpu
     operator: Exists
     effect: NoSchedule
+# Only on nodes launched with EFA interfaces: a MultiNodeEndpoint with
+# efaPerNode > 0 asks for ai-platform/efa=present, which the gpu-inference and
+# gpu-large NodePools allow. On an EFA-capable type launched without EFA the
+# plugin finds no device and crash-loops (tests/test_efa_nodes.py).
+nodeSelector:
+  ai-platform/efa: present

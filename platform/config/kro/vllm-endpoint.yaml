@@ -160,9 +160,16 @@ spec:
           replicas: ${schema.spec.replicas}
           # The default (25% / 25%), or no surge: old pod down, then the new up.
           # true: the Kubernetes defaults, as before. false: Recreate, new pods
-          # only once the old ones are gone. dyn(): one map per value (kro
-          # type-checks a map literal; proven on a probe RGD, 2026-12-06).
-          strategy: '${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}'
+          # only once the old ones are gone. A shared model (surgeOnUpdate
+          # true) is a rolling update without surge: its old pod stops before
+          # the new one is made, which would otherwise start on the same GPU
+          # while the old one holds its memory (vLLM refuses to start then).
+          # Not Recreate: a Deployment made by v2026.12.1 carries the
+          # rollingUpdate defaults the API server wrote, which no apply can
+          # remove, so kro could not switch it (E2E upgrade, 2026-12-14).
+          # tests/test_shared_gpu_memory.py. dyn() per branch: the maps differ
+          # in type (kro type-checks a map literal; proven on kro 0.10.0).
+          strategy: '${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"}) : (schema.spec.shared ? dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}) : dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}))}'
           selector:
             matchLabels:
               app.kubernetes.io/name: ${schema.metadata.name}
@@ -238,13 +245,18 @@ spec:
                   # flags. Built as a single CEL list so the optional parts
                   # append cleanly — an empty toolCallParser / extraArgs adds
                   # nothing, so existing endpoints are unaffected.
+                  # GPU memory: a shared model (time-sliced, 4 pods per GPU on
+                  # the gpu-shared pool) asks for one share, 0.22; time-slicing
+                  # does not divide memory, and a second model asking for 0.9
+                  # never started. new-model marks a model shared only when it
+                  # fits one share. tests/test_shared_gpu_memory.py
                   args: >-
                     ${[(schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? "s3://" + platformConfig.data.?modelCacheBucket.orValue("") + "/weights/" + schema.spec.model : schema.spec.model),
                        "--served-model-name", schema.spec.model,
                        "--tensor-parallel-size", string(schema.spec.tensorParallelSize > 0 ? schema.spec.tensorParallelSize : schema.spec.gpuCount),
                        "--pipeline-parallel-size", string(schema.spec.pipelineParallelSize),
                        "--max-model-len", string(schema.spec.maxModelLen),
-                       "--gpu-memory-utilization", "0.9",
+                       "--gpu-memory-utilization", (schema.spec.shared ? "0.22" : "0.9"),
                        "--port", "8000"]
                     + (schema.spec.?toolCallParser.orValue("") != "" ? ["--enable-auto-tool-choice", "--tool-call-parser", schema.spec.?toolCallParser.orValue("")] : [])
                     + (schema.spec.dataParallelSize > 1 ? ["--data-parallel-size", string(schema.spec.dataParallelSize)] : [])
@@ -252,7 +264,7 @@ spec:
                     + (schema.spec.?quantization.orValue("") != "" ? ["--quantization", schema.spec.?quantization.orValue("")] : [])
                     + (schema.spec.?kvCacheDtype.orValue("") != "" ? ["--kv-cache-dtype", schema.spec.?kvCacheDtype.orValue("")] : [])
                     + (schema.spec.?reasoningParser.orValue("") != "" ? ["--reasoning-parser", schema.spec.?reasoningParser.orValue("")] : [])
-                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer", "--model-loader-extra-config", '{"distributed":true}'] : [])
+                    + (schema.spec.streamFromCache && platformConfig.data.?modelCacheBucket.orValue("") != "" ? ["--load-format", "runai_streamer"] + (schema.spec.gpuCount > 1 ? ["--model-loader-extra-config", '{"distributed":true}'] : []) : [])
                     + schema.spec.?extraArgs.orValue([])}
                   env:
                     - name: HF_TOKEN

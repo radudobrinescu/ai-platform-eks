@@ -16,8 +16,9 @@ The gain shrinks as the batch fills the GPUs, and can turn into a loss
 64). So it is used where the step model expects a gain at the users asked for
 (pays), unless --speculative says otherwise; the draft's weights count in the
 GPU memory. The speed comes from the model's own step
-(throughput.with_speculative): each step checks the drafted tokens, which
-costs experts and compute, and yields 1 + the tokens accepted. Only the
+(throughput.with_speculative): each step runs the draft (its weights read
+once per draft pass, draft_passes) and checks the drafted tokens, which costs
+experts and compute, and yields 1 + the tokens accepted. Only the
 acceptance is the draft's own: measured (ACCEPTED_MEASURED, or a recipe's
 value), else ACCEPTED_DEFAULT.
 """
@@ -55,15 +56,15 @@ def drafted_tokens(args: tuple[str, ...]) -> int:
 
 
 def accepted(recipe) -> float:
-    """Tokens accepted per step: the recipe's measured value, else this draft's
-    measured value, else the default; never more than are drafted."""
+    """Tokens accepted per step: this draft's measured value, else the
+    default; never more than are drafted."""
     drafted = drafted_tokens(recipe.speculative)
-    measured = getattr(recipe, "spec_accepted", 0.0) or ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
+    measured = ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
     return min(drafted, measured or ACCEPTED_DEFAULT)
 
 
 def is_measured(recipe) -> bool:
-    return bool(getattr(recipe, "spec_accepted", 0.0) or draft_model(recipe.speculative) in ACCEPTED_MEASURED)
+    return draft_model(recipe.speculative) in ACCEPTED_MEASURED
 
 
 def enabled(recipe, mode: str) -> bool:
@@ -84,6 +85,20 @@ def draft_model(args: tuple[str, ...]) -> str:
     return json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("model", "")
 
 
+# Methods whose draft proposes all its tokens in one forward pass. DSpark's
+# draft predicts a block of tokens at once (Amazon-FMR/Ergo-dspark,
+# rasyosef/Llama-3.2-1B-Instruct-DSpark: "block size 8"); EAGLE, EAGLE-3, MTP
+# and a small draft model propose one token per pass.
+BLOCK_DRAFT_METHODS = frozenset({"dspark"})
+
+
+def draft_passes(args: tuple[str, ...]) -> int:
+    """Forward passes the draft runs per step: one per drafted token, or one
+    for a block drafter (BLOCK_DRAFT_METHODS)."""
+    method = json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("method", "")
+    return 1 if method in BLOCK_DRAFT_METHODS else drafted_tokens(args)
+
+
 def checked(args: tuple[str, ...]) -> tuple[str, ...]:
     """A recipe's speculative flags, refused (ValueError) unless the config is
     a JSON object with a method, a Hugging Face id if it names a model, and
@@ -94,7 +109,11 @@ def checked(args: tuple[str, ...]) -> tuple[str, ...]:
         conf = json.loads(args[args.index(SPECULATIVE_FLAG) + 1])
     except json.JSONDecodeError as e:
         raise ValueError(f"speculative config is not JSON: {e}") from None
-    if not isinstance(conf, dict) or not isinstance(conf.get("method"), str):
+    if not isinstance(conf, dict):
+        raise ValueError("speculative config is not a JSON object")
+    # vLLM infers the method from the draft when only the draft is named
+    # (the Gemma 4 recipes); a config with neither cannot run.
+    if not isinstance(conf.get("method"), str) and not isinstance(conf.get("model"), str):
         raise ValueError("speculative config has no method")
     if "model" in conf and not (isinstance(conf["model"], str) and _HF_ID.match(conf["model"])):
         raise ValueError(f"speculative config: not a Hugging Face model id: {conf.get('model')!r}")

@@ -17,22 +17,27 @@ import json
 import re
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli
 from recommend_instance import throughput as th
 from recommend_instance.layout import Deployed, deployed_layout, per_gpu_need_gb, weights_per_gpu_gb
 from recommend_instance.model import ModelSpec
-from recommend_instance.recipes import RECIPES
+from recommend_instance import speculative
+from recommend_instance.recipes import recipe_for
 from recommend_instance.recommend import find_options
 from recommend_instance.scaling import _max_concurrency_for_option
 from recommend_instance.vram import estimate_vram
 from test_recipe_gpu_types import ergo
+from new_model_output import manifest as _show_manifest  # noqa: E402
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 INSTANCE = {i.name: i for i in catalog.INSTANCES}
-ERGO_RECIPE = RECIPES["ErgoForCausalLM"]
 EVERYWHERE = frozenset(i.name for i in catalog.INSTANCES)
+
+
+def _ergo_recipe():
+    """Ergo's recipe from the site (the saved pages, conftest)."""
+    return recipe_for(ergo().architecture, ergo().model_id)
 
 
 def qwen7b() -> ModelSpec:
@@ -59,7 +64,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         monkeypatch.setattr(cli, "resolve_offerings", lambda *_: offered)
         try:
-            cli.main([spec.model_id, *argv])
+            cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             assert e.code in (0, None), capsys.readouterr()
         return capsys.readouterr().out
@@ -68,38 +73,38 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestTheLayout:
     def test_ergo_on_h200_is_the_recipes_tp4_dp2(self):
         o, _ = _option(ergo(), "p5e.48xlarge")
-        lay = deployed_layout(o, ERGO_RECIPE)
+        lay = deployed_layout(o, _ergo_recipe())
         assert (lay.tp, lay.dp, lay.pp, lay.label) == (4, 2, 1, "TP4 × DP2")
         assert (lay.max_seqs, lay.max_concurrent, lay.max_seqs_source) == (32, 64, "the recipe")
 
     def test_ergo_on_b300_is_tp8_with_64_sequences(self):
         o, _ = _option(ergo(), "p6-b300.48xlarge")
-        lay = deployed_layout(o, ERGO_RECIPE)
+        lay = deployed_layout(o, _ergo_recipe())
         assert (lay.label, lay.max_seqs, lay.max_concurrent) == ("TP8", 64, 64)
         assert lay.kv_quant == "fp8", "the B300 layout passes --kv-cache-dtype fp8"
 
     def test_it_is_idempotent(self):
         o, vram = _option(ergo(), "p5e.48xlarge")
         from recommend_instance.recommend import apply_deployed_layouts
-        (applied,) = apply_deployed_layouts([o], ERGO_RECIPE, ergo(), "mxfp4", "fp16", 1, vram=vram)
-        assert deployed_layout(applied, ERGO_RECIPE) == applied.layout == deployed_layout(o, ERGO_RECIPE)
+        (applied,) = apply_deployed_layouts([o], _ergo_recipe(), ergo(), "mxfp4", "fp16", 1, vram=vram)
+        assert deployed_layout(applied, _ergo_recipe()) == applied.layout == deployed_layout(o, _ergo_recipe())
         assert applied.total_gpus == 8 and applied.parallelism_label == "TP4 × DP2"
 
     def test_without_a_recipe_vllms_own_limit(self):
-        o, _ = _option(qwen7b(), "g6e.xlarge", "bf16")
+        o, _ = _option(qwen7b(), "g6e.2xlarge", "bf16")
         lay = deployed_layout(o, None)
         assert (lay.label, lay.max_seqs, lay.max_seqs_source) == ("1 GPU", th.max_num_seqs(o.instance), "vLLM's default")
 
     def test_an_extra_arg_wins_over_the_recipe(self):
         o, _ = _option(ergo(), "p5e.48xlarge")
         for given in (["--max-num-seqs", "16"], ["--max-num-seqs=16"]):
-            lay = deployed_layout(o, ERGO_RECIPE, user_args=given)
+            lay = deployed_layout(o, _ergo_recipe(), user_args=given)
             assert (lay.max_seqs, lay.max_concurrent, lay.max_seqs_source) == (16, 32, "--extra-arg")
 
     def test_the_serving_kinds_set_no_limit_of_their_own(self):
@@ -139,13 +144,13 @@ class TestEverywhere:
         out = new_model([], ergo())
         spec = _manifest(out)["spec"]
         assert (spec["gpuCount"], spec["tensorParallelSize"], spec["dataParallelSize"]) == (8, 4, 2)
-        pick = next(ln for ln in out.splitlines() if ln.startswith("→"))
+        pick = next(ln for ln in out.splitlines() if ln.startswith("│  ✓ "))
         assert "p5e.48xlarge" in pick and "TP4 × DP2" in pick
         assert "TP=8" not in out and "TP8 " not in pick
 
     def test_every_row_shows_its_own_gpus_layout(self, new_model):
         out = new_model([], ergo())
-        row = next(ln for ln in out.splitlines() if ln.lstrip().startswith("p6-b300.48xlarge"))
+        row = next(ln for ln in out.splitlines() if ln.lstrip("│ ").startswith("p6-b300.48xlarge"))
         assert re.search(r"\bTP8\b", row) and "DP" not in row
 
     @pytest.mark.parametrize("name, tp, dp, kv", [("p5e.48xlarge", 4, 2, "fp16"), ("p6-b300.48xlarge", 8, 1, "fp8")])
@@ -155,7 +160,10 @@ class TestEverywhere:
         p = th.step_profile(INSTANCE[name], ergo(), "mxfp4", kv, tp=tp, dp=dp, context=1024, expert_parallel=True,
                             input_tokens=768, output_tokens=256)
         if o["speculative"]:
-            p = th.with_speculative(p, 8, ERGO_RECIPE.spec_accepted)
+            # the DSpark draft (6.5 GB, conftest) runs one pass per step
+            r = _ergo_recipe()
+            p = th.with_speculative(p, 8, speculative.accepted(r), draft_bytes=6_500_000_000,
+                                    passes=speculative.draft_passes(r.speculative))
         assert o["per_user_tok_s_at_users"] == pytest.approx(th.per_user_tok_s(0, 1, p), abs=0.1)
 
 
@@ -167,12 +175,15 @@ class TestUsersAtOnce:
     def test_the_capacity_is_capped_by_max_num_seqs(self):
         from recommend_instance.recommend import apply_deployed_layouts
         o, vram = _option(ergo(), "p5e.48xlarge")
-        (applied,) = apply_deployed_layouts([o], ERGO_RECIPE, ergo(), "mxfp4", "fp16", 1, vram=vram)
+        (applied,) = apply_deployed_layouts([o], _ergo_recipe(), ergo(), "mxfp4", "fp16", 1, vram=vram)
         assert _max_concurrency_for_option(applied, vram, 0.1) <= 64
 
-    def test_the_summary_says_the_most_it_runs_at_once(self, new_model):
-        out = new_model([], ergo())
-        assert re.search(r"at 64 concurrent users \(max; more queue\)", " ".join(out.split()))
+    def test_the_summary_names_no_most_users(self, new_model):
+        # the most a replica runs at once sizes fleets; the output gives one
+        # user's speed and the load asked for (--users), not a maximum
+        out = " ".join(w for w in new_model([], ergo()).split() if w != "│")
+        assert "Speed ~89 tok/s for one user (estimated, ±35%) Context" in out
+        assert "(max" not in out and "each for up to" not in out
 
     def test_a_fleet_is_sized_on_the_cap(self, new_model):
         d = json.loads(new_model(["--json", "--users", "200"], ergo()))

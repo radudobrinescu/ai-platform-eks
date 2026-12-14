@@ -13,10 +13,10 @@ from __future__ import annotations
 import re
 
 import pytest
-import yaml
 
 from recommend_instance import catalog, cli
 from recommend_instance.model import ModelSpec
+from new_model_output import manifest as _show_manifest, manifest_text as _show_manifest_text  # noqa: E402,F401
 
 STATIC_PRICES = {i.name: i.price_usd_h for i in catalog.INSTANCES}
 
@@ -44,7 +44,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -55,7 +55,7 @@ def new_model(monkeypatch, capsys):
 
 
 def _manifest(out: str) -> dict:
-    return yaml.safe_load("\n".join(ln.split("│ ", 1)[1] for ln in out.splitlines() if "│ " in ln))
+    return _show_manifest(out)
 
 
 class TestCatalog:
@@ -146,7 +146,7 @@ class TestForced:
 class TestWeights:
     def test_a_group_off_gpu_large_that_downloads_is_warned_about_its_disk(self, new_model):
         _, out, _ = new_model(["--nodes", "4", "--instance-type", "g7e.48xlarge"], bf16_ergo())
-        text = " ".join(out.split())        # warnings wrap at 100 columns
+        text = " ".join(w for w in out.split() if w != "│")        # warnings wrap at 100 columns
         assert "gpu_node_volume_size_gib" in text and "./platformctl cache-model Amazon-FMR/Ergo-bf16" in text
 
     def test_a_group_on_gpu_large_stages_on_local_nvme(self, new_model):

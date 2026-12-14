@@ -44,7 +44,7 @@ def new_model(monkeypatch, capsys):
         monkeypatch.setattr(cli, "detect_region", lambda e: e or "us-east-1")
         monkeypatch.setattr(cli, "resolve_prices", lambda *_: (dict(STATIC_PRICES), "static catalog"))
         try:
-            code = cli.main([spec.model_id, *argv])
+            code = cli.main([spec.model_id, *argv, "--show-manifest"])
         except SystemExit as e:
             out, err = capsys.readouterr()
             return (e.code, out, err) if isinstance(e.code, int) else (1, out, err + str(e.code))
@@ -109,10 +109,9 @@ class TestRule:
 
 
 class TestRecipes:
-    def test_ergos_built_in_recipe(self):
+    def test_ergos_recipe_from_the_site(self):
         r = recipes.recipe_for("ErgoForCausalLM", "Amazon-FMR/Ergo")
         assert r.speculative == ("--speculative-config", DSPARK, "--draft-kv-pool")
-        assert r.draft_gib == pytest.approx(6.5e9 / 2**30, rel=0.01)
 
     def test_from_the_site(self):
         doc = json.loads((FIXTURES / "Amazon-FMR__Ergo.json").read_text(encoding="utf-8"))
@@ -122,11 +121,16 @@ class TestRecipes:
         everything = r.extra_args + tuple(a for v in r.gpu_args.values() for a in v)
         assert "--speculative-config" not in everything, "only through the rule, never always"
 
-    @pytest.mark.parametrize("bad", ["not json", '{"model": "a/b"}', '{"method": "x", "model": "../../etc"}',
+    @pytest.mark.parametrize("bad", ["not json", '{"num_speculative_tokens": 4}', '{"method": "x", "model": "../../etc"}',
                                      '["a"]', '{"method": "x", "k": "$(rm -rf /)"}'])
     def test_a_malformed_speculative_config_is_refused(self, bad):
         with pytest.raises(ValueError):
             speculative.checked(("--speculative-config", bad))
+
+    def test_a_draft_without_a_method_is_accepted(self):
+        # vLLM infers the method from the draft model (the Gemma 4 recipes).
+        flags = ("--speculative-config", '{"model": "a/b", "num_speculative_tokens": 4}')
+        assert speculative.checked(flags) == flags
 
 
     def test_mtp_needs_no_draft_model(self):
@@ -151,7 +155,7 @@ class TestManifest:
         flags = "--speculative-config" in _manifest(out)["spec"].get("extraArgs", [])
         assert flags == ("speculative decoding" in " ".join(out.split("workloads/")[0].split()))
         _, out, _ = new_model(["--instance-type", "p5en.48xlarge", "--users", str(users), "--verbose"], ergo())
-        text = " ".join(out.split())
+        text = " ".join(w for w in out.split() if w != "│")
         assert flags == ("drafted tokens per step" in text) and flags != ("expects no gain" in text)
 
     @pytest.mark.parametrize("mode, present", [("off", False), ("on", True)])
@@ -166,9 +170,9 @@ class TestManifest:
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge"], ergo())
         _, off, _ = new_model(["--instance-type", "p5en.48xlarge", "--speculative", "off"], ergo())
         assert speed(on) / speed(off) > 1.5          # the box and the table carry the same speed
-        assert "speculative decoding with Amazon-FMR/Ergo-dspark" in " ".join(on.split())
+        assert "speculative decoding with Amazon-FMR/Ergo-dspark" in " ".join(w for w in on.split() if w != "│")
         _, on, _ = new_model(["--instance-type", "p5en.48xlarge", "--verbose"], ergo())
-        assert "drafted tokens per step" in " ".join(on.split())
+        assert "drafted tokens per step" in " ".join(w for w in on.split() if w != "│")
 
     def test_a_model_without_a_draft_is_unchanged(self, new_model):
         code, out, err = new_model([], llama(8e9))

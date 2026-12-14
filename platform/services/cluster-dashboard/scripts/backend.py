@@ -22,13 +22,14 @@ log = logging.getLogger("dashboard")
 
 # Python packages for the Remediator Job. The exact `name==version` pins stay
 # in this file: automated dependency updates look for them here.
-REMEDIATOR_PIP_PACKAGES = "psycopg[binary]==3.3.9 awslabs.eks-mcp-server==0.2.3"
+REMEDIATOR_PIP_PACKAGES = "psycopg[binary]==3.3.10 awslabs.eks-mcp-server==0.2.5"
 
 
 def build_remediator_job(investigation_id: str, settings: config.Settings | None = None) -> dict:
     s = settings or config.load()
     return pha_jobs.remediator_job(investigation_id, namespace=s.agent_namespace, python_image=s.python_image,
-                                   kubectl_version=s.kubectl_version, pip_packages=REMEDIATOR_PIP_PACKAGES)
+                                   kubectl_version=s.kubectl_version, pip_packages=REMEDIATOR_PIP_PACKAGES,
+                                   kiro_cli_version=s.kiro_cli_version or pha_jobs.DEFAULT_KIRO_CLI_VERSION)
 
 
 # ---------------------------------------------------------------------------
