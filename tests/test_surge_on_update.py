@@ -28,7 +28,9 @@ STRATEGY = ('${dyn(schema.spec.surgeOnUpdate ? {"type": "RollingUpdate", "rollin
             '{"maxSurge": "25%", "maxUnavailable": "25%"}} : {"type": "Recreate"})}')
 # A VLLMEndpoint can share a GPU (shared: true), and a shared model is always
 # Recreate (tests/test_shared_gpu_memory.py).
-STRATEGY_VLLM = STRATEGY.replace("schema.spec.surgeOnUpdate ?", "schema.spec.surgeOnUpdate && !schema.spec.shared ?")
+STRATEGY_VLLM = ('${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"}) : (schema.spec.shared ? '
+                 'dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}) : '
+                 'dyn({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}))}')
 
 
 @pytest.mark.parametrize("rgd, strategy", [("vllm-endpoint", STRATEGY_VLLM), ("llmd-endpoint", STRATEGY)])

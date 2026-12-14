@@ -65,12 +65,15 @@ def test_the_pool_time_slices_as_many_pods_as_the_recommender_assumes():
 # device cuda:0 (2.11/22.04 GiB) on startup is less than desired GPU memory    #
 # utilization (0.22, 4.85 GiB)" (reproduced on an L4 with vLLM v0.33.0,        #
 # 2026-12-14). The new pod crash-looped for good and the old one kept 90% of   #
-# the GPU from the next shared model. A rolling update without surge is not   #
-# enough: its new pod is created while the old one is still terminating.      #
-# Recreate starts the new pod once the old one is gone; kro switches a running #
-# Deployment to it and back (probe on kro 0.10.0, 2026-12-14).                 #
+# the GPU from the next shared model.                                          #
+#                                                                              #
+# No surge: the old pod stops before the new one is made. Not Recreate: a      #
+# Deployment made by v2026.12.1 carries the rollingUpdate defaults the API     #
+# server wrote, no apply can remove them, and kro failed to switch it to       #
+# Recreate ("spec.strategy.rollingUpdate: Forbidden", both E2E upgrade jobs,   #
+# 2026-12-14; reproduced on kro 0.10.0, where no surge switches cleanly).      #
 # --------------------------------------------------------------------------- #
-RECREATE = '{"type": "Recreate"}'
+NO_SURGE = '{"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}'
 DEFAULT = '{"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}'
 
 
@@ -82,4 +85,16 @@ def _strategy() -> str:
 
 
 def test_a_shared_model_is_updated_without_a_second_pod():
-    assert _strategy() == f"${{dyn(schema.spec.surgeOnUpdate && !schema.spec.shared ? {DEFAULT} : {RECREATE})}}"
+    assert f"schema.spec.shared ? dyn({NO_SURGE})" in _strategy()
+
+
+def test_a_shared_model_stays_a_rolling_update_so_a_v2026_12_1_deployment_can_take_it():
+    # The shared branch must not change the strategy type of a running Deployment.
+    shared_branch = _strategy().split("schema.spec.shared ?", 1)[1].split(") : dyn(", 1)[0]
+    assert '"type": "RollingUpdate"' in shared_branch and "Recreate" not in shared_branch
+
+
+def test_any_other_model_keeps_the_strategy_it_had():
+    s = _strategy()
+    assert f"dyn({DEFAULT})" in s
+    assert s.startswith('${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"})')
