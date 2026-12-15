@@ -1,0 +1,53 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: ergo-b300
+  namespace: inference
+spec:
+  model: Amazon-FMR/Ergo
+  image: vllm/vllm-openai@sha256:ce9a16ef7397842efaaaed5eaf41ac81a8c7eda3514bee23ebd9f8ffbe36b40b
+  gpuCount: 8
+  tensorParallelSize: 8
+  expertParallel: true
+  streamFromCache: true
+  maxModelLen: -1
+  minVramPerGpuGiB: 112
+  workerMemory: 588Gi
+  workerCpu: '64'
+  instanceType: p6-b300.48xlarge
+  replicas: 1
+  surgeOnUpdate: false
+  toolCallParser: ergo
+  reasoningParser: ergo
+  extraArgs:
+  - --override-generation-config
+  - '{"max_new_tokens": 131072}'
+  - --async-scheduling
+  - --tool-strict-level
+  - function
+  - --moe-backend
+  - deep_gemm_mega_moe
+  - --attention-backend
+  - FLASHINFER
+  - --kv-cache-dtype
+  - fp8
+  - --kv-cache-dtype-skip-layers
+  - sliding_window
+  - --enable-batch-sharded-sampling
+  - --max-num-seqs
+  - '64'
+  - --max-num-batched-tokens
+  - '8192'
+  - --attention-config
+  - '{"disable_flashinfer_q_quantization":true,"use_trtllm_attention":true,"flashinfer_balanced_decode":true,"flash_attn_balanced_decode":true}'
+  - --no-enable-prefix-caching
+  extraEnv:
+    VLLM_USE_RUST_FRONTEND: '1'
+    LD_LIBRARY_PATH: /usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib
+    VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: '2048'
+    VLLM_ENABLE_GEMM_RS: '1'
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+    RUNAI_STREAMER_OBJ_CONCURRENCY: '16'
+    RUNAI_STREAMER_CHUNK_BYTESIZE: '33554432'
+    RUNAI_STREAMER_MEMORY_LIMIT: '137438953472'
