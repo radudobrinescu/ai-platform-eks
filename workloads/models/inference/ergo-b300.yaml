@@ -9,14 +9,14 @@ spec:
   gpuCount: 8
   tensorParallelSize: 8
   expertParallel: true
-  streamFromCache: true
   maxModelLen: -1
   minVramPerGpuGiB: 112
   workerMemory: 588Gi
-  workerCpu: '64'
+  workerCpu: '12'
   instanceType: p6-b300.48xlarge
   replicas: 1
   surgeOnUpdate: false
+  hfCacheSize: 671Gi
   toolCallParser: ergo
   reasoningParser: ergo
   extraArgs:
@@ -48,6 +48,3 @@ spec:
     VLLM_ENABLE_GEMM_RS: '1'
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     VLLM_ENGINE_READY_TIMEOUT_S: '3600'
-    RUNAI_STREAMER_OBJ_CONCURRENCY: '16'
-    RUNAI_STREAMER_CHUNK_BYTESIZE: '33554432'
-    RUNAI_STREAMER_MEMORY_LIMIT: '137438953472'
