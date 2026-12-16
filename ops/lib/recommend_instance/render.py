@@ -384,7 +384,8 @@ def print_human(
     table, common, rows = alternatives_table(args, C, shown=banner_opt, everything=True)
     if table and is_fleet_mode:
         target = (f"{args.target_tok_s:.0f} tok/s or more each" if args.target_tok_s > 0 else "a usable speed each")
-        note = f"{args.target_users:,} users, {target} · {100 - int(args.utilization * 100)}% headroom for bursts"
+        headroom = 100 - round(args.utilization * 100)
+        note = f"{args.target_users:,} users, {target}" + (f" · {headroom}% headroom for bursts" if headroom > 0 else "")
         out += [""] + sp.section("Fleet options", note, table + [footnote], C)
     elif table:
         out += [""] + sp.section("Options", options_note(args, model, rows, common), table + [footnote], C)
