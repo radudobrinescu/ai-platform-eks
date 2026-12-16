@@ -163,13 +163,14 @@ class TestNewModel:
         _, out, _ = new_model([], ergo(), STOCKHOLM)
         spec = _manifest(out)["spec"]
         extra = spec["extraArgs"]
-        assert extra[extra.index("--moe-backend") + 1] == "marlin", "Ergo's routing needs Marlin experts on H200"
-        assert extra[extra.index("--all2all-backend") + 1] == "allgather_reducescatter"
+        # The H200 page's command (TP8): no MoE backend or all2all flag of its own.
+        assert spec["tensorParallelSize"] == 8 and "dataParallelSize" not in spec
+        assert "--moe-backend" not in extra and "--all2all-backend" not in extra
         env = spec["extraEnv"]
-        assert env["NCCL_CUMEM_ENABLE"] == "1"
-        # The recipe gives 1800 s; a 626 GB model gets the platform's hour.
+        assert env["VLLM_USE_RUST_FRONTEND"] == "1", "the recipe's own env stays"
+        # A 626 GB model gets the platform's hour.
         assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
-        assert env["LD_LIBRARY_PATH"].startswith("/usr/local/cuda/compat:"), "the recipe's own env stays"
+        assert "LD_LIBRARY_PATH" not in env, "the nodes' driver serves the build's CUDA 13.0"
         assert "deep_gemm_mega_moe" not in extra, "not the B300 layout's"
 
     def test_on_b300_its_own_flags(self, new_model):
