@@ -1,0 +1,38 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: ergo-h200-official2
+  namespace: inference
+spec:
+  model: Amazon-FMR/Ergo
+  image: vllm/vllm-openai:amazon-fmr-ergo
+  gpuCount: 8
+  tensorParallelSize: 8
+  dataParallelSize: 1
+  expertParallel: true
+  streamFromCache: true
+  maxModelLen: -1
+  minVramPerGpuGiB: 125
+  gpuNames:
+  - h200
+  workerMemory: 588Gi
+  workerCpu: '64'
+  replicas: 1
+  surgeOnUpdate: false
+  toolCallParser: ergo
+  reasoningParser: ergo
+  extraArgs:
+  - --override-generation-config
+  - '{"max_new_tokens": 131072}'
+  - --enable-prefix-caching
+  - --async-scheduling
+  - --tool-strict-level
+  - function
+  - --speculative-config
+  - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+  extraEnv:
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+    RUNAI_STREAMER_OBJ_CONCURRENCY: '16'
+    RUNAI_STREAMER_CHUNK_BYTESIZE: '33554432'
+    RUNAI_STREAMER_MEMORY_LIMIT: '137438953472'
