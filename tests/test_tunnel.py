@@ -18,7 +18,7 @@ TUNNEL = ROOT / "ops" / "lib" / "tunnel.sh"
 
 KUBECTL = """#!/usr/bin/env bash
 case "$*" in
-  "config view"*) echo "arn:aws:eks:us-west-2:111111111111:cluster/ai-platform-test" ;;
+  "config view"*) echo "ai-platform-test" ;;
   *"svc argocd-server"*)
     if [ -n "${STUB_ARGOCD:-}" ]; then echo 10.0.0.5; else
       echo 'Error from server (NotFound): services "argocd-server" not found' >&2; exit 1; fi ;;
