@@ -1,7 +1,13 @@
 {
   "version": "v2026.12.3",
   "previous": "v2026.12.2",
-  "kubernetes": { "supported": ["1.36", "1.37"], "recommended": "1.37" },
+  "kubernetes": {
+    "supported": [
+      "1.36",
+      "1.37"
+    ],
+    "recommended": "1.37"
+  },
   "required_tfvars": [],
   "manual_steps": [
     "Only if you deployed Amazon-FMR/Ergo with v2026.12.2: it did not start. After the upgrade, run ./platformctl new-model Amazon-FMR/Ergo --deploy again (add the --instance-type or other options you used); it shows the changes to the model's file before it writes it.",
