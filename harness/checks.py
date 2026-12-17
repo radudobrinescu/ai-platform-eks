@@ -71,6 +71,10 @@ MULTINODE_FALLBACK_TYPES = ("g6e.8xlarge",)
 # vLLM images ship NCCL's EFA plugin (aws-ofi-nccl) from v0.34.0; an older one
 # runs NCCL between the nodes over TCP sockets.
 VLLM_EFA_PLUGIN_SINCE = (0, 34, 0)
+# A model whose recipe on recipes.vllm.ai names its own image by tag: new-model must
+# write the build it checked (by digest) and know what that build accepts. Shown only,
+# never deployed (one node of it is 8 H200 or B300 GPUs).
+RECIPE_IMAGE_MODEL = "Amazon-FMR/Ergo"
 BEDROCK_SMOKE_MODEL = "nova-lite"
 BEDROCK_SMOKE_ALIAS = "e2e-smoke-nova-lite"
 BEDROCK_ATTR_ALIAS = "e2e-attr-nova-lite"
@@ -790,6 +794,38 @@ def chk_streamed_model(c: Ctx):
             undeploy_model(c, name)
 
 
+def _only_checked_images(c: Ctx) -> str | None:
+    if not _subject_has(c, "ops/lib/recommend_instance/image_check.py"):
+        return "the subject does not check recipe images (before v2026.12.3)"
+    # What it proves depends on the subject's code and the registry, not on mode or profile.
+    if c.mode and (c.mode, c.profile) != ("fresh", "self-managed"):
+        return "runs once per E2E run: in the fresh install, default profile"
+    return None
+
+
+_RECIPE_IMAGE_WARNINGS = ("options were not checked", "could not be resolved")
+
+
+def chk_recipe_image_checked(c: Ctx):
+    """new-model writes the image of RECIPE_IMAGE_MODEL's recipe pinned to the build it
+    checked, without a warning that the build is unknown or its options unchecked. v2026.12.2
+    shipped while that tag pointed to a build which rejected the recipe's options; when the
+    tag moves again, this fails until the new build is probed (ops/image/probe-image.sh)."""
+    r = c.subject.run("./platformctl", "new-model", RECIPE_IMAGE_MODEL, "--show-manifest", "--region", c.region,
+                      check=False, quiet=True)
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0:
+        return False, f"new-model {RECIPE_IMAGE_MODEL} --show-manifest failed ({r.returncode}): {redact(out.strip()[-300:])}"
+    m = re.search(r'^\s*image:\s*"?([^"\s]+)"?', out, flags=re.M)
+    image = m.group(1) if m else ""
+    problems = [f"the image {image or '(none)'} is not pinned to a build"] if "@sha256:" not in image else []
+    problems += [f"new-model says {w}" for w in _RECIPE_IMAGE_WARNINGS if w in " ".join(out.split())]
+    if problems:
+        return False, f"{RECIPE_IMAGE_MODEL}: " + "; ".join(problems) + " (probe the build: ops/image/probe-image.sh)"
+    name, _, digest = image.partition("@")
+    return True, f"{RECIPE_IMAGE_MODEL}'s recipe image pinned and checked: {name}@{digest[:19]}…"
+
+
 def _image_version(image: str) -> tuple[int, ...] | None:
     """(0, 34, 0) for ...vllm-openai:v0.34.0; None for a tag that is not a version."""
     m = re.search(r":v?(\d+)\.(\d+)\.(\d+)$", image.split("@", 1)[0])
@@ -1458,6 +1494,7 @@ CHECKS: list[tuple[str, str, object, object]] = [
     ("gateway",   "sso-single-sign-on-across-uis",  _sso_check("chk_single_sign_on"),          None),
     ("gateway",   "sso-openwebui-chat-cost-attributed", chk_sso_cost_attribution,              None),
     ("gitops",    "argocd-ui-identity-center-redirect", chk_argocd_sso,                        _only_managed),
+    ("inference", "recipe-image-pinned-and-checked", chk_recipe_image_checked, _only_checked_images),
     ("inference", "vllmendpoint-gpu-chat",          chk_gpu_model_roundtrip, None),
     ("inference", "vllmendpoint-streamed-from-s3",  chk_streamed_model,     _only_streaming),
     ("inference", "multinodeendpoint-two-node-chat", chk_multinode_model,   _only_multinode),
