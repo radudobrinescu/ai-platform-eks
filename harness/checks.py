@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import sso
+import tunnel
 from common import (
     NS_ARGOCD,
     NS_INFERENCE,
@@ -1417,6 +1418,10 @@ def chk_argocd_sso(c: Ctx):
     return sso.chk_argocd_sso_redirect(c, c.sso(), c.tf_output("argocd_url"))
 
 
+chk_platformctl_tunnel = tunnel.chk_platformctl_tunnel
+_only_working_tunnel = tunnel.only_working_tunnel
+
+
 def _only_managed(c: Ctx) -> str | None:
     return None if c.profile == "eks-capabilities" else "profile self-managed: the platform installs Argo CD itself (no Identity Center)"
 
@@ -1493,6 +1498,7 @@ CHECKS: list[tuple[str, str, object, object]] = [
     ("gateway",   "sso-wrong-password-rejected",    _sso_check("chk_wrong_password_rejected"), None),
     ("gateway",   "sso-single-sign-on-across-uis",  _sso_check("chk_single_sign_on"),          None),
     ("gateway",   "sso-openwebui-chat-cost-attributed", chk_sso_cost_attribution,              None),
+    ("gateway",   "platformctl-tunnel-every-ui-answers", chk_platformctl_tunnel,             _only_working_tunnel),
     ("gitops",    "argocd-ui-identity-center-redirect", chk_argocd_sso,                        _only_managed),
     ("inference", "recipe-image-pinned-and-checked", chk_recipe_image_checked, _only_checked_images),
     ("inference", "vllmendpoint-gpu-chat",          chk_gpu_model_roundtrip, None),
