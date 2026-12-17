@@ -128,8 +128,9 @@ It creates the Terraform state backend, the VPC, the cluster and every platform 
 ```
 
 The tunnel serves Open WebUI on http://localhost:8080, LiteLLM on http://localhost:4000, Langfuse on
-http://localhost:3000, the cluster dashboard on http://localhost:9090 and Argo CD on
-https://localhost:8090. Logins: [Sign-ins](#sign-ins).
+http://localhost:3000, the cluster dashboard on http://localhost:9090 and, when Argo CD is
+self-managed, Argo CD on https://localhost:8090 (with `eks_capabilities = true` its UI has its own
+URL: the `argocd_url` Terraform output). Logins: [Sign-ins](#sign-ins).
 
 **5. Add a Bedrock model** (no GPU; on the API within seconds of the sync).
 
