@@ -192,6 +192,16 @@ class TestNewModel:
         spec = _manifest(out)["spec"]
         assert "gpuNames" not in spec
 
+    def test_on_llm_d_an_explicit_instance_type_keeps_its_gpu_type(self, new_model):
+        # The llm-d kinds have no instanceType. Live (bench, 2026-12-17): with neither field, an
+        # H200 model that scaled to zero woke on a p6-b300 node, more than twice the price.
+        code, out, err = new_model(["--tier", "llm-d", "--instance-type", "p5en.48xlarge"], ergo(),
+                                   frozenset(i.name for i in catalog.INSTANCES))
+        assert code == 0, out + err
+        spec = _manifest(out)["spec"]
+        assert spec["gpuNames"] == ["h200"] and "instanceType" not in spec
+        assert "gpuNames: [h200]" in err
+
     def test_a_model_without_a_recipe_is_unchanged(self, new_model):
         _, out, _ = new_model([], llama(), STOCKHOLM)
         assert "gpuNames" not in _manifest(out)["spec"]
