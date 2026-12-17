@@ -53,7 +53,7 @@ spec:
           # newer refuse its ClickHouse migration 48 (ALTER TABLE ... MODIFY SETTING
           # enable_block_number_column / enable_block_offset_column), and Langfuse then
           # crash-loops on a dirty migration. Bisected 2026-12-11 with Langfuse 4.94.0.
-          image: clickhouse/clickhouse-server:26.8.59.11@sha256:f6360d71faa7a8c738407bc8af6451314ad4768d691624e74371d3de017ec5a6
+          image: clickhouse/clickhouse-server:26.8.67.13@sha256:a7433e771c6901904613a4a7d5c125319afea8eba2c6aa8665f0bcd10df70b6f
           ports:
             - name: http
               containerPort: 8123
