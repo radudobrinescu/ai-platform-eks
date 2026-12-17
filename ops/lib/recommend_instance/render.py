@@ -1057,10 +1057,15 @@ def build_endpoint_yaml(
     is_disagg = kind == "LLMDDisaggEndpoint"
     is_llmd = kind == "LLMDEndpoint"
     is_llmd_family = is_llmd or is_disagg
-    if getattr(args, "instance_type", None) and is_llmd_family:
+    # The llm-d kinds have no instanceType: they keep the instance's GPU type
+    # (gpuNames), or a model that scales to zero can wake on any large GPU.
+    pinned_gpu = (gpu_name(best.instance.gpu) if getattr(args, "instance_type", None) and is_llmd_family
+                  and getattr(best, "instance", None) is not None else "")
+    if pinned_gpu:
         sys.stderr.write(
-            f"warning: --instance-type {args.instance_type} applies to the vllm tier only; "
-            f"ignoring it for {kind} (the llm-d CRDs have no instanceType field).\n")
+            f"warning: --instance-type {args.instance_type} applies to the vllm tier only; {kind} has no "
+            f"instanceType field, so the manifest keeps its GPU type (gpuNames: [{pinned_gpu}]) and "
+            f"Karpenter picks the instance.\n")
     # shared time-slicing is a single-replica, non-llm-d feature.
     shared = (not scaling) and (not is_llmd_family) and best.total_gpus == 1 and best.shared_eligible
 
@@ -1148,6 +1153,8 @@ def build_endpoint_yaml(
     chosen_gpu = gpu_name(inst.gpu) if inst is not None else ""
     if chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
         lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
+    elif pinned_gpu:
+        lines.append(f"  gpuNames: [{pinned_gpu}]   # the GPU type of --instance-type; Karpenter picks the instance")
     wm_override = getattr(args, "worker_memory", None)
     if wm_override:
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
