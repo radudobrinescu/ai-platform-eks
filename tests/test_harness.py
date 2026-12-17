@@ -37,9 +37,9 @@ class TestRegistry:
         assert want, "could not parse domains from COMPATIBILITY.md"
         assert want <= set(checks.DOMAINS), f"domains without a check: {want - set(checks.DOMAINS)}"
 
-    def test_twenty_nine_unique_checks(self):
+    def test_thirty_unique_checks(self):
         names = [n for _, n, _, _ in checks.CHECKS]
-        assert len(names) == 29 and len(set(names)) == 29
+        assert len(names) == 30 and len(set(names)) == 30
         assert all(callable(fn) for _, _, fn, _ in checks.CHECKS)
 
     def test_gpu_check_runs_before_its_dependents(self):
@@ -1770,3 +1770,126 @@ class TestRecipeImageCheck:
                 is None) is runs
         old = checks.Ctx(subject=_Files({}), cluster="x")
         assert "does not check" in checks._only_checked_images(old)
+
+
+class _Tunnel:
+    """A started `platformctl tunnel`: its output so far, and whether it was stopped."""
+
+    def __init__(self, out="", exit_code=None):
+        self.out, self.exit_code, self.stopped = out, exit_code, False
+
+    def poll(self):
+        return self.exit_code
+
+    def output(self):
+        return self.out
+
+    def stop(self):
+        self.stopped = True
+
+
+FIXED_TUNNEL = {"ops/lib/tunnel.sh": 'echo "Terraform output argocd_url"'}
+
+
+class TestTunnelCheck:
+    """v2026.12.3: with EKS Managed Capabilities `platformctl tunnel` stopped at start (no
+    argocd-server Service) and no UI was reachable; E2E never ran the tunnel. The check starts
+    it as a forker does and asks every local port for an answer, in both profiles."""
+
+    def _run(self, profile, answers, tunnel=None):
+        import checks
+        tunnel = tunnel or _Tunnel("→ Starting SSM tunnels\n  ArgoCD:      managed by EKS ... argocd_url\n"
+                                   if profile == "eks-capabilities" else "  ArgoCD:      https://localhost:8090\n")
+        c = checks.Ctx(subject=_Files(FIXED_TUNNEL), cluster="x", profile=profile)
+        clock = iter(range(0, 10_000, 10))
+        ok, detail = checks.chk_platformctl_tunnel(
+            c, start=lambda _c: tunnel, probe=lambda port, scheme: answers.get(port),
+            sleep=lambda _s: None, clock=lambda: next(clock))
+        return ok, detail, tunnel
+
+    def test_self_managed_every_ui_and_argocd_answer(self):
+        ok, detail, tunnel = self._run("self-managed", {8080: 200, 4000: 200, 3000: 200, 9090: 302, 8090: 200})
+        assert ok and "8090" in detail and tunnel.stopped
+
+    def test_managed_the_four_uis_answer_and_argocd_is_named_not_forwarded(self):
+        ok, detail, tunnel = self._run("eks-capabilities", {8080: 200, 4000: 200, 3000: 200, 9090: 403})
+        assert ok and "argocd_url" in detail and tunnel.stopped
+
+    def test_a_ui_that_never_answers_fails(self):
+        ok, detail, tunnel = self._run("self-managed", {8080: 200, 4000: 200, 3000: 200, 9090: 302})
+        assert not ok and "8090" in detail and tunnel.stopped
+
+    def test_managed_without_the_argocd_url_hint_fails(self):
+        ok, detail, _ = self._run("eks-capabilities", {8080: 200, 4000: 200, 3000: 200, 9090: 302},
+                                  tunnel=_Tunnel("→ Starting SSM tunnels\n"))
+        assert not ok and "argocd_url" in detail
+
+    def test_a_tunnel_that_exits_fails_with_its_output(self):
+        ok, detail, _ = self._run("eks-capabilities", {}, tunnel=_Tunnel('services "argocd-server" not found', 1))
+        assert not ok and "exited (1)" in detail and "argocd-server" in detail
+
+    @pytest.mark.parametrize("profile, files, runs", [
+        ("self-managed", {}, True),
+        ("eks-capabilities", FIXED_TUNNEL, True),
+        ("eks-capabilities", {"ops/lib/tunnel.sh": "kubectl get svc argocd-server"}, False),
+    ])
+    def test_managed_runs_only_where_the_tunnel_handles_managed_argocd(self, profile, files, runs):
+        import checks
+        reason = checks._only_working_tunnel(checks.Ctx(subject=_Files(files), cluster="x", profile=profile))
+        assert (reason is None) is runs
+
+
+class TestTunnelProcessAndProbe:
+    """The parts of the tunnel check that touch the machine: the HTTP probe and stopping the
+    tunnel's whole process group (its SSM sessions are child processes)."""
+
+    def test_probe_reports_a_redirect_without_following_it_and_none_when_closed(self):
+        import http.server
+        import socket
+        import threading
+        import tunnel
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://example.invalid/login")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            assert tunnel.probe(server.server_port, "http") == 302
+        finally:
+            server.shutdown()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            closed = s.getsockname()[1]
+        assert tunnel.probe(closed, "http") is None
+
+    def test_stop_ends_the_tunnel_and_its_children(self, tmp_path):
+        import os
+        import time
+        import tunnel
+        child = tmp_path / "child.pid"
+        script = tmp_path / "platformctl"
+        script.write_text(f"#!/usr/bin/env bash\necho started \"$@\"\nsleep 300 &\necho $! > {child}\nwait\n")
+        script.chmod(0o755)
+        t = tunnel.Started(str(tmp_path), "e2etest", dict(os.environ))
+        for _ in range(50):
+            if child.exists() and child.read_text().strip():
+                break
+            time.sleep(0.1)
+        assert t.poll() is None and "started tunnel e2etest" in t.output()
+        pid = int(child.read_text())
+        t.stop()
+        assert t.poll() is not None
+        time.sleep(0.2)
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        assert not alive, "the tunnel's child process outlived stop()"
