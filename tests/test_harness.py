@@ -37,9 +37,9 @@ class TestRegistry:
         assert want, "could not parse domains from COMPATIBILITY.md"
         assert want <= set(checks.DOMAINS), f"domains without a check: {want - set(checks.DOMAINS)}"
 
-    def test_twenty_eight_unique_checks(self):
+    def test_twenty_nine_unique_checks(self):
         names = [n for _, n, _, _ in checks.CHECKS]
-        assert len(names) == 28 and len(set(names)) == 28
+        assert len(names) == 29 and len(set(names)) == 29
         assert all(callable(fn) for _, _, fn, _ in checks.CHECKS)
 
     def test_gpu_check_runs_before_its_dependents(self):
@@ -1712,3 +1712,61 @@ def test_diagnose_names_an_application_that_is_being_deleted(monkeypatch):
     out = checks.diagnose()
     assert "app models-inference: Synced/Healthy, being deleted since 2026-12-11T15:28:11Z" in out
     assert "teams" not in out
+
+
+class _Shown(_Files):
+    """A subject whose `./platformctl new-model ... --show-manifest` prints `out`."""
+
+    def __init__(self, out, rc=0, files=None):
+        super().__init__(files or {})
+        self.out, self.rc, self.region = out, rc, "us-west-2"
+
+    def run(self, *cmd, check=True, quiet=False):
+        import subprocess
+        self.calls.append(cmd)
+        return subprocess.CompletedProcess(list(cmd), self.rc, self.out, "")
+
+
+PINNED = '  image: "vllm/vllm-openai:amazon-fmr-ergo@sha256:' + "5f3a0b" + "0" * 58 + '"   # from the model\'s recipe\n'
+
+
+class TestRecipeImageCheck:
+    """v2026.12.2 shipped with Ergo's recipe image rebuilt under its tag: the new build rejected
+    the recipe's options and every pod stopped at argument parsing. The release E2E now asks the
+    subject's new-model for Ergo's manifest (no deploy, no GPU) and fails when the recipe's
+    build is not pinned or was not checked (ops/image/probe-image.sh)."""
+
+    def test_a_pinned_and_checked_image_passes(self):
+        import checks
+        c = checks.Ctx(subject=_Shown("── workloads/models/inference/ergo.yaml\n" + PINNED), cluster="x")
+        ok, detail = checks.chk_recipe_image_checked(c)
+        assert ok and "pinned and checked" in detail
+        assert c.subject.calls[0][:3] == ("./platformctl", "new-model", checks.RECIPE_IMAGE_MODEL)
+        assert "--show-manifest" in c.subject.calls[0] and "--deploy" not in c.subject.calls[0]
+
+    @pytest.mark.parametrize("out, why", [
+        ('  image: "vllm/vllm-openai:amazon-fmr-ergo"\n', "not pinned"),
+        (PINNED + "⚠ The recipe's options were not checked against sha256:5f3a0b…: ops/image/probe-image.sh x.\n",
+         "not checked"),
+        ('  image: "vllm/vllm-openai:amazon-fmr-ergo"\n⚠ vllm/vllm-openai:amazon-fmr-ergo could not be resolved to a '
+         "build\n", "could not be resolved"),
+    ])
+    def test_an_unpinned_or_unchecked_image_fails(self, out, why):
+        import checks
+        ok, detail = checks.chk_recipe_image_checked(checks.Ctx(subject=_Shown(out), cluster="x"))
+        assert not ok and why in detail
+
+    def test_a_new_model_failure_fails(self):
+        import checks
+        ok, detail = checks.chk_recipe_image_checked(checks.Ctx(subject=_Shown("boom", rc=1), cluster="x"))
+        assert not ok and "failed (1)" in detail
+
+    @pytest.mark.parametrize("mode, profile, runs", [("fresh", "self-managed", True), ("upgrade", "self-managed", False),
+                                                     ("fresh", "eks-capabilities", False)])
+    def test_it_runs_once_and_only_where_the_subject_checks_images(self, mode, profile, runs):
+        import checks
+        has = _Files({"ops/lib/recommend_instance/image_check.py": "def checked"})
+        assert (checks._only_checked_images(checks.Ctx(subject=has, cluster="x", profile=profile, mode=mode))
+                is None) is runs
+        old = checks.Ctx(subject=_Files({}), cluster="x")
+        assert "does not check" in checks._only_checked_images(old)
