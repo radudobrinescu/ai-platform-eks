@@ -3,7 +3,8 @@
 mistralai/NemoChonk-Flash-422B-A24B-Preview (2026-12-18) is Mistral's original
 checkpoint in Mistral's own format (params.json, consolidated-*.safetensors,
 tekken.json). new-model called it "a converted artifact" and told the user to
-point at the source model, which it already was.
+point at the source model, which it already was. It now reads that format
+(test_mistral_params.py); the other formats below it cannot size.
 """
 from __future__ import annotations
 
@@ -13,10 +14,6 @@ import urllib.error
 import pytest
 
 from recommend_instance import model as mod
-
-MISTRAL_FILES = ["params.json", "tekken.json", "consolidated.safetensors.index.json",
-                 "consolidated-00001-of-00013.safetensors", "README.md"]
-
 
 def _repo(monkeypatch, files: list[str] | None):
     """config.json answers 404; the repo's API answers with `files` (None: no such repo)."""
@@ -34,12 +31,6 @@ def _error(monkeypatch, files) -> str:
     with pytest.raises(SystemExit) as e:
         mod.fetch_model("org/model", None)
     return str(e.value)
-
-
-def test_a_mistral_format_checkpoint_is_named_and_not_called_converted(monkeypatch):
-    msg = _error(monkeypatch, MISTRAL_FILES)
-    assert "Mistral's own format (params.json" in msg and "does not read this format yet" in msg
-    assert "converted" not in msg and "GGUF" not in msg
 
 
 def test_a_gguf_repo_points_at_the_source_model(monkeypatch):

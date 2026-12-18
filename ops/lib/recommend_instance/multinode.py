@@ -324,6 +324,8 @@ def build_yaml(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption,
         gpu_layout = recipe.layouts.get(inst.gpu) if recipe else None
         extra = [*extra, *recipe_extra_args(recipe, user_flags | emitted, gpu_layout, inst.gpu)]
         env = recipe_env(recipe, gpu_layout, inst.gpu)
+    from .render import _format_flags
+    extra = [*extra, *_format_flags(model, args, extra)]
     if extra:
         lines.append("  extraArgs:   # raw vLLM flags appended to `vllm serve`")
         lines += [f"    - {_yaml_scalar(a)}" for a in extra]

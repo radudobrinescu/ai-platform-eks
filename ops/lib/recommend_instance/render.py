@@ -902,6 +902,15 @@ def _yaml_scalar(v: str) -> str:
     return json.dumps(v)
 
 
+def _format_flags(model, args, given: list[str]) -> list[str]:
+    """The flags that make vLLM read a checkpoint in Mistral's own format
+    (params.json), unless given already (by the user or the recipe)."""
+    if getattr(model, "checkpoint_format", "") != "mistral":
+        return []
+    from . import mistral_params
+    return mistral_params.serve_flags(flag_names(given), bool(getattr(args, "stream_from_cache", False)))
+
+
 def _expand_extra_args(raw: list) -> list[str]:
     """Turn --extra-arg values into an ordered token list. A value that is a
     JSON array (starts with '[') is parsed and its elements are appended in
@@ -1285,6 +1294,7 @@ def build_endpoint_yaml(
     # role's own rendered flags, so decode-only flags (e.g. FULL_DECODE_ONLY)
     # are not silently applied to prefill, and vice versa.
     extra = [*extra, *([] if roles else recipe_extra_args(recipe, user_flags | emitted, layout, gpu))]
+    extra = [*extra, *_format_flags(model, args, extra)]
     if (not roles and getattr(args, "speculative_on", False)
             and speculative.SPECULATIVE_FLAG not in user_flags):
         extra += list(recipe.speculative)
