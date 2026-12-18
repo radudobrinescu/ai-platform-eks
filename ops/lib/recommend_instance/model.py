@@ -210,6 +210,19 @@ def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
     return tuple(sorted(found))
 
 
+def _no_config_reason(files: list[str]) -> str:
+    """What a repo without config.json holds, from its file names, and what to do."""
+    names = [f.rsplit("/", 1)[-1] for f in files]
+    if "params.json" in names:
+        return ("it is a checkpoint in Mistral's own format (params.json, consolidated-*.safetensors). "
+                "new-model does not read this format yet.")
+    if any(n.endswith(".gguf") for n in names):
+        return "it holds GGUF files, a converted copy. Point new-model at the source model the GGUF was made from."
+    if any(n.endswith(".onnx") for n in names):
+        return "it holds ONNX files, a converted copy. Point new-model at the source model it was exported from."
+    return "new-model sizes a model from its config.json (the Hugging Face transformers format)."
+
+
 def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     """Resolve model architecture + parameter count from HuggingFace."""
     print(f"  Fetching {model_id} from HuggingFace...", end="", flush=True,
@@ -226,17 +239,13 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
                      f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
         if e.code == 404:
             # Distinguish "model doesn't exist" from "model exists but has no
-            # config.json" (typical for GGUF-only repos, ONNX exports, etc).
+            # config.json", and say what the repo holds instead.
             try:
-                _http_get_json(HF_API.format(model_id), token)
-                sys.exit(
-                    f"error: {model_id} exists on HuggingFace but has no config.json "
-                    f"(typical for GGUF/ONNX/quant-only repos). The recommender needs "
-                    f"the original transformer config — point to the source HF model "
-                    f"instead of the converted artifact."
-                )
+                info = _http_get_json(HF_API.format(model_id), token)
             except Exception:
                 sys.exit(f"error: model {model_id!r} not found on HuggingFace.")
+            files = [str(s.get("rfilename", "")) for s in info.get("siblings") or []]
+            sys.exit(f"error: {model_id} exists on HuggingFace but has no config.json: {_no_config_reason(files)}")
         sys.exit(f"error: failed to fetch config.json for {model_id}: {e}")
     except urllib.error.URLError as e:
         sys.exit(f"error: network failure fetching {model_id}: {e.reason}")
