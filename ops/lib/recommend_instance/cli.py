@@ -560,6 +560,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"error: --vllm-image {args.vllm_image!r} is not a valid container image reference "
                  f"(expected e.g. vllm/vllm-openai:v0.40.0 or registry.example.com/org/vllm@sha256:...).")
     model = fetch_model(args.model, args.hf_token)
+    if model.recipe_base:
+        from . import vllm_recipes
+        vllm_recipes.register_base(model.model_id, model.recipe_base)
     args.seq, args.max_model_len, too_long = context.resolve(args.seq, model.max_position, model.rope_scaled)
     if too_long:
         sys.exit(f"error: {too_long}")

@@ -299,7 +299,8 @@ def recipe_gpu_warning(model, recipe, pick: Candidate, region: str) -> str:
     same = [g.split()[0] for g in listed if _CAPABILITY.get(g) == _CAPABILITY.get(pick.instance.gpu)]
     how = (f"{gpu} has the same GPU architecture as the recipe's {same[0]}" if same
            else f"{gpu} is not a GPU the recipe was written for")
-    return (f"{model.model_id.split('/')[-1]}'s recipe was published for {names}; {where}. {how}: its settings "
+    from .vllm_recipes import page_of
+    return (f"{page_of(model.model_id).split('/')[-1]}'s recipe was published for {names}; {where}. {how}: its settings "
             f"may need changes on this GPU.")
 
 

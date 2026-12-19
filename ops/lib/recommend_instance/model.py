@@ -78,6 +78,8 @@ class ModelSpec:
     # could not be read: decides whether a tool-call parser can start.
     special_tokens:          tuple[str, ...] | None = None
     chat_markers:            tuple[str, ...] | None = None   # parsers.MARKERS in the chat template
+    recipe_base:             str = ""        # the card's base model whose recipe fits (recipe_base)
+    pipeline_tag:            str = ""        # Hugging Face's task for the model
     # "mistral": the checkpoint is in Mistral's own format (params.json,
     # consolidated-*.safetensors, tekken.json); vLLM reads it with
     # --config-format/--tokenizer-mode/--load-format mistral. "": config.json.
@@ -269,6 +271,40 @@ def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
     return tokenizer_facts(model_id, token, set())[0]
 
 
+# A card's base_model this relation names does not share the weights' recipe.
+_NOT_A_RECIPE_BASE = ("adapter", "merge")
+
+
+def _shape(cfg: dict) -> tuple:
+    if isinstance(cfg.get("text_config"), dict):
+        cfg = {**cfg, **cfg["text_config"]}
+    heads = arch._int(cfg, "num_attention_heads", "n_head")
+    return ((cfg.get("architectures") or [""])[0], arch.num_layers(cfg), arch._int(cfg, "hidden_size", "n_embd"),
+            heads, arch._int(cfg, "num_key_value_heads", default=heads))
+
+
+def recipe_base(model_id: str, info: dict, cfg: dict, token: str | None) -> str:
+    """The model card's base model, when its recipe fits this model: one model
+    with a valid id, not an adapter or a merge, of the same architecture and
+    shape (its own config.json). "" otherwise. The card is external data:
+    nothing but the id is taken from it."""
+    from .paths import is_valid_hf_model_id
+    card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
+    base = card.get("base_model")
+    if isinstance(base, list):
+        base = base[0] if len(base) == 1 else None
+    if (not isinstance(base, str) or base == model_id or not is_valid_hf_model_id(base)
+            or card.get("base_model_relation") in _NOT_A_RECIPE_BASE):
+        return ""
+    try:
+        base_cfg = _http_get_json(HF_RAW_CONFIG.format(base), token)
+    except Exception:  # noqa: BLE001 - gated, absent or unreachable: no base
+        return ""
+    if not isinstance(base_cfg, dict) or _shape(base_cfg) != _shape(cfg):
+        return ""
+    return base
+
+
 def _no_config_reason(files: list[str]) -> str:
     """What a repo without config.json holds, from its file names, and what to do."""
     names = [f.rsplit("/", 1)[-1] for f in files]
@@ -379,6 +415,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     params: int | None = None
     gated = False
     files: set[str] = set()
+    info: dict[str, Any] = {}
     try:
         info = _http_get_json(HF_API.format(model_id), token)
         gated = info.get("gated") not in (None, False, "false", "")
@@ -461,6 +498,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
 
     active, experts = _active_and_experts(cfg, params, facts, is_moe, num_experts, active_experts)
     tokens, markers = tokenizer_facts(model_id, token, files)
+    info = info if isinstance(info, dict) else {}
+    base = recipe_base(model_id, info, cfg, token)
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -483,6 +522,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         has_remote_code=bool(cfg.get("auto_map")),
         special_tokens=tokens,
         chat_markers=markers,
+        recipe_base=base,
+        pipeline_tag=str(info.get("pipeline_tag") or ""),
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
         active_params=int(arch.reconcile_active(active, arch.named_active_params(model_id))) if active else 0,
