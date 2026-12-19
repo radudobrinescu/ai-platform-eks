@@ -148,6 +148,23 @@ def _modelopt_quantization(model_id: str, token: str | None) -> dict[str, Any] |
     return {"quant_method": "modelopt", "quant_algo": str(q["quant_algo"])}
 
 
+def weight_files(names: list[str]) -> list[str]:
+    """The .safetensors files vLLM loads: those at the top of the repo (gpt-oss
+    ships its weights again under original/). A Mistral repo can hold them
+    twice, as consolidated*.safetensors and as Hugging Face shards; vLLM loads
+    the shards unless the repo has only the consolidated files."""
+    tops = sorted(n for n in names if n.endswith(".safetensors") and "/" not in n)
+    shards = [n for n in tops if not n.startswith("consolidated")]
+    return shards or tops
+
+
+def _checkpoint_facts(model_id: str, token: str | None, files: list[str], num_experts: int):
+    """The checkpoint's parameters by role and its weight format, from its
+    safetensors headers (checkpoint.py); None when they cannot be read."""
+    from . import checkpoint
+    return checkpoint.read_checkpoint(model_id, weight_files(files), token, _SSL_CONTEXT, num_experts)
+
+
 def _checkpoint_bytes(model_id: str, token: str | None) -> int:
     """Size on disk of a checkpoint's weights: the sum of the repo's
     *.safetensors files (what a node downloads and holds), else the safetensors
@@ -155,14 +172,8 @@ def _checkpoint_bytes(model_id: str, token: str | None) -> int:
     GB of files). 0 if unknown."""
     try:
         info = _http_get_json(HF_API.format(model_id) + "?blobs=true", token)
-        # Only the files at the top of the repo: vLLM loads those (gpt-oss also
-        # ships its weights again under original/). A Mistral repo holds the
-        # weights twice, as consolidated*.safetensors (Mistral's format) and as
-        # Hugging Face shards: vLLM loads one of the two.
-        tops = [s for s in info.get("siblings") or []
-                if str(s.get("rfilename", "")).endswith(".safetensors") and "/" not in str(s.get("rfilename"))]
-        shards = [s for s in tops if not str(s["rfilename"]).startswith("consolidated")]
-        files = sum(int(s.get("size") or 0) for s in (shards or tops))
+        chosen = set(weight_files([str(s.get("rfilename", "")) for s in info.get("siblings") or []]))
+        files = sum(int(s.get("size") or 0) for s in info.get("siblings") or [] if s.get("rfilename") in chosen)
         if files > 0:
             return files
     except Exception:
@@ -222,6 +233,30 @@ def _no_config_reason(files: list[str]) -> str:
     if any(n.endswith(".onnx") for n in names):
         return "it holds ONNX files, a converted copy. Point new-model at the source model it was exported from."
     return "new-model sizes a model from its config.json (the Hugging Face transformers format)."
+
+
+# Formats the headers name better than a config (two values per byte + scales).
+FP4_FORMATS = ("nvfp4", "mxfp4")
+HEADER_FORMATS = (*FP4_FORMATS, "fp8")
+# A dense model whose checkpoint holds this share or more that no text token
+# reads (a vision tower, lookup tables, draft heads) is sized by what is read.
+_DENSE_UNREAD_SHARE = 0.05
+
+
+def _active_and_experts(cfg: dict[str, Any], params: int, facts, is_moe: bool, num_experts: int,
+                        active_experts: int) -> tuple[int, int]:
+    """(parameters one token reads, 0: all of them; parameters of all routed
+    experts). From the checkpoint's tensors when they were read, else from the
+    config's expert sizes (arch.moe)."""
+    if facts is not None and is_moe and facts.expert_params:
+        return facts.active_params(num_experts, active_experts), facts.expert_params
+    if facts is not None and not is_moe and facts.total_params:
+        unread = facts.lookup_params + facts.side_params
+        return (facts.always_params, 0) if unread >= _DENSE_UNREAD_SHARE * facts.total_params else (0, 0)
+    if not is_moe:
+        return 0, 0
+    moe_facts = arch.moe(cfg, params)
+    return moe_facts.active_params, moe_facts.expert_params
 
 
 def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -299,6 +334,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     # 2. Parameter count — try HF's reported safetensors total first.
     params: int | None = None
     gated = False
+    files: set[str] = set()
     try:
         info = _http_get_json(HF_API.format(model_id), token)
         gated = info.get("gated") not in (None, False, "false", "")
@@ -330,6 +366,12 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     except Exception:
         pass
 
+    # The checkpoint itself: its tensors say what one token reads and how the
+    # weights are stored (checkpoint.py). None: sized from the config as before.
+    facts = _checkpoint_facts(model_id, token, sorted(files), num_experts)
+    if facts is not None and facts.total_params > 1_000_000:
+        params = facts.total_params
+
     # A Mistral-format checkpoint: Hugging Face counts no parameters; its name states them.
     if not params and mistral is not None and arch.named_total_params(model_id):
         params = int(arch.named_total_params(model_id))
@@ -359,14 +401,21 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
                         "precision is unknown; pass --quant with it (e.g. --quant int4)")
     elif mistral is not None and not ckpt_quant:
         # No size class in params.json (NemoChonk; Large 4's mixed precision):
-        # from the checkpoint's bits per parameter. vLLM serves it as stored.
-        ckpt_quant = mistral_params.size_class(mistral, ckpt_bytes, params)
+        # the headers' format, else the checkpoint's bits per parameter. vLLM
+        # serves it as stored.
+        stored = facts.weight_format if facts is not None and facts.weight_format in HEADER_FORMATS else ""
+        ckpt_quant = stored or mistral_params.size_class(mistral, ckpt_bytes, params)
         ckpt_method = ckpt_method or ("mistral" if ckpt_quant else "")
+    if ckpt_method and facts is not None and facts.weight_format in FP4_FORMATS:
+        # A 4-bit float checkpoint the config calls int4 (compressed-tensors,
+        # ModelOpt) or names by its other layers (DeepSeek-V4.1: fp8, its
+        # experts MXFP4): the headers say which.
+        ckpt_quant = facts.weight_format
     if ckpt_method and not ckpt_bytes:
         warnings.append(f"checkpoint is quantized ({ckpt_method}) but its size on disk is unknown; "
                         f"sizing from the parameter count")
 
-    moe_facts = arch.moe(cfg, params)
+    active, experts = _active_and_experts(cfg, params, facts, is_moe, num_experts, active_experts)
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -390,9 +439,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         special_tokens=special_tokens(model_id, token),
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
-        active_params=int(arch.reconcile_active(moe_facts.active_params, arch.named_active_params(model_id)))
-        if is_moe else 0,
-        expert_params=moe_facts.expert_params if is_moe else 0,
+        active_params=int(arch.reconcile_active(active, arch.named_active_params(model_id))) if active else 0,
+        expert_params=experts,
         gated=gated,
         checkpoint_format="mistral" if mistral is not None else "",
     )
