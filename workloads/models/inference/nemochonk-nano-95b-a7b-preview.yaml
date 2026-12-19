@@ -7,6 +7,7 @@ spec:
   model: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
   image: "vllm/vllm-openai:nightly@sha256:d10d253b820ba8ff78da6e3f5a0f79c21f32ca4b68dc6b21b81aa56504e1cd3c"   # from the model's recipe
   gpuCount: 8
+  tensorParallelSize: 1
   dataParallelSize: 8   # from the model's recipe
   maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
   minVramPerGpuGiB: 79
