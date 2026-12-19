@@ -27,7 +27,7 @@ def held_tokens(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args
     """Tokens of KV cache the group holds for one request."""
     lay = deployed(opt, model, args)
     return kv_capacity_tokens(model, lay.kv_quant, opt.nodes * opt.instance.total_vram_gb,
-                              weights_gb=vram.weights_gb, tp=lay.tp)
+                              weights_gb=vram.weights_gb, tp=lay.tp, gpus=opt.nodes * opt.instance.num_gpus)
 
 
 def speed_text(model: ModelSpec, vram: VramEstimate, opt: MultiNodeOption, args) -> str:
