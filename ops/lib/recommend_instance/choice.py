@@ -21,8 +21,9 @@ and the output showed alternatives for one of them):
    for (closeness), the speed for one user and at the load, the price, and
    what makes it hard to get (several nodes, a Capacity Block).
 4. The pick (choose). A recipe with its own vLLM image ties the model to the
-   hardware its kernels were built for (pins_hardware): the closest GPUs come
-   first. Then one node before a group, a group that runs the recipe's own
+   hardware its kernels were built for (pins_hardware): its own GPUs come
+   first, then those with their compute capability, unless the own GPUs cost
+   far more (_pins_own_gpus: a model one H100 holds is not put on 8 x H200). Then one node before a group, a group that runs the recipe's own
    multi-node layout before one that does not, and the cheapest at a usable
    speed. A recipe on the platform's image keeps the cheapest usable choice;
    closeness is only shown.
@@ -187,8 +188,27 @@ def _follows(model, recipe, group, follows_recipe) -> bool:
     return follows_recipe(model, group)
 
 
-def _rank(c: Candidate, pins: bool) -> tuple:
-    return (*c.blocked, c.closeness if pins and c.closeness is not None else 0)
+def _rank(c: Candidate, pins: bool, own_first: bool = True) -> tuple:
+    """A pinning recipe: its own GPUs first, then those with their compute
+    capability (the same kernels), then the rest. `own_first` False: the first
+    two alike (see _pins_own_gpus)."""
+    if not pins or c.closeness is None:
+        return (*c.blocked, 0)
+    level = c.closeness if own_first or c.closeness != RECIPE_GPU else RECIPE_ARCHITECTURE
+    return (*c.blocked, level)
+
+
+def _pins_own_gpus(cands: list[Candidate]) -> bool:
+    """Whether the recipe's own GPUs keep first place: yes, unless the cheapest
+    of them that is usable costs more than MAX_FLOOR_PREMIUM times a usable
+    one with their compute capability. EC2 sells H200 only as 8 GPUs: ZAYA1.5-8B
+    and NemoChonk-Nano, which one H100 holds, were put on 8 x H200 ($63/h
+    against $6.88/h; until 2026-12-19)."""
+    def cheapest(level):
+        return min((c.price_usd_h for c in cands if c.closeness == level and c.usable and not any(c.blocked)),
+                   default=None)
+    own, near = cheapest(RECIPE_GPU), cheapest(RECIPE_ARCHITECTURE)
+    return own is None or near is None or own <= near * MAX_FLOOR_PREMIUM
 
 
 def choose(cands: list[Candidate], *, pins: bool) -> Candidate | None:
@@ -199,8 +219,9 @@ def choose(cands: list[Candidate], *, pins: bool) -> Candidate | None:
     the recipe's multi-node layout first), the cheapest; else the cheapest."""
     if not cands:
         return None
-    best = min(_rank(c, pins) for c in cands)
-    pool = sorted((c for c in cands if _rank(c, pins) == best), key=lambda c: (c.price_usd_h, c.gpus))
+    own_first = _pins_own_gpus(cands)
+    best = min(_rank(c, pins, own_first) for c in cands)
+    pool = sorted((c for c in cands if _rank(c, pins, own_first) == best), key=lambda c: (c.price_usd_h, c.gpus))
     nodes = [c for c in pool if c.group is None]
     groups = sorted((c for c in pool if c.group is not None), key=lambda c: (not c.follows_recipe, c.price_usd_h))
     usable = [c for c in nodes if c.usable]
