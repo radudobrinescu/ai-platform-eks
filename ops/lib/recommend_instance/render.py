@@ -700,6 +700,13 @@ ROUTING_EFFICIENCY = {"prefix": 0.75, "throughput": 0.90, "latency": 0.85, "bala
 COLD_START_NODE_S, COLD_START_IMAGE_S, COLD_START_ENGINE_S = 120, 180, 210
 STREAM_GIB_S, DOWNLOAD_GIB_S = 0.85, 0.15
 COLD_START_MIN_S, COLD_START_MAX_S = 600, 900
+# Host memory each data-parallel engine beyond the first adds to workerMemory:
+# its own GPU worker, engine core and API server (1.6-9 GiB resident each) and
+# shared memory. Measured on bench, 2026-12-19: NemoChonk-Nano (59 GiB of
+# weights) as DP8 on p5en.48xlarge peaked at 144 GiB (50.7 anon, 34.2 shmem,
+# the rest page cache); weights + 4 (63 Gi) was OOMKilled while starting.
+DP_ENGINE_HOST_GIB = 12
+
 SCALE_TO_ZERO_MIN_S = 600   # the LLMDEndpoint default idle time before the last replica stops
 
 
@@ -1087,7 +1094,10 @@ def build_endpoint_yaml(
         disagg, roles = require_disaggregated(model, recipe, best, args)
     else:
         disagg, roles = None, {}
-    if deployed.tp > 1:
+    # The serving kinds read a missing tensorParallelSize as gpuCount: a
+    # data-parallel-only layout (DP8, one engine per GPU) must say TP 1, or
+    # vLLM starts TP8 x DP8 on 8 GPUs (tests/test_data_parallel_only.py).
+    if deployed.tp > 1 or deployed.dp > 1:
         lines.append(f"  tensorParallelSize: {deployed.tp}")
     if deployed.dp > 1:
         lines.append(f"  dataParallelSize: {deployed.dp}" + ("   # from the model's recipe" if layout else ""))
@@ -1126,7 +1136,10 @@ def build_endpoint_yaml(
     if wm_override:
         lines.append(f'  workerMemory: "{_valid_quantity(wm_override, "--worker-memory")}"   # set via --worker-memory')
     else:
-        lines.append(f'  workerMemory: "{worker_mem_gib}Gi"')
+        extra_engines = max(0, deployed.dp - 1)
+        note = f"   # weights + 4 GiB, and {DP_ENGINE_HOST_GIB} GiB for each of {extra_engines} more engines" \
+            if extra_engines else ""
+        lines.append(f'  workerMemory: "{worker_mem_gib + extra_engines * DP_ENGINE_HOST_GIB}Gi"{note}')
     streams_large = bool(getattr(args, "stream_from_cache", False)) and vram.weights_gb >= STREAM_ADVICE_MIN_GIB
     cpu_line = worker_cpu_line(kind, best.total_gpus, deployed.dp,
                                inst.vcpu if inst is not None else None, args, streams_large=streams_large,
