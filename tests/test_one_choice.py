@@ -87,8 +87,19 @@ class TestChoose:
     def test_the_recipes_gpu_first_when_it_pins_the_hardware(self):
         near = cand("p6-b200.48xlarge", 100, 200, level=choice.RECIPE_ARCHITECTURE)
         own = cand("p6-b300.48xlarge", 140, 200, level=choice.RECIPE_GPU)
-        assert choice.choose([near, own], pins=True) is own
-        assert choice.choose([near, own], pins=False) is near          # else the cheapest
+        other = cand("g7e.48xlarge", 33, 150, level=choice.OTHER_GPU)
+        assert choice.choose([near, own, other], pins=True) is own
+        assert choice.choose([near, other], pins=True) is near           # its kernels, before another GPU
+        assert choice.choose([near, own, other], pins=False) is other   # else the cheapest
+
+    def test_one_h100_before_eight_h200_for_a_model_one_gpu_holds(self):
+        """ZAYA1.5-8B and NemoChonk-Nano (2026-12-19): recipes verified on H200, which
+        EC2 sells only as 8 GPUs ($63/hr); one H100 holds either ($6.88/hr)."""
+        h200 = cand("p5en.48xlarge", 63.3, 408, level=choice.RECIPE_GPU)
+        h100 = cand("p5.4xlarge", 6.88, 349, level=choice.RECIPE_ARCHITECTURE)
+        assert choice.choose([h200, h100], pins=True) is h100
+        slow = cand("p5.4xlarge", 6.88, 3, level=choice.RECIPE_ARCHITECTURE, usable=False)
+        assert choice.choose([h200, slow], pins=True) is h200          # unless that one is too slow
 
     def test_one_node_before_a_cheaper_group(self):
         node = cand("p5e.48xlarge", 63, 89, level=choice.RECIPE_GPU)

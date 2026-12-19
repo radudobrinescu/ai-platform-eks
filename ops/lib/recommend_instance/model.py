@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import sys
@@ -77,6 +78,9 @@ class ModelSpec:
     # The tokenizer's special tokens (tokenizer_config.json), or None when they
     # could not be read: decides whether a tool-call parser can start.
     special_tokens:          tuple[str, ...] | None = None
+    chat_markers:            tuple[str, ...] | None = None   # parsers.MARKERS in the chat template
+    recipe_base:             str = ""        # the card's base model whose recipe fits (recipe_base)
+    pipeline_tag:            str = ""        # Hugging Face's task for the model
     # "mistral": the checkpoint is in Mistral's own format (params.json,
     # consolidated-*.safetensors, tekken.json); vLLM reads it with
     # --config-format/--tokenizer-mode/--load-format mistral. "": config.json.
@@ -203,16 +207,33 @@ def _rope_scaled(cfg: dict) -> bool:
         return False
 
 
-def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
-    """The special tokens the model's tokenizer declares (tokenizer_config.json:
-    added_tokens_decoder and the named bos/eos/... tokens), or None when the
-    file cannot be read (unknown, not "none")."""
+MAX_TEMPLATE_BYTES = 1_000_000       # the largest templates seen are ~20 KB
+
+
+def _http_get_text(url: str, token: str | None, limit: int) -> str | None:
+    """A text file of at most `limit` bytes, or None (absent, too large, unreadable)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "recommend-instance/1.0"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
     try:
-        cfg = _http_get_json(HF_RAW_TOKENIZER_CONFIG.format(model_id), token)
-    except Exception:  # noqa: BLE001 - absent, gated or unreachable: unknown
+        with urllib.request.urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
+            raw = resp.read(limit + 1)
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
         return None
-    if not isinstance(cfg, dict):
-        return None
+    return raw.decode("utf-8", errors="replace") if len(raw) <= limit else None
+
+
+def _template_text(value) -> str | None:
+    """tokenizer_config.json's chat_template: a string, or a list of named ones."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [t.get("template") for t in value if isinstance(t, dict) and isinstance(t.get("template"), str)]
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def _tokens_of(cfg: dict) -> tuple[str, ...]:
     found: set[str] = set()
     for entry in (cfg.get("added_tokens_decoder") or {}).values():
         if isinstance(entry, dict) and isinstance(entry.get("content"), str):
@@ -223,6 +244,68 @@ def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
             if isinstance(content, str) and content:
                 found.add(content)
     return tuple(sorted(found))
+
+
+def tokenizer_facts(model_id: str, token: str | None,
+                    files: set[str]) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """(special tokens, chat-template markers) from tokenizer_config.json and,
+    when that has no template, chat_template.jinja. Either is None when it
+    cannot be read (unknown, not "none"). The template is searched for fixed
+    strings only (parsers.MARKERS), never rendered."""
+    from .parsers import template_markers
+    try:
+        cfg = _http_get_json(HF_RAW_TOKENIZER_CONFIG.format(model_id), token)
+    except Exception:  # noqa: BLE001 - absent, gated or unreachable: unknown
+        cfg = None
+    if not isinstance(cfg, dict):
+        cfg = None
+    template = _template_text(cfg.get("chat_template")) if cfg else None
+    if template is None and "chat_template.jinja" in files:
+        template = _http_get_text(HF_RAW_FILE.format(model_id, "chat_template.jinja"), token, MAX_TEMPLATE_BYTES)
+    return (_tokens_of(cfg) if cfg is not None else None), template_markers(template)
+
+
+def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
+    """The special tokens the model's tokenizer declares (tokenizer_config.json:
+    added_tokens_decoder and the named bos/eos/... tokens), or None when the
+    file cannot be read (unknown, not "none")."""
+    return tokenizer_facts(model_id, token, set())[0]
+
+
+# A card's base_model this relation names does not share the weights' recipe.
+_NOT_A_RECIPE_BASE = ("adapter", "merge")
+
+
+def _shape(cfg: dict) -> tuple:
+    if isinstance(cfg.get("text_config"), dict):
+        cfg = {**cfg, **cfg["text_config"]}
+    heads = arch._int(cfg, "num_attention_heads", "n_head")
+    return ((cfg.get("architectures") or [""])[0], arch.num_layers(cfg), arch._int(cfg, "hidden_size", "n_embd"),
+            heads, arch._int(cfg, "num_key_value_heads", default=heads), arch._int(cfg, "vocab_size"),
+            arch._int(cfg, "intermediate_size"), arch._int(cfg, "moe_intermediate_size"),
+            arch.moe(cfg, params=1).experts)
+
+
+def recipe_base(model_id: str, info: dict, cfg: dict, token: str | None) -> str:
+    """The model card's base model, when its recipe fits this model: one model
+    with a valid id, not an adapter or a merge, of the same architecture and
+    shape (its own config.json). "" otherwise. The card is external data:
+    nothing but the id is taken from it."""
+    from .paths import is_valid_hf_model_id
+    card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
+    base = card.get("base_model")
+    if isinstance(base, list):
+        base = base[0] if len(base) == 1 else None
+    if (not isinstance(base, str) or base == model_id or not is_valid_hf_model_id(base)
+            or card.get("base_model_relation") in _NOT_A_RECIPE_BASE):
+        return ""
+    try:
+        base_cfg = _http_get_json(HF_RAW_CONFIG.format(base), token)
+    except Exception:  # noqa: BLE001 - gated, absent or unreachable: no base
+        return ""
+    if not isinstance(base_cfg, dict) or _shape(base_cfg) != _shape(cfg):
+        return ""
+    return base
 
 
 def _no_config_reason(files: list[str]) -> str:
@@ -259,6 +342,23 @@ def _active_and_experts(cfg: dict[str, Any], params: int, facts, is_moe: bool, n
     return moe_facts.active_params, moe_facts.expert_params
 
 
+def _stop_if_not_served(model_id: str, token: str | None, info: dict | None = None,
+                        architecture: str = "") -> None:
+    """Exit with what the model is when its Hugging Face task is one the
+    platform does not serve (tasks.py); the repo's API entry is read when
+    `info` is not given (it answers for a gated repo too)."""
+    from .tasks import refusal
+    if info is None:
+        try:
+            info = _http_get_json(HF_API.format(model_id), token)
+        except Exception:  # noqa: BLE001 - unknown: the caller says what it knows
+            return
+    if isinstance(info, dict):
+        message = refusal(model_id, str(info.get("pipeline_tag") or ""), architecture)
+        if message:
+            sys.exit(message)
+
+
 def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """(config, params.json): the model's config.json, or for a checkpoint in
     Mistral's own format its params.json as config.json keys (and params.json
@@ -267,6 +367,7 @@ def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict
         return _http_get_json(HF_RAW_CONFIG.format(model_id), token), None
     except urllib.error.HTTPError as e:
         if e.code == 401:
+            _stop_if_not_served(model_id, token)
             sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
                      f"(Hugging Face answers both the same without a token). If it is gated: accept its "
                      f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
@@ -283,6 +384,7 @@ def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict
     except Exception:
         sys.exit(f"error: model {model_id!r} not found on HuggingFace.")
     files = [str(s.get("rfilename", "")) for s in info.get("siblings") or []]
+    _stop_if_not_served(model_id, token, info)
     if "params.json" not in files:
         sys.exit(f"error: {model_id} exists on HuggingFace but has no config.json: {_no_config_reason(files)}")
     try:
@@ -316,6 +418,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     num_heads    = arch._int(cfg, "num_attention_heads", "n_head")
     if not (num_layers and hidden_size and num_heads):
         arch_name = (cfg.get("architectures") or ["unknown"])[0]
+        _stop_if_not_served(model_id, token, architecture=arch_name if arch_name != "unknown" else "")
         sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
                  f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
                  f"models such as Mamba are not supported by its sizing.")
@@ -335,6 +438,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     params: int | None = None
     gated = False
     files: set[str] = set()
+    info: dict[str, Any] = {}
     try:
         info = _http_get_json(HF_API.format(model_id), token)
         gated = info.get("gated") not in (None, False, "false", "")
@@ -416,6 +520,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
                         f"sizing from the parameter count")
 
     active, experts = _active_and_experts(cfg, params, facts, is_moe, num_experts, active_experts)
+    tokens, markers = tokenizer_facts(model_id, token, files)
+    info = info if isinstance(info, dict) else {}
+    base = recipe_base(model_id, info, cfg, token)
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -436,7 +543,10 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_quant_method=ckpt_method,
         checkpoint_bytes=ckpt_bytes,
         has_remote_code=bool(cfg.get("auto_map")),
-        special_tokens=special_tokens(model_id, token),
+        special_tokens=tokens,
+        chat_markers=markers,
+        recipe_base=base,
+        pipeline_tag=str(info.get("pipeline_tag") or ""),
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
         active_params=int(arch.reconcile_active(active, arch.named_active_params(model_id))) if active else 0,

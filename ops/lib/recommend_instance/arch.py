@@ -53,9 +53,26 @@ def num_layers(cfg: dict) -> int:
     return _int(cfg, "num_hidden_layers", "n_layer", "num_layers")
 
 
+# The keys vLLM reads the context window from, in its order (v0.33.0,
+# model_arch_config_convertor.derive_max_model_len_and_key).
+_WINDOW_KEYS = ("max_position_embeddings", "n_positions", "max_seq_len", "seq_length", "model_max_length",
+                "max_target_positions", "max_sequence_length", "max_seq_length", "seq_len")
+
+
+# A model_max_length above this is a "no limit" placeholder (transformers
+# writes int(1e30)), not a window.
+MAX_STATED_WINDOW = 100_000_000
+
+
 def context_window(cfg: dict) -> int:
-    """The model's own context window (GPT-2 era configs: n_positions)."""
-    return _int(cfg, "max_position_embeddings", "n_positions", "max_sequence_length", default=4096)
+    """The model's context window as vLLM derives it: the smallest of the keys
+    above, then model_max_length when the config sets it (Command-R, Inkling).
+    4096 when none is stated."""
+    found = [v for v in (_int(cfg, k) for k in _WINDOW_KEYS) if v]
+    stated = _int(cfg, "model_max_length")
+    if stated and stated <= MAX_STATED_WINDOW:
+        return stated
+    return min(found) if found else 4096
 
 
 def attention(cfg: dict) -> Attention:
