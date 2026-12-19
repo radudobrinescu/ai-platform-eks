@@ -339,6 +339,23 @@ def _active_and_experts(cfg: dict[str, Any], params: int, facts, is_moe: bool, n
     return moe_facts.active_params, moe_facts.expert_params
 
 
+def _stop_if_not_served(model_id: str, token: str | None, info: dict | None = None,
+                        architecture: str = "") -> None:
+    """Exit with what the model is when its Hugging Face task is one the
+    platform does not serve (tasks.py); the repo's API entry is read when
+    `info` is not given (it answers for a gated repo too)."""
+    from .tasks import refusal
+    if info is None:
+        try:
+            info = _http_get_json(HF_API.format(model_id), token)
+        except Exception:  # noqa: BLE001 - unknown: the caller says what it knows
+            return
+    if isinstance(info, dict):
+        message = refusal(model_id, str(info.get("pipeline_tag") or ""), architecture)
+        if message:
+            sys.exit(message)
+
+
 def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """(config, params.json): the model's config.json, or for a checkpoint in
     Mistral's own format its params.json as config.json keys (and params.json
@@ -347,6 +364,7 @@ def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict
         return _http_get_json(HF_RAW_CONFIG.format(model_id), token), None
     except urllib.error.HTTPError as e:
         if e.code == 401:
+            _stop_if_not_served(model_id, token)
             sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
                      f"(Hugging Face answers both the same without a token). If it is gated: accept its "
                      f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
@@ -363,6 +381,7 @@ def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict
     except Exception:
         sys.exit(f"error: model {model_id!r} not found on HuggingFace.")
     files = [str(s.get("rfilename", "")) for s in info.get("siblings") or []]
+    _stop_if_not_served(model_id, token, info)
     if "params.json" not in files:
         sys.exit(f"error: {model_id} exists on HuggingFace but has no config.json: {_no_config_reason(files)}")
     try:
@@ -396,6 +415,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     num_heads    = arch._int(cfg, "num_attention_heads", "n_head")
     if not (num_layers and hidden_size and num_heads):
         arch_name = (cfg.get("architectures") or ["unknown"])[0]
+        _stop_if_not_served(model_id, token, architecture=arch_name if arch_name != "unknown" else "")
         sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
                  f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
                  f"models such as Mamba are not supported by its sizing.")

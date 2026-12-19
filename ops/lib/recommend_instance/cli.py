@@ -595,6 +595,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.avg_context is not None and args.avg_context > model.max_position:
         sys.exit(f"error: --avg-context {args.avg_context:,} is longer than the model's context window "
                  f"({model.max_position:,} tokens).")
+    from .tasks import refusal
+    not_served = refusal(model.model_id, getattr(model, "pipeline_tag", ""), model.architecture or "")
+    if not_served:
+        sys.exit(not_served)
     not_generative = _encoder_model(model.architecture or "")
     if not_generative:
         sys.exit(f"error: {model.model_id} is {not_generative} ({model.architecture}). new-model sizes and "
