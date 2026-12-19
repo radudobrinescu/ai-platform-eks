@@ -10,7 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import arch
+from . import arch, mistral_params
 from .catalog import HF_API, HF_RAW_CONFIG, HF_RAW_FILE, HF_RAW_TOKENIZER_CONFIG
 
 
@@ -77,6 +77,10 @@ class ModelSpec:
     # The tokenizer's special tokens (tokenizer_config.json), or None when they
     # could not be read: decides whether a tool-call parser can start.
     special_tokens:          tuple[str, ...] | None = None
+    # "mistral": the checkpoint is in Mistral's own format (params.json,
+    # consolidated-*.safetensors, tekken.json); vLLM reads it with
+    # --config-format/--tokenizer-mode/--load-format mistral. "": config.json.
+    checkpoint_format:       str = ""
 
 
 def _bits_label(bits: int, is_float: bool) -> str:
@@ -213,14 +217,46 @@ def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
 def _no_config_reason(files: list[str]) -> str:
     """What a repo without config.json holds, from its file names, and what to do."""
     names = [f.rsplit("/", 1)[-1] for f in files]
-    if "params.json" in names:
-        return ("it is a checkpoint in Mistral's own format (params.json, consolidated-*.safetensors). "
-                "new-model does not read this format yet.")
     if any(n.endswith(".gguf") for n in names):
         return "it holds GGUF files, a converted copy. Point new-model at the source model the GGUF was made from."
     if any(n.endswith(".onnx") for n in names):
         return "it holds ONNX files, a converted copy. Point new-model at the source model it was exported from."
     return "new-model sizes a model from its config.json (the Hugging Face transformers format)."
+
+
+def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(config, params.json): the model's config.json, or for a checkpoint in
+    Mistral's own format its params.json as config.json keys (and params.json
+    itself, None otherwise). Exits with what the repo is when it has neither."""
+    try:
+        return _http_get_json(HF_RAW_CONFIG.format(model_id), token), None
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
+                     f"(Hugging Face answers both the same without a token). If it is gated: accept its "
+                     f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
+        if e.code != 404:
+            sys.exit(f"error: failed to fetch config.json for {model_id}: {e}")
+    except urllib.error.URLError as e:
+        sys.exit(f"error: network failure fetching {model_id}: {e.reason}")
+    except ValueError:
+        sys.exit(f"error: unexpected reply from Hugging Face for {model_id}: its config.json is not JSON. "
+                 f"Check the model id (org/name).")
+    # No config.json: tell "no such model" from "a model in another format".
+    try:
+        info = _http_get_json(HF_API.format(model_id), token)
+    except Exception:
+        sys.exit(f"error: model {model_id!r} not found on HuggingFace.")
+    files = [str(s.get("rfilename", "")) for s in info.get("siblings") or []]
+    if "params.json" not in files:
+        sys.exit(f"error: {model_id} exists on HuggingFace but has no config.json: {_no_config_reason(files)}")
+    try:
+        params = _http_get_json(HF_RAW_FILE.format(model_id, "params.json"), token)
+    except (urllib.error.URLError, ValueError) as e:
+        sys.exit(f"error: {model_id} is in Mistral's own format, and its params.json could not be read: {e}")
+    if not isinstance(params, dict):
+        sys.exit(f"error: {model_id}: its params.json is not a JSON object.")
+    return mistral_params.to_config(params), params
 
 
 def fetch_model(model_id: str, token: str | None) -> ModelSpec:
@@ -229,29 +265,9 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
           file=sys.stderr)
     warnings: list[str] = []
 
-    # 1. config.json — canonical source of architecture.
-    try:
-        cfg = _http_get_json(HF_RAW_CONFIG.format(model_id), token)
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            sys.exit(f"error: {model_id} was not found on Hugging Face, or it is gated or private "
-                     f"(Hugging Face answers both the same without a token). If it is gated: accept its "
-                     f"terms on huggingface.co, set HF_TOKEN=hf_... and retry.")
-        if e.code == 404:
-            # Distinguish "model doesn't exist" from "model exists but has no
-            # config.json", and say what the repo holds instead.
-            try:
-                info = _http_get_json(HF_API.format(model_id), token)
-            except Exception:
-                sys.exit(f"error: model {model_id!r} not found on HuggingFace.")
-            files = [str(s.get("rfilename", "")) for s in info.get("siblings") or []]
-            sys.exit(f"error: {model_id} exists on HuggingFace but has no config.json: {_no_config_reason(files)}")
-        sys.exit(f"error: failed to fetch config.json for {model_id}: {e}")
-    except urllib.error.URLError as e:
-        sys.exit(f"error: network failure fetching {model_id}: {e.reason}")
-    except ValueError:
-        sys.exit(f"error: unexpected reply from Hugging Face for {model_id}: its config.json is not JSON. "
-                 f"Check the model id (org/name).")
+    # 1. config.json — canonical source of architecture (params.json for a
+    # checkpoint in Mistral's own format).
+    cfg, mistral = _read_config(model_id, token)
 
     # Some multi-modal models nest the text config.
     if "text_config" in cfg and isinstance(cfg["text_config"], dict):
@@ -314,6 +330,13 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     except Exception:
         pass
 
+    # A Mistral-format checkpoint: Hugging Face counts no parameters; its name states them.
+    if not params and mistral is not None and arch.named_total_params(model_id):
+        params = int(arch.named_total_params(model_id))
+        warnings.append("parameter count from the model's name (Hugging Face counts none for this format)")
+
+    params_known = bool(params)       # from Hugging Face or the name, not the estimate below
+
     # 3. Fall back to architectural estimate.
     if not params:
         warnings.append("safetensors param count unavailable; using architectural estimate")
@@ -330,7 +353,15 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
 
     # 4. A checkpoint that is already quantized is sized from its real size.
     ckpt_quant, ckpt_method = checkpoint_quant_from_config(cfg)
-    ckpt_bytes = _checkpoint_bytes(model_id, token) if ckpt_method else 0
+    ckpt_bytes = _checkpoint_bytes(model_id, token) if ckpt_method or mistral is not None else 0
+    if mistral is not None and not ckpt_quant and not params_known:
+        warnings.append("neither Hugging Face nor the name states the parameter count: the checkpoint's "
+                        "precision is unknown; pass --quant with it (e.g. --quant int4)")
+    elif mistral is not None and not ckpt_quant:
+        # No size class in params.json (NemoChonk; Large 4's mixed precision):
+        # from the checkpoint's bits per parameter. vLLM serves it as stored.
+        ckpt_quant = mistral_params.size_class(mistral, ckpt_bytes, params)
+        ckpt_method = ckpt_method or ("mistral" if ckpt_quant else "")
     if ckpt_method and not ckpt_bytes:
         warnings.append(f"checkpoint is quantized ({ckpt_method}) but its size on disk is unknown; "
                         f"sizing from the parameter count")
@@ -363,4 +394,5 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         if is_moe else 0,
         expert_params=moe_facts.expert_params if is_moe else 0,
         gated=gated,
+        checkpoint_format="mistral" if mistral is not None else "",
     )

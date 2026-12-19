@@ -9,7 +9,7 @@ import re
 import sys
 
 from . import __doc__ as _PKG_DOC
-from . import cache, choice, multinode, quotas, speculative
+from . import cache, choice, mistral_params, multinode, quotas, speculative
 from .catalog import INSTANCES, KV_BYTES, TP_DEGREES, WEIGHT_BYTES, nodepool_refusal, set_region_offerings
 from .model import fetch_model
 from .precision import deploy_problem, resolve_weight_quant
@@ -347,6 +347,21 @@ def _launch_check(args, inst, count: int) -> None:
     args.quota_note = quotas.warning(args.quota, inst, count, args.region)
 
 
+def _no_image_for_hybrid(model, image: str, args):
+    """A Mistral 5 hybrid (NemoChonk) without an image named for it: sized, with
+    a warning that no published vLLM image serves it; never deployed that way
+    (it would restart on its GPU node forever)."""
+    if model.architecture != mistral_params.HYBRID_ARCH or image:
+        return model
+    if args.deploy:
+        sys.exit(f"error: cannot --deploy {model.model_id}: {mistral_params.NO_IMAGE}. Build an image from "
+                 f"that fork and name it: --vllm-image IMAGE.")
+    from dataclasses import replace
+    return replace(model, warnings=[*model.warnings, f"new-model reads and sizes this model, but "
+                                    f"{mistral_params.NO_IMAGE}. To deploy it, build an image from that fork "
+                                    f"and pass --vllm-image IMAGE."])
+
+
 def _cache_decision(model, vram, args) -> tuple[bool, str]:
     """(stream from the S3 cache?, a note for the user). Streams only a model
     whose complete copy is in the cluster's cache bucket."""
@@ -567,7 +582,9 @@ def main(argv: list[str] | None = None) -> int:
         # The recipe's options are the ones the operator's image accepts.
         from . import vllm_recipes
         recipe = vllm_recipes.for_image(model.model_id, args.vllm_image)
-    unsupported = unsupported_reason(model, args.vllm_image or (recipe.image if recipe else ""))
+    image = args.vllm_image or (recipe.image if recipe else "")
+    model = _no_image_for_hybrid(model, image, args)
+    unsupported = unsupported_reason(model, image) if model.architecture != mistral_params.HYBRID_ARCH else ""
     if unsupported:
         sys.exit(explain(model.model_id, unsupported))
     try:
