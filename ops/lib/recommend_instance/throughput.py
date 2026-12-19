@@ -49,6 +49,7 @@ DECODE_KERNEL_EFFICIENCY_BY_DTYPE = {
     # Blackwell it's native FP4 tensor-core (closer to fp8's MBU). Single
     # table value keeps the model simple — 0.55 is the conservative floor.
     "mxfp4": 0.55,
+    "nvfp4": 0.55,   # the same kernels' class as MXFP4 (not measured separately)
 }
 
 # Backwards-compat default (used if dtype not in table).
@@ -230,7 +231,7 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
     # known (a checkpoint can hold parts no token reads, e.g. a vision tower or a
     # draft layer), else everything that is not an expert.
     non_expert = model.params - experts
-    if moe and model.active_params:
+    if model.active_params:
         non_expert = max(0.0, model.active_params - experts * ratio)
     return StepProfile(
         weights_s=non_expert * per_param / (bw * eff),

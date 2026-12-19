@@ -294,8 +294,10 @@ def ending(summary: str, command: str, args, C: type, manifest: tuple[str, str] 
 
 
 def recipe_words(recipe, model_id: str) -> str:
-    """"Ergo's recipe": the recipe a model is served with, in words."""
-    return f"{model_id.split('/')[-1]}'s recipe" if recipe is not None else ""
+    """"Ergo's recipe": the recipe a model is served with, in words (a
+    fine-tune's: its base model's, vllm_recipes.page_of)."""
+    from .vllm_recipes import page_of
+    return f"{page_of(model_id).split('/')[-1]}'s recipe" if recipe is not None else ""
 
 
 def documented_gpus(recipe) -> str:
