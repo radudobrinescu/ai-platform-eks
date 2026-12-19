@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -150,6 +151,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true",
                    help="Download the weights even when the model is in the S3 model cache "
                         "(default: a cached model is streamed from S3 into GPU memory).")
+    p.add_argument("--use-card-flags", action="store_true",
+                   help="For a model without a recipe: add the vLLM flags its model card's `vllm serve` command "
+                        "passes to extraArgs (only flags vLLM accepts; never --trust-remote-code, which you add "
+                        "with --extra-arg after reading the model's code). Without it they are only shown.")
     p.add_argument("--extra-arg", action="append", default=None, metavar="ARG",
                    dest="extra_arg",
                    help="Append raw token(s) to the endpoint's extraArgs (verbatim to "
@@ -345,6 +350,25 @@ def _launch_check(args, inst, count: int) -> None:
     quotas leave room for `count` nodes of `inst` (quotas.py)."""
     args.quota = quotas.check(inst, count, args.region, verbose=args.verbose)
     args.quota_note = quotas.warning(args.quota, inst, count, args.region)
+
+
+def _apply_card(model, recipe, args) -> None:
+    """The model card's serving command (card.py): a note, and with
+    --use-card-flags (no recipe) its flags in extraArgs."""
+    from . import card
+    args.card = card.read(model.model_id, args.hf_token)
+    use = getattr(args, "use_card_flags", False)
+    s = args.card
+    applied = bool(use and recipe is None and (s.flags or s.tool_parser or s.reasoning_parser))
+    if applied:
+        reasoning = ["--reasoning-parser", s.reasoning_parser] if s.reasoning_parser else []
+        args.extra_arg = [*(args.extra_arg or []), json.dumps([*s.flags, *reasoning])]
+        if s.tool_parser and args.tool_call_parser is None:
+            args.tool_call_parser = s.tool_parser
+    elif use and recipe is not None:
+        print("  note: --use-card-flags does nothing for a model with a recipe (the recipe's flags apply).",
+              file=sys.stderr)
+    args.card_note = card.note(args.card, recipe, applied=applied)
 
 
 def _no_image_for_hybrid(model, image: str, args):
@@ -585,11 +609,12 @@ def main(argv: list[str] | None = None) -> int:
         # The recipe's options are the ones the operator's image accepts.
         from . import vllm_recipes
         recipe = vllm_recipes.for_image(model.model_id, args.vllm_image)
+    _apply_card(model, recipe, args)
     image = args.vllm_image or (recipe.image if recipe else "")
     model = _no_image_for_hybrid(model, image, args)
     unsupported = unsupported_reason(model, image) if model.architecture != mistral_params.HYBRID_ARCH else ""
     if unsupported:
-        sys.exit(explain(model.model_id, unsupported))
+        sys.exit(explain(model.model_id, unsupported, args.card.image))
     try:
         args.quant = resolve_weight_quant(model, args.quant)
     except ValueError as e:

@@ -325,8 +325,8 @@ def recipe_warnings(model, o: Option, args) -> list[str]:
     recipe = recipe_for(model.architecture or "", model.model_id)
     if recipe is None:
         from .vllm_recipes import lookup_note
-        return [lookup_note(model.model_id)]
-    out = [getattr(args, "gpu_note", ""), *recipe.warnings]
+        return [lookup_note(model.model_id), getattr(args, "card_note", "")]
+    out = [getattr(args, "gpu_note", ""), *recipe.warnings, getattr(args, "card_note", "")]
     if (recipe.layouts and o.layout.recipe_layout is None and not getattr(args, "gpu_note", "")
             and not sp.follows_documented_engine(recipe, o.layout)):
         documented = ", ".join(f"{lay.gpus}× {gpu.split()[0]} {lay.label}" for gpu, lay in recipe.layouts.items())
