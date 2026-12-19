@@ -50,7 +50,7 @@ spec:
       # empty = any type that fits. new-model sets it from the model's recipe.
       gpuNames: "[]string"
       # Fallback image for a cluster without platform-config, as in the other tiers.
-      vllmImage:            "string  | default=vllm/vllm-openai:v0.33.0"
+      vllmImage:            "string  | default=vllm/vllm-openai:v0.34.0"
       image:                "string"
       toolCallParser:       "string"
       extraArgs:            "[]string"
