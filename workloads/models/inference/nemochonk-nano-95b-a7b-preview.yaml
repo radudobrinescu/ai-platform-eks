@@ -11,7 +11,7 @@ spec:
   dataParallelSize: 8   # from the model's recipe
   maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
   minVramPerGpuGiB: 79
-  workerMemory: "63Gi"
+  workerMemory: "768Gi"   # bench: measuring DP8 host memory
   workerCpu: "20"   # 8 GPU workers, 8 engine cores, the front end: a core each
   instanceType: p5en.48xlarge   # pinned via --instance-type
   replicas: 1
