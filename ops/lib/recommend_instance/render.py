@@ -19,6 +19,7 @@ from . import cpu, speculative
 from .context import AUTO_MAX_MODEL_LEN
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, Disaggregated, Layout, flag_names,
                       gpu_name, layout_extra_args, recipe_env, recipe_extra_args, recipe_for)
+from .parsers import resolve as resolve_parsers, tool_call_parser_for  # noqa: F401  (re-exported)
 from .paths import KIND_DIR, is_valid_hf_model_id, is_valid_model_name
 from .recommend import Option, find_options
 from .scaling import ScalingRecommendation, compute_scaling
@@ -774,49 +775,6 @@ def resolve_kind(tier: str, args, scaling) -> str:
     return TIER_KIND[tier]
 
 
-# HuggingFace architecture (config.json `architectures[0]`) -> vLLM
-# `--tool-call-parser` id. The names are the ones vLLM registers and are
-# version-specific: re-check them when the platform's vllmImage changes. Ordered
-# most-specific first (llama4 before llama, gemma4 before gemma). Only high-confidence,
-# tool-capable families are listed; anything else returns "" so the model
-# deploys chat-only — the operator can still set toolCallParser by hand. This is
-# the ONE place that knows the mapping, and the choice is written into the
-# generated manifest: visible in the preview, versioned in git, overridable.
-_ARCH_TOOL_PARSERS: list[tuple[str, str]] = [
-    ("gemma4", "gemma4"),
-    ("llama4", "llama4_pythonic"),
-    ("qwen3", "hermes"),
-    ("qwen2", "hermes"),
-    ("mistral", "mistral"),
-    ("mixtral", "mistral"),
-    ("granite", "granite"),
-    ("llama", "llama3_json"),
-]
-
-
-# Tokens a parser cannot start without (vLLM v0.33.0): Llama3JsonToolParser
-# raises at startup when the tokenizer has no '<|python_tag|>', and many
-# Llama-architecture models (SmolLM2, TinyLlama, ...) use another tokenizer.
-# The other parsers above start without their tokens.
-_PARSER_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {"llama3_json": ("<|python_tag|>",)}
-
-
-def tool_call_parser_for(architecture: str, special_tokens: tuple[str, ...] | None = None) -> str:
-    """Best-effort vLLM tool-call parser for a model architecture, or "" if none
-    is known (deploy chat-only). Prefix match on the lowercased architecture,
-    most specific first. With the tokenizer's special tokens known, a parser
-    whose required tokens are missing is not chosen (vLLM would not start);
-    unknown tokens (None) keep the parser."""
-    a = (architecture or "").lower()
-    for prefix, parser in _ARCH_TOOL_PARSERS:
-        if a.startswith(prefix):
-            needs = _PARSER_REQUIRED_TOKENS.get(parser, ())
-            if special_tokens is not None and any(t not in special_tokens for t in needs):
-                return ""
-            return parser
-    return ""
-
-
 # vLLM parser ids are simple tokens (e.g. hermes, qwen3, deepseek_r1,
 # llama4_pythonic). These values are interpolated into a manifest that --deploy
 # commits and ArgoCD applies, so restrict them to a safe charset — same
@@ -1261,24 +1219,12 @@ def build_endpoint_yaml(
     # explicitly so it's visible and overridable (delete for chat-only, or change
     # if you pin a different vllmImage). Unknown families emit nothing (chat-only).
     # Pass --tool-call-parser none to force chat-only on an auto-detected family.
-    override = getattr(args, "tool_call_parser", None)
-    if override is not None:
-        override = override.strip()
-        if override.lower() in ("", "none"):
-            parser = ""  # explicit opt-out -> chat-only
-        else:
-            parser = _valid_parser_name(override, "--tool-call-parser")
-        origin = "set via --tool-call-parser"
-    elif recipe and recipe.tool_call_parser:
-        parser = recipe.tool_call_parser
-        origin = "from the model's recipe"
-    else:
-        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
-        origin = f"auto-detected from {model.architecture}"
-    if parser:
-        lines.append(f"  toolCallParser: {parser}   # {origin} — enables tool calling; remove for chat-only")
-    if recipe and recipe.reasoning_parser and REASONING_PARSER_FLAG not in user_flags:
-        lines.append(f"  reasoningParser: {recipe.reasoning_parser}   # from the model's recipe")
+    parsers = resolve_parsers(model, recipe, args)
+    if parsers.tool:
+        lines.append(f"  toolCallParser: {parsers.tool}   # {parsers.tool_origin} — enables tool calling; "
+                     f"remove for chat-only")
+    if parsers.reasoning and REASONING_PARSER_FLAG not in user_flags:
+        lines.append(f"  reasoningParser: {parsers.reasoning}   # {parsers.reasoning_origin}")
 
     # extraArgs: raw --extra-arg tokens appended verbatim to `vllm serve`.
     # JSON-array values are expanded in order; other values stay literal.
@@ -1443,10 +1389,10 @@ def _print_serving(model: ModelSpec, vram: VramEstimate, best: Option,
         else:
             print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {ov} (via --tool-call-parser).{C.RESET}")
     elif recipe_for(model.architecture, model.model_id) is None:
-        parser = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
-        if parser:
-            print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parser} "
-                  f"(auto-detected from {model.architecture}; remove toolCallParser for chat-only).{C.RESET}")
+        parsers = resolve_parsers(model, None, args)
+        if parsers.tool:
+            print(f"{C.DIM}  tool calling: enabled — --tool-call-parser {parsers.tool} "
+                  f"({parsers.tool_origin}; remove toolCallParser for chat-only).{C.RESET}")
     extra = _expand_extra_args(list(getattr(args, "extra_arg", None) or []))
     if extra:
         print(f"{C.DIM}  extraArgs: {' '.join(extra)} (appended to `vllm serve`).{C.RESET}")

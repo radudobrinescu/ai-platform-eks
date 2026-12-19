@@ -77,6 +77,7 @@ class ModelSpec:
     # The tokenizer's special tokens (tokenizer_config.json), or None when they
     # could not be read: decides whether a tool-call parser can start.
     special_tokens:          tuple[str, ...] | None = None
+    chat_markers:            tuple[str, ...] | None = None   # parsers.MARKERS in the chat template
     # "mistral": the checkpoint is in Mistral's own format (params.json,
     # consolidated-*.safetensors, tekken.json); vLLM reads it with
     # --config-format/--tokenizer-mode/--load-format mistral. "": config.json.
@@ -203,16 +204,33 @@ def _rope_scaled(cfg: dict) -> bool:
         return False
 
 
-def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
-    """The special tokens the model's tokenizer declares (tokenizer_config.json:
-    added_tokens_decoder and the named bos/eos/... tokens), or None when the
-    file cannot be read (unknown, not "none")."""
+MAX_TEMPLATE_BYTES = 1_000_000       # the largest templates seen are ~20 KB
+
+
+def _http_get_text(url: str, token: str | None, limit: int) -> str | None:
+    """A text file of at most `limit` bytes, or None (absent, too large, unreadable)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "recommend-instance/1.0"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
     try:
-        cfg = _http_get_json(HF_RAW_TOKENIZER_CONFIG.format(model_id), token)
-    except Exception:  # noqa: BLE001 - absent, gated or unreachable: unknown
+        with urllib.request.urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
+            raw = resp.read(limit + 1)
+    except (urllib.error.URLError, TimeoutError, OSError):
         return None
-    if not isinstance(cfg, dict):
-        return None
+    return raw.decode("utf-8", errors="replace") if len(raw) <= limit else None
+
+
+def _template_text(value) -> str | None:
+    """tokenizer_config.json's chat_template: a string, or a list of named ones."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [t.get("template") for t in value if isinstance(t, dict) and isinstance(t.get("template"), str)]
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def _tokens_of(cfg: dict) -> tuple[str, ...]:
     found: set[str] = set()
     for entry in (cfg.get("added_tokens_decoder") or {}).values():
         if isinstance(entry, dict) and isinstance(entry.get("content"), str):
@@ -223,6 +241,32 @@ def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
             if isinstance(content, str) and content:
                 found.add(content)
     return tuple(sorted(found))
+
+
+def tokenizer_facts(model_id: str, token: str | None,
+                    files: set[str]) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """(special tokens, chat-template markers) from tokenizer_config.json and,
+    when that has no template, chat_template.jinja. Either is None when it
+    cannot be read (unknown, not "none"). The template is searched for fixed
+    strings only (parsers.MARKERS), never rendered."""
+    from .parsers import template_markers
+    try:
+        cfg = _http_get_json(HF_RAW_TOKENIZER_CONFIG.format(model_id), token)
+    except Exception:  # noqa: BLE001 - absent, gated or unreachable: unknown
+        cfg = None
+    if not isinstance(cfg, dict):
+        cfg = None
+    template = _template_text(cfg.get("chat_template")) if cfg else None
+    if template is None and "chat_template.jinja" in files:
+        template = _http_get_text(HF_RAW_FILE.format(model_id, "chat_template.jinja"), token, MAX_TEMPLATE_BYTES)
+    return (_tokens_of(cfg) if cfg is not None else None), template_markers(template)
+
+
+def special_tokens(model_id: str, token: str | None) -> tuple[str, ...] | None:
+    """The special tokens the model's tokenizer declares (tokenizer_config.json:
+    added_tokens_decoder and the named bos/eos/... tokens), or None when the
+    file cannot be read (unknown, not "none")."""
+    return tokenizer_facts(model_id, token, set())[0]
 
 
 def _no_config_reason(files: list[str]) -> str:
@@ -416,6 +460,7 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
                         f"sizing from the parameter count")
 
     active, experts = _active_and_experts(cfg, params, facts, is_moe, num_experts, active_experts)
+    tokens, markers = tokenizer_facts(model_id, token, files)
     print(" done.", file=sys.stderr)
     return ModelSpec(
         model_id=model_id,
@@ -436,7 +481,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
         checkpoint_quant_method=ckpt_method,
         checkpoint_bytes=ckpt_bytes,
         has_remote_code=bool(cfg.get("auto_map")),
-        special_tokens=special_tokens(model_id, token),
+        special_tokens=tokens,
+        chat_markers=markers,
         rope_scaled=_rope_scaled(cfg),
         attn=arch.attention(cfg),
         active_params=int(arch.reconcile_active(active, arch.named_active_params(model_id))) if active else 0,
