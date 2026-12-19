@@ -7,7 +7,8 @@ shown and never applied unasked:
 
 - flags: only those a probed vLLM build accepts (image_flags/), without the
   ones the platform sets itself (vllm_recipes.PLATFORM_FLAGS) and those that
-  load other code or files (_REFUSED). --use-card-flags adds them to extraArgs.
+  are not in the allow-list _ALLOWED (scheduling and caching, plain values).
+  --use-card-flags adds them to extraArgs, before the operator's --extra-arg.
 - --trust-remote-code: never taken from the card; the note says to add it
   with --extra-arg after reading the model's code.
 - the image: only a vLLM project image (vllm_recipes.TRUSTED_RECIPE_IMAGE),
@@ -32,10 +33,24 @@ from .recipes import _flag_groups
 MAX_CARD_BYTES = 512_000
 MAX_VALUE_CHARS = 2_000
 TRUST_REMOTE_CODE = "--trust-remote-code"
-# Flags that load code or files other than the model's own, or open the server
-# up: never suggested, said to be left out.
-_REFUSED = re.compile(r"plugin|-cls$|middleware|logits-processors|chat-template|media-path|^--ssl|api-key|token|"
-                      r"^--config$|^--tokenizer$|root-path|allowed-origins|^--allowed-")
+# The only flags taken from a card (an allow-list: the card is anyone's text):
+# scheduling and caching, with a plain value. None: a switch without a value; a
+# set: its values. Anything else the card passes is named as left out: sizing
+# (dtype, quantization, KV cache), paths, other repos and code are new-model's
+# or the operator's (--extra-arg).
+_INT = re.compile(r"\A[0-9]{1,9}\Z")
+_ALLOWED: dict[str, object] = {
+    "--enable-prefix-caching": None, "--no-enable-prefix-caching": None,
+    "--enable-chunked-prefill": None, "--no-enable-chunked-prefill": None,
+    "--enforce-eager": None, "--async-scheduling": None, "--disable-log-requests": None,
+    "--disable-log-stats": None, "--disable-custom-all-reduce": None,
+    "--max-num-seqs": _INT, "--max-num-batched-tokens": _INT, "--block-size": _INT,
+    "--max-seq-len-to-capture": _INT, "--long-prefill-token-threshold": _INT,
+    "--max-num-partial-prefills": _INT, "--max-long-partial-prefills": _INT,
+    "--tokenizer-mode": {"auto", "slow", "mistral", "hf"}, "--config-format": {"auto", "hf", "mistral"},
+    "--generation-config": {"auto", "vllm"},
+    "--speculative-config": "speculative",     # speculative.checked, and no draft model of another repo
+}
 _FENCE = re.compile(r"^(```|~~~)[^\n]*\n(.*?)^\1", re.M | re.S)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # A shell variable set in a code block (MODEL_PATH=org/model) and its uses.
@@ -50,7 +65,7 @@ _API_SERVER = "vllm.entrypoints.openai.api_server"
 class Suggestion:
     flags: tuple[str, ...] = ()            # tokens, in the card's order
     trust_remote_code: bool = False
-    refused: tuple[str, ...] = ()          # flag names left out (_REFUSED)
+    refused: tuple[str, ...] = ()          # flag names left out (not in _ALLOWED)
     image: str = ""                        # a vLLM project image the card runs it with
     tool_parser: str = ""                  # --tool-call-parser
     reasoning_parser: str = ""             # --reasoning-parser
@@ -120,6 +135,25 @@ def _model_flag(tokens: list[str], model_id: str) -> bool:
     return False
 
 
+def _allowed(name: str, values: list[str]) -> bool:
+    """Whether a card's flag and its values are one new-model takes (_ALLOWED)."""
+    kind = _ALLOWED.get(name, False)
+    if kind is False or name not in known_flags():
+        return False
+    if kind is None:
+        return not values
+    if len(values) != 1:
+        return False
+    if kind == "speculative":
+        from . import speculative
+        try:
+            speculative.checked((name, values[0]))
+            return "model" not in json.loads(values[0])
+        except ValueError:
+            return False
+    return bool(kind.match(values[0])) if hasattr(kind, "match") else values[0] in kind
+
+
 def _suggestion(args: list[str]) -> Suggestion:
     from .vllm_recipes import PLATFORM_FLAGS
     flags: list[str] = []
@@ -127,20 +161,22 @@ def _suggestion(args: list[str]) -> Suggestion:
     trust = False
     parsers = {"--tool-call-parser": "", "--reasoning-parser": ""}
     for group in _flag_groups(tuple(args)):
-        name = group[0].partition("=")[0].replace("_", "-")
+        head, eq, inline = group[0].partition("=")
+        name = head.replace("_", "-")
+        values = [inline] if eq else list(group[1:])
         if not name.startswith("--") or any(_CONTROL.search(t) or len(t) > MAX_VALUE_CHARS for t in group):
             continue
-        value = group[0].partition("=")[2] or (group[1] if len(group) > 1 else "")
-        if name in parsers and _PARSER.match(value):
-            parsers[name] = value
+        if name in parsers:
+            if len(values) == 1 and _PARSER.match(values[0]):
+                parsers[name] = values[0]
         elif name == TRUST_REMOTE_CODE:
             trust = True
         elif name in PLATFORM_FLAGS or name == "--model":
             continue
-        elif _REFUSED.search(name):
+        elif _allowed(name, values):
+            flags += [name, *values]
+        else:
             refused.append(name)
-        elif name in known_flags():
-            flags += [name + group[0][len(name):], *group[1:]]
     return Suggestion(tuple(flags), trust, tuple(dict.fromkeys(refused)),
                       tool_parser=parsers["--tool-call-parser"], reasoning_parser=parsers["--reasoning-parser"])
 
@@ -193,5 +229,6 @@ def note(s: Suggestion, recipe, *, applied: bool) -> str:
         parts.append("The card runs it with --trust-remote-code: read the model's code, then add "
                      "--extra-arg --trust-remote-code.")
     if s.refused:
-        parts.append(f"Left out: {' '.join(s.refused)} (they load other code or files).")
+        parts.append(f"Not taken from the card: {' '.join(s.refused)} (new-model takes only scheduling and "
+                     f"caching flags from a card; pass others with --extra-arg if you mean them).")
     return " ".join(parts)

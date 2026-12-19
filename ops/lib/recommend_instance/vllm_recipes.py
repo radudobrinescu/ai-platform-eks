@@ -125,7 +125,8 @@ _MULTI_CACHE: dict[tuple[str, str, str], tuple[MultiNodeRecipe | None, str]] = {
 _BASES: dict[str, str] = {}
 # Not inherited: the fine-tune's own repo is the code --trust-remote-code would
 # run (not the base model's), and a draft's acceptance was measured on the base.
-_NOT_INHERITED = frozenset({"--trust-remote-code", _SPECULATIVE})
+# --quantization: vLLM reads it from the checkpoint, and a quantized fine-tune's is not its base model's.
+_NOT_INHERITED = frozenset({"--trust-remote-code", _SPECULATIVE, "--quantization", "-q"})
 
 
 def register_base(model_id: str, base_id: str) -> None:
@@ -213,14 +214,14 @@ def _read(model_id: str, architecture: str) -> tuple[Recipe | None, str]:
 
 
 def _without_inherited(tokens: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(t for g in _flag_groups(tokens) if g[0] not in _NOT_INHERITED for t in g)
+    return tuple(t for g in _flag_groups(tokens) if g[0].partition("=")[0] not in _NOT_INHERITED for t in g)
 
 
 def _inherited(recipe: Recipe, model_id: str, base: str) -> Recipe:
     """`base`'s recipe as `model_id` uses it: without _NOT_INHERITED, and saying so."""
     dropped = sorted({g[0] for toks in (recipe.extra_args, *(lay.extra_args for lay in recipe.layouts.values()),
                                          *recipe.gpu_args.values())
-                      for g in _flag_groups(toks) if g[0] == "--trust-remote-code"})
+                      for g in _flag_groups(toks) if g[0].partition("=")[0] == "--trust-remote-code"})
     note = (f"{model_id} has no recipe of its own: {base}'s recipe is used (its model card's base_model, the "
             f"same architecture and shape). Check that it fits.")
     if dropped:

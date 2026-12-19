@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import sys
@@ -217,7 +218,7 @@ def _http_get_text(url: str, token: str | None, limit: int) -> str | None:
     try:
         with urllib.request.urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
             raw = resp.read(limit + 1)
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
         return None
     return raw.decode("utf-8", errors="replace") if len(raw) <= limit else None
 
@@ -280,7 +281,9 @@ def _shape(cfg: dict) -> tuple:
         cfg = {**cfg, **cfg["text_config"]}
     heads = arch._int(cfg, "num_attention_heads", "n_head")
     return ((cfg.get("architectures") or [""])[0], arch.num_layers(cfg), arch._int(cfg, "hidden_size", "n_embd"),
-            heads, arch._int(cfg, "num_key_value_heads", default=heads))
+            heads, arch._int(cfg, "num_key_value_heads", default=heads), arch._int(cfg, "vocab_size"),
+            arch._int(cfg, "intermediate_size"), arch._int(cfg, "moe_intermediate_size"),
+            arch.moe(cfg, params=1).experts)
 
 
 def recipe_base(model_id: str, info: dict, cfg: dict, token: str | None) -> str:

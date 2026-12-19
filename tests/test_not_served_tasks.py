@@ -26,7 +26,7 @@ class TestWhatItIs:
     @pytest.mark.parametrize("task, arch, what", [
         ("text-to-audio", "", "an audio-generation model"),
         ("image-to-image", "", "an image-generation model"),
-        ("feature-extraction", "Qwen3ForCausalLM", "an embedding model"),
+        ("feature-extraction", "BertModel", "an embedding model"),
         ("", "NemotronForDecision", "a decision model, which answers on an endpoint of its own"),
     ])
     def test_named(self, task, arch, what):
@@ -82,12 +82,16 @@ class TestFetch:
         assert "is an image-generation model" in str(e.value)
 
 
-def test_new_model_refuses_an_embedding_model_on_a_causal_lm(new_model):
+def test_a_causal_lm_with_another_task_is_a_warning_not_a_refusal(new_model):
+    """The task is the author's label: chat fine-tunes carry question-answering
+    or text-classification tags (review, 2026-12-19). The architecture decides."""
     spec = ModelSpec(model_id="Qwen/Qwen3-Embedding-8B", params=int(8e9), num_layers=36, hidden_size=4096,
                      num_heads=32, num_kv_heads=8, head_dim=128, vocab_size=151665, max_position=32768,
                      architecture="Qwen3ForCausalLM", pipeline_tag="feature-extraction")
     code, out, err = new_model([], spec)
-    assert code != 0 and "is an embedding model (Hugging Face task: feature-extraction" in out + err
+    assert code == 0, out + err
+    text = " ".join(w for w in out.split() if w != "│")
+    assert "Hugging Face lists Qwen/Qwen3-Embedding-8B as an embedding model (task: feature-extraction)" in text
 
 
 def test_new_model_refuses_a_decision_model(new_model):

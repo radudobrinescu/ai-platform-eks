@@ -45,7 +45,7 @@ class TestToolParser:
         ("Qwen2ForCausalLM", QWEN25, "hermes"),
         ("LlamaForCausalLM", None, "llama3_json"),                 # unknown template: the architecture
         ("Qwen3ForCausalLM", SMOLLM2, "hermes"),                   # no markers: the architecture
-        ("SomeNewForCausalLM", QWEN25, "hermes"),                  # an unknown family that writes <tool_call> JSON
+        ("SomeNewForCausalLM", QWEN25, ""),                        # an unknown family stays chat-only, as before
         ("SomeNewForCausalLM", SMOLLM2, ""),
         ("GraniteMoeHybridForCausalLM", QWEN25, "granite"),        # a known family keeps its own parser
     ])
@@ -86,10 +86,10 @@ class TestResolve:
         p = parsers.resolve(spec(), recipe, SimpleNamespace(tool_call_parser=None))
         assert (p.tool, p.reasoning) == ("hermes", "deepseek_r1")
 
-    def test_a_recipe_without_parsers_leaves_them_to_the_template(self):
+    def test_a_recipe_without_parsers_leaves_the_tool_parser_to_the_template(self):
         recipe = SimpleNamespace(tool_call_parser="", reasoning_parser="")
         p = parsers.resolve(spec(), recipe, SimpleNamespace(tool_call_parser=None))
-        assert (p.tool, p.reasoning) == ("qwen3_coder", "qwen3")
+        assert (p.tool, p.reasoning) == ("qwen3_coder", "")
 
     def test_the_flag_wins_and_none_turns_tools_off(self):
         assert parsers.resolve(spec(), None, SimpleNamespace(tool_call_parser="none")).tool == ""
@@ -130,3 +130,16 @@ class TestReading:
         monkeypatch.setattr(m, "_http_get_json", fail)
         monkeypatch.setattr(m, "_http_get_text", lambda url, token, limit: None)
         assert m.tokenizer_facts("org/x", None, set()) == (None, None)
+
+
+def test_a_recipe_without_a_reasoning_parser_gets_none_from_the_template():
+    """The recipe's authors chose none (review, 2026-12-19)."""
+    recipe = SimpleNamespace(tool_call_parser="", reasoning_parser="")
+    assert parsers.resolve(spec(), recipe, SimpleNamespace(tool_call_parser=None)).reasoning == ""
+
+
+def test_the_cards_parsers_are_named_as_the_cards():
+    p = parsers.resolve(spec(chat_markers=()), None, SimpleNamespace(tool_call_parser=None,
+                                                                     card_parsers=("hermes", "qwen3")))
+    assert (p.tool, p.reasoning) == ("hermes", "qwen3")
+    assert "model card" in p.tool_origin and "model card" in p.reasoning_origin

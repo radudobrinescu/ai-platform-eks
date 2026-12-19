@@ -9,9 +9,17 @@ Ideogram-4.6-dev (image-to-image, gated) "not found, or gated", and an
 embedding model on a CausalLM architecture would have been sized as a chat model.
 
 A task not listed here (text-generation, image-text-to-text, any-to-any, ...,
-or none) is not refused: the check only names what is known not to fit.
+or none) is not refused: the check only names what is known not to fit. The
+task is the repo author's own label: for a model whose architecture writes
+text (...ForCausalLM, ...ForConditionalGeneration) it is only a warning
+(fine-tunes of chat models carry question-answering or text-classification
+tags); the architecture decides.
 """
 from __future__ import annotations
+
+import re
+
+_WRITES_TEXT = re.compile(r"For(CausalLM|ConditionalGeneration)\Z")
 
 _IMAGE = "an image-generation model"
 _AUDIO = "an audio-generation model"
@@ -54,9 +62,19 @@ def what_it_is(task: str, architecture: str = "") -> str:
 def refusal(model_id: str, task: str, architecture: str = "") -> str:
     """The message new-model stops with for such a model ("" when it may serve it)."""
     what = what_it_is(task, architecture)
-    if not what:
+    if not what or warning(model_id, task, architecture):
         return ""
     known = [f"Hugging Face task: {task}" if task else "", architecture]
     why = ", ".join(k for k in known if k)
     return (f"error: {model_id} is {what} ({why}). new-model sizes and deploys models that write text, served "
             f"on the chat and completions API; this one is served on another API, or not by vLLM.")
+
+
+def warning(model_id: str, task: str, architecture: str = "") -> str:
+    """For a model whose architecture writes text but whose task says otherwise:
+    what to check ("" when nothing). refusal() is then not used."""
+    what = NOT_SERVED.get(task or "", "")
+    if not what or not _WRITES_TEXT.search(architecture or ""):
+        return ""
+    return (f"Hugging Face lists {model_id} as {what} (task: {task}), though its architecture {architecture} writes "
+            f"text: check its card that it is a chat or completion model before deploying it.")

@@ -22,13 +22,12 @@ from dataclasses import dataclass
 # calls and thinking.
 MARKERS = ("<tool_call>", "<function=", "<parameter=", "<think>", "</think>")
 _XML_TOOL_CALL = ("<function=", "<parameter=")   # qwen3_coder
-_JSON_TOOL_CALL = "<tool_call>"                  # hermes
 _THINKING = ("<think>", "</think>")
 
 # HuggingFace architecture (config.json `architectures[0]`) -> vLLM
 # `--tool-call-parser` id, most specific first (llama4 before llama, gemma4
 # before gemma). Only tool-capable families are listed; anything else is
-# chat-only unless its template writes <tool_call> (hermes).
+# chat-only.
 _ARCH_TOOL_PARSERS: list[tuple[str, str]] = [
     ("gemma4", "gemma4"),
     ("llama4", "llama4_pythonic"),
@@ -67,15 +66,15 @@ def _arch_parser(architecture: str) -> str:
 def tool_call_parser_for(architecture: str, special_tokens: tuple[str, ...] | None = None,
                          markers: tuple[str, ...] | None = None) -> str:
     """The vLLM tool-call parser for the model, or "" (chat-only). The
-    template's XML tool calls are qwen3_coder whatever the architecture; its
-    <tool_call> JSON is hermes for a family the table does not know; else the
-    architecture's (a prefix match). A parser whose required tokens the
+    template's XML tool calls are qwen3_coder whatever the architecture; else
+    the architecture's (a prefix match; a family the table does not know is
+    chat-only, as before). A parser whose required tokens the
     tokenizer lacks is not chosen (vLLM would not start); unknown tokens
     (None) keep it."""
     markers = markers or ()
     if all(mk in markers for mk in _XML_TOOL_CALL):
         return "qwen3_coder"
-    parser = _arch_parser(architecture) or ("hermes" if _JSON_TOOL_CALL in markers else "")
+    parser = _arch_parser(architecture)
     needs = _PARSER_REQUIRED_TOKENS.get(parser, ())
     if special_tokens is not None and any(t not in special_tokens for t in needs):
         return ""
@@ -103,6 +102,7 @@ def resolve(model, recipe, args) -> Parsers:
     comment). --tool-call-parser none: chat-only."""
     from .render import _valid_parser_name
     markers = getattr(model, "chat_markers", None)
+    card_tool, card_reasoning = getattr(args, "card_parsers", ("", ""))
     override = getattr(args, "tool_call_parser", None)
     if override is not None:
         value = override.strip()
@@ -110,12 +110,18 @@ def resolve(model, recipe, args) -> Parsers:
         tool_origin = "set via --tool-call-parser"
     elif recipe is not None and getattr(recipe, "tool_call_parser", ""):
         tool, tool_origin = recipe.tool_call_parser, "from the model's recipe"
+    elif card_tool:
+        tool, tool_origin = card_tool, "from the model card (--use-card-flags)"
     else:
         tool = tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None), markers)
         from_template = tool and tool != tool_call_parser_for(model.architecture, getattr(model, "special_tokens", None))
         tool_origin = "from the model's chat template" if from_template else f"auto-detected from {model.architecture}"
     if recipe is not None and getattr(recipe, "reasoning_parser", ""):
         reasoning, reasoning_origin = recipe.reasoning_parser, "from the model's recipe"
+    elif card_reasoning:
+        reasoning, reasoning_origin = card_reasoning, "from the model card (--use-card-flags)"
+    elif recipe is not None:
+        reasoning, reasoning_origin = "", ""          # the recipe sets none: none is guessed
     else:
         reasoning = reasoning_parser_for(model.architecture, markers)
         reasoning_origin = "from the model's chat template (<think>)" if reasoning else ""

@@ -125,3 +125,17 @@ def test_the_output_names_the_base_models_recipe(site):
     vllm_recipes.register_base(TUNE, BASE)
     r = recipes.recipe_for(CONFIG["architectures"][0], TUNE)
     assert recipe_words(r, TUNE) == "Qwen4-35B-A3B's recipe"
+
+
+class TestReviewFindings:
+    """The 2026-12-19 review."""
+
+    @pytest.mark.parametrize("change", [{"vocab_size": 999}, {"intermediate_size": 1}, {"num_experts": 64}])
+    def test_none_when_the_vocabulary_or_the_experts_differ(self, monkeypatch, change):
+        base = {**CONFIG, "vocab_size": 151936, "intermediate_size": 8192, "num_experts": 128, "num_experts_per_tok": 8}
+        monkeypatch.setattr(m, "_http_get_json", lambda url, token: {**base, **change})
+        assert m.recipe_base(TUNE, {"cardData": {"base_model": BASE}}, base, None) == ""
+
+    def test_the_equals_form_and_quantization_are_not_inherited(self):
+        tokens = ("--trust-remote-code=true", "--speculative-config={}", "--quantization", "fp8", "--enable-prefix-caching")
+        assert vllm_recipes._without_inherited(tokens) == ("--enable-prefix-caching",)

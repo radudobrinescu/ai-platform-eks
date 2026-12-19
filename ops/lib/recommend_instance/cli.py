@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -361,10 +362,14 @@ def _apply_card(model, recipe, args) -> None:
     s = args.card
     applied = bool(use and recipe is None and (s.flags or s.tool_parser or s.reasoning_parser))
     if applied:
-        reasoning = ["--reasoning-parser", s.reasoning_parser] if s.reasoning_parser else []
-        args.extra_arg = [*(args.extra_arg or []), json.dumps([*s.flags, *reasoning])]
-        if s.tool_parser and args.tool_call_parser is None:
-            args.tool_call_parser = s.tool_parser
+        # The card's first: the operator's own --extra-arg wins (vLLM takes the last), and a flag the
+        # operator gave is not repeated.
+        from .recipes import _flag_groups, flag_names
+        from .render import _expand_extra_args
+        own = flag_names(_expand_extra_args(list(args.extra_arg or [])))
+        taken = [t for g in _flag_groups(s.flags) if g[0] not in own for t in g]
+        args.extra_arg = [json.dumps(taken), *(args.extra_arg or [])] if taken else args.extra_arg
+        args.card_parsers = (s.tool_parser, s.reasoning_parser)
     elif use and recipe is not None:
         print("  note: --use-card-flags does nothing for a model with a recipe (the recipe's flags apply).",
               file=sys.stderr)
@@ -595,10 +600,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.avg_context is not None and args.avg_context > model.max_position:
         sys.exit(f"error: --avg-context {args.avg_context:,} is longer than the model's context window "
                  f"({model.max_position:,} tokens).")
-    from .tasks import refusal
-    not_served = refusal(model.model_id, getattr(model, "pipeline_tag", ""), model.architecture or "")
+    from . import tasks
+    task = getattr(model, "pipeline_tag", "")
+    not_served = tasks.refusal(model.model_id, task, model.architecture or "")
     if not_served:
         sys.exit(not_served)
+    check_task = tasks.warning(model.model_id, task, model.architecture or "")
+    if check_task:
+        model = dataclasses.replace(model, warnings=[*model.warnings, check_task])
     not_generative = _encoder_model(model.architecture or "")
     if not_generative:
         sys.exit(f"error: {model.model_id} is {not_generative} ({model.architecture}). new-model sizes and "

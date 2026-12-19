@@ -44,3 +44,10 @@ def test_model_max_length_decides_over_max_position_embeddings():
 ])
 def test_the_keys_vllm_reads(c, window):
     assert arch.context_window(c) == window
+
+
+def test_a_no_limit_placeholder_is_not_a_window():
+    """transformers writes int(1e30) for "no limit" (review, 2026-12-19)."""
+    from recommend_instance import arch
+    cfg = {"max_position_embeddings": 32768, "model_max_length": 1000000000000000019884624838656}
+    assert arch.context_window(cfg) == 32768

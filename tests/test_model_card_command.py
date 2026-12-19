@@ -48,7 +48,8 @@ docker run --gpus all -p 8000:8000 vllm/vllm-openai:v0.35.0 --model Maincode/Mat
 """
 KNOWN = frozenset({"--tensor-parallel-size", "--max-model-len", "--enable-chunked-prefill", "--trust-remote-code",
                    "--kv-cache-dtype", "--worker-extension-cls", "--chat-template", "--port", "--model",
-                   "--speculative-config", "--enable-prefix-caching"})
+                   "--speculative-config", "--enable-prefix-caching", "--max-num-seqs", "--revision",
+                   "--hf-overrides", "--max-num-batched-tokens"})
 
 
 @pytest.fixture(autouse=True)
@@ -57,16 +58,16 @@ def known(monkeypatch):
 
 
 class TestParse:
-    def test_the_flags_that_tune_vllm(self):
+    def test_only_scheduling_and_caching_flags(self):
         s = card.parse(README, MODEL)
-        assert s.flags == ("--enable-chunked-prefill", "--kv-cache-dtype", "fp8")
+        assert s.flags == ("--enable-chunked-prefill",)
 
     def test_remote_code_is_noticed_not_taken(self):
         assert card.parse(README, MODEL).trust_remote_code
 
     def test_what_is_left_out_is_said(self):
         s = card.parse(README, MODEL)
-        assert set(s.refused) == {"--worker-extension-cls", "--chat-template"}
+        assert set(s.refused) == {"--kv-cache-dtype", "--worker-extension-cls", "--chat-template"}
 
     def test_a_vllm_image_is_suggested(self):
         assert card.parse(README, MODEL).image == "vllm/vllm-openai:v0.35.0"
@@ -107,7 +108,7 @@ class TestParse:
 class TestNotes:
     def test_without_a_recipe_how_to_use_them(self):
         note = card.note(card.parse(README, MODEL), None, applied=False)
-        assert "--enable-chunked-prefill --kv-cache-dtype fp8" in note and "--use-card-flags" in note
+        assert "serves it with --enable-chunked-prefill: not applied" in note and "--use-card-flags" in note
         assert "--extra-arg --trust-remote-code" in note
         assert "--worker-extension-cls" in note
 
@@ -157,14 +158,14 @@ class TestNewModel:
             monkeypatch.setattr(card, "read", lambda model_id, token: card.parse(text, model_id))
         return say
 
-    CMD = "```\nvllm serve org/llama --enable-chunked-prefill --kv-cache-dtype fp8 --trust-remote-code\n```"
+    CMD = "```\nvllm serve org/llama --enable-chunked-prefill --max-num-seqs 64 --trust-remote-code\n```"
 
     def test_shown_not_applied(self, new_model, card_says):
         card_says(self.CMD)
         code, out, err = new_model([], llama())
         assert code == 0, out + err
         text = " ".join(w for w in out.split() if w != "│")
-        assert "The model card serves it with --enable-chunked-prefill --kv-cache-dtype fp8: not applied" in text
+        assert "The model card serves it with --enable-chunked-prefill --max-num-seqs 64: not applied" in text
         assert "--enable-chunked-prefill" not in (_manifest(out)["spec"].get("extraArgs") or [])
 
     def test_applied_with_the_flag_but_never_remote_code(self, new_model, card_says):
@@ -172,8 +173,16 @@ class TestNewModel:
         code, out, err = new_model(["--use-card-flags"], llama())
         assert code == 0, out + err
         extra = _manifest(out)["spec"]["extraArgs"]
-        assert extra[-3:] == ["--enable-chunked-prefill", "--kv-cache-dtype", "fp8"]
+        assert extra[-3:] == ["--enable-chunked-prefill", "--max-num-seqs", "64"]
         assert "--trust-remote-code" not in extra
+
+    def test_the_operators_own_flags_win(self, new_model, card_says):
+        card_says(self.CMD)
+        code, out, err = new_model(["--use-card-flags", "--extra-arg", '["--max-num-seqs", "8"]'], llama())
+        assert code == 0, out + err
+        extra = _manifest(out)["spec"]["extraArgs"]
+        assert extra.count("--max-num-seqs") == 1 and extra[extra.index("--max-num-seqs") + 1] == "8"
+        assert extra.index("--enable-chunked-prefill") < extra.index("--max-num-seqs")
 
     def test_the_stop_message_names_the_cards_image(self, new_model, card_says, monkeypatch):
         from recommend_instance import vllm_support
@@ -212,5 +221,32 @@ def test_the_cards_parsers_with_the_flag(new_model, monkeypatch):
     code, out, err = new_model(["--use-card-flags"], llama())
     assert code == 0, out + err
     spec = _manifest(out)["spec"]
-    assert spec["toolCallParser"] == "llama3_json"
-    assert spec["extraArgs"][-2:] == ["--reasoning-parser", "deepseek_r1"]
+    assert spec["toolCallParser"] == "llama3_json" and spec["reasoningParser"] == "deepseek_r1"
+    assert "from the model card" in out
+
+
+class TestReviewFindings:
+    """The 2026-12-19 review: what a card must not reach."""
+
+    @pytest.mark.parametrize("args", [
+        "--revision $(HF_TOKEN)",                                         # Kubernetes would expand it
+        "--max-num-seqs $(HF_TOKEN)",
+        "--hf-overrides '{\"max_position_embeddings\": 9}'",            # sizing
+        "--speculative-config '{\"method\": \"eagle3\", \"model\": \"someone/draft\"}'",   # another repo's weights
+        "--kv-cache-dtype fp8",
+    ])
+    def test_left_out(self, args):
+        s = card.parse(f"```\nvllm serve org/m {args}\n```", "org/m")
+        assert s.flags == () and s.refused
+
+    def test_a_short_flag_is_not_carried_as_a_value(self):
+        s = card.parse("```\nvllm serve org/m --enable-prefix-caching -tp 1 -dp 4\n```", "org/m")
+        assert s.flags == () and s.refused == ("--enable-prefix-caching",)
+
+    def test_a_self_drafting_config_is_taken(self):
+        s = card.parse("```\nvllm serve org/m --speculative-config '{\"method\": \"mtp\"}'\n```", "org/m")
+        assert s.flags == ("--speculative-config", '{"method": "mtp"}')
+
+    def test_the_equals_form(self):
+        s = card.parse("```\nvllm serve org/m --max-num-seqs=32\n```", "org/m")
+        assert s.flags == ("--max-num-seqs", "32")

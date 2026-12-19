@@ -77,9 +77,13 @@ SELF_DRAFT_METHODS = frozenset({"single_forward"})
 
 def self_drafting(recipe) -> bool:
     args = tuple(getattr(recipe, "speculative", ()) or ())
-    if SPECULATIVE_FLAG not in args:
+    if SPECULATIVE_FLAG not in args or args.index(SPECULATIVE_FLAG) + 1 >= len(args):
         return False
-    return json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("method", "") in SELF_DRAFT_METHODS
+    try:
+        conf = json.loads(args[args.index(SPECULATIVE_FLAG) + 1])
+    except ValueError:
+        return False
+    return isinstance(conf, dict) and conf.get("method", "") in SELF_DRAFT_METHODS
 
 
 def enabled(recipe, mode: str) -> bool:
