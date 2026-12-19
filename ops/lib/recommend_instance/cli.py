@@ -410,6 +410,8 @@ def _with_speculative(opts, recipe, args):
     if not getattr(args, "speculative_on", False):
         return opts
     from dataclasses import replace
+    if speculative.self_drafting(recipe):
+        return [replace(o, speculative=True) for o in opts]      # always on, not priced
     from .throughput import per_user_tok_s, with_speculative
     drafted, acc = speculative.drafted_tokens(recipe.speculative), speculative.accepted(recipe)
     passes = speculative.draft_passes(recipe.speculative)

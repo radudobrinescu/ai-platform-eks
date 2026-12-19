@@ -356,6 +356,16 @@ def _image(model: dict) -> str:
     return ref
 
 
+def _feature_args(feat) -> object:
+    """A feature's arguments: its own, or its default mode's (ZAYA1.5's
+    spec_decoding has modes, default single_forward, and no args of its own)."""
+    feat = feat if isinstance(feat, dict) else {}
+    if "args" in feat or not isinstance(feat.get("modes"), dict):
+        return feat.get("args")
+    mode = feat["modes"].get(feat.get("default_mode"))
+    return mode.get("args") if isinstance(mode, dict) else None
+
+
 def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str], tuple[str, ...]]:
     """(tool-call parser, reasoning parser, other default-on flags, notes,
     speculative decoding flags).
@@ -371,7 +381,7 @@ def _features(doc: dict) -> tuple[str, str, tuple[str, ...], list[str], tuple[st
     spec: tuple[str, ...] = ()
     notes: list[str] = []
     for name, feat in features.items():
-        args = _strs((feat or {}).get("args"), f"features.{name}.args")
+        args = _strs(_feature_args(feat), f"features.{name}.args")
         if _SPECULATIVE in args:
             try:
                 spec = speculative.checked(args)

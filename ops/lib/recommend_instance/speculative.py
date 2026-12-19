@@ -67,6 +67,21 @@ def is_measured(recipe) -> bool:
     return draft_model(recipe.speculative) in ACCEPTED_MEASURED
 
 
+# Methods where the model drafts inside its own forward pass, with no draft
+# model and no draft pass: the decoding the model was trained for (ZAYA1.5's
+# single_forward: "one forward pass verifies the previous drafts and proposes
+# the next 7"). Used unless --speculative off; not priced (nothing measured):
+# the speed estimate is the plain decoding's.
+SELF_DRAFT_METHODS = frozenset({"single_forward"})
+
+
+def self_drafting(recipe) -> bool:
+    args = tuple(getattr(recipe, "speculative", ()) or ())
+    if SPECULATIVE_FLAG not in args:
+        return False
+    return json.loads(args[args.index(SPECULATIVE_FLAG) + 1]).get("method", "") in SELF_DRAFT_METHODS
+
+
 def enabled(recipe, mode: str) -> bool:
     """Whether the recipe's speculative decoding is a candidate (sized for; the
     options then keep it only where it pays at the expected load, see pays)."""
@@ -131,6 +146,10 @@ def with_draft(vram, draft_gib: float):
 
 def note(mode: str, users: int, on: bool, recipe=None) -> str:
     """What new-model says about the recipe's speculative decoding."""
+    if on and self_drafting(recipe):
+        method = json.loads(recipe.speculative[recipe.speculative.index(SPECULATIVE_FLAG) + 1])["method"]
+        return (f"speculative decoding from the recipe: {method}, the model drafting in its own forward pass "
+                f"(no draft model); the output does not change. The speed above is without it (not measured).")
     if on:
         drafted, acc = drafted_tokens(recipe.speculative), accepted(recipe)
         source = "measured" if is_measured(recipe) else "assumed: this draft is not measured"
