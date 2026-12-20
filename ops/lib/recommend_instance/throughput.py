@@ -52,6 +52,15 @@ DECODE_KERNEL_EFFICIENCY_BY_DTYPE = {
     "nvfp4": 0.55,   # the same kernels' class as MXFP4 (not measured separately)
 }
 
+# The RTX PRO Blackwell cards (compute capability 12.0) run MXFP4 at about half
+# the step model's speed: NemoChonk-Nano on one RTX PRO 6000 measured 77 tok/s
+# for one user (121 estimated) and 82 with MTP (163); vLLM ran its MXFP4
+# experts with Marlin, not the B200/B300 FP4 kernels (bench, 2026-12-20). With
+# half the efficiency: 77 and 97. Not separated: the kernels or the GDDR7.
+RTX_PRO_GPUS = ("RTX PRO",)
+RTX_PRO_SLOW_DTYPES = frozenset({"mxfp4"})
+RTX_PRO_SLOW_FACTOR = 0.5
+
 # Backwards-compat default (used if dtype not in table).
 DECODE_KERNEL_EFFICIENCY = 0.70
 
@@ -205,6 +214,8 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
     eff = DECODE_KERNEL_EFFICIENCY_BY_DTYPE.get(weight_q, DECODE_KERNEL_EFFICIENCY)
     if _quant_compat_warning(inst, weight_q, kv_q) is not None:
         eff *= 0.5                                   # software kernels for an unsupported dtype
+    elif inst.gpu.startswith(RTX_PRO_GPUS) and weight_q in RTX_PRO_SLOW_DTYPES:
+        eff *= RTX_PRO_SLOW_FACTOR
     per_param = _bytes_per_param(model, weight_q)
     moe = model.is_moe and model.num_experts > 0 and model.active_experts > 0
     if moe:
@@ -225,6 +236,17 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
         comm = model.num_layers * tp_lat
         if moe and expert_parallel:
             comm += model.num_layers * EP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, EP_LAYER_LATENCY_S)
+    elif moe and dp > 1:
+        # vLLM spreads an MoE's experts over every GPU of a data-parallel
+        # deployment (DP x TP), with or without expert parallelism: every
+        # engine steps together, and each layer gathers the engines' tokens
+        # and scatters them back. With TP the all-reduces above already cost
+        # that (Ergo and NemoChonk-Flash TP4 x DP2 fit without more); with TP1
+        # nothing did: NemoChonk-Nano as DP8 on 8 x H200 measured 180 tok/s for
+        # one user, estimated 289 as 8 independent engines (bench, 2026-12-19).
+        # Taken at a tensor-parallel layer's cost: 169.
+        comm = model.num_layers * (TP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, TP_LAYER_LATENCY_S[True])
+                                   if inst.has_nvlink else TP_LAYER_LATENCY_S[False])
     if moe:
         comm += MOE_STEP_OVERHEAD_S
     # What every step reads besides the experts: from the active parameters when

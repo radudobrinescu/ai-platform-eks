@@ -441,6 +441,24 @@ def _with_speculative(opts, recipe, args):
     return out
 
 
+def _list_manifest_gpus(model, vram, pick, cands, args, scaling):
+    """Sets args.manifest_gpus (gpu_list.py) and returns the recommendation:
+    the cheapest option the manifest runs on as written. Not with
+    --instance-type (the pin decides), a fleet (each type needs its own
+    replica count) or the disaggregated tier (per-pool layouts)."""
+    args.manifest_gpus, args.manifest_gpu_vram_gb = (), None
+    if pick is None or args.instance_type or scaling is not None or pick.group is not None:
+        return pick
+    from . import gpu_list
+    from .render import build_endpoint_yaml, pick_tier, resolve_kind
+    kind = resolve_kind(pick_tier(args, pick.option, None), args, None)
+    if kind == "LLMDDisaggEndpoint":
+        return pick
+    found = gpu_list.same_manifest(kind, model, vram, pick, cands, args, build_endpoint_yaml)
+    args.manifest_gpus, args.manifest_gpu_vram_gb = found.names, found.min_vram_gb
+    return found.cheapest
+
+
 def _settle_speculative(best, recipe, args) -> None:
     """The chosen option decides: the manifest gets the flags only if it is
     served with them, and the note says why or why not."""
@@ -769,6 +787,10 @@ def main(argv: list[str] | None = None) -> int:
     if pick is not None and pick.fleet is not None:
         args.target_users = args.users
         scaling = [pick.fleet] + [s for s in fleets if s is not pick.fleet]
+    pick = _list_manifest_gpus(model, vram, pick, cands, args, scaling)
+    if pick is not None:
+        args.choice = (cands, pick, pins)
+        best = pick.option
 
     # A target no option reaches: say so, and what the fastest one gives.
     if best is not None and args.target_tok_s > 0 and best.per_user_tok_s_at_users < args.target_tok_s \
