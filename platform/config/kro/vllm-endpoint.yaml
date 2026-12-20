@@ -54,6 +54,9 @@ spec:
       # GPU types (EC2 GPU name, lower case, e.g. h200, b300) the model may run on;
       # empty = any type that fits. new-model sets it from the model's recipe.
       gpuNames: "[]string"
+      # GPUs the node has (Karpenter's instance-gpu-count): new-model sets it to
+      # gpuCount so the model runs on the smallest node of its GPU types; 0 = any.
+      gpusPerNode: "integer | default=0"
       # Kept as it is for compatibility; it never takes effect on a cluster
       # Terraform built, where the platform's own image (platform-config) wins.
       # Existing models carry an earlier release's default in it. To give one
@@ -204,8 +207,9 @@ spec:
                       # The per-GPU memory floor, and the GPU types the model's recipe documents
                       # (spec.gpuNames, Karpenter's instance-gpu-name, e.g. h200): when set,
                       # Karpenter chooses among those types only. Built in CEL so a model
-                      # without gpuNames renders exactly the one expression it had.
-                      - matchExpressions: '${[{"key": "karpenter.k8s.aws/instance-gpu-memory", "operator": "Gt", "values": [string(schema.spec.minVramPerGpuGiB > 0 ? ((schema.spec.minVramPerGpuGiB - 1) * 1024) - 1 : 0)]}] + (size(schema.spec.?gpuNames.orValue([])) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-name", "operator": "In", "values": schema.spec.?gpuNames.orValue([])}] : [])}'
+                      # without gpuNames renders exactly the one expression it had. spec.gpusPerNode
+                      # (instance-gpu-count) keeps the model on nodes with exactly that many GPUs.
+                      - matchExpressions: '${[{"key": "karpenter.k8s.aws/instance-gpu-memory", "operator": "Gt", "values": [string(schema.spec.minVramPerGpuGiB > 0 ? ((schema.spec.minVramPerGpuGiB - 1) * 1024) - 1 : 0)]}] + (size(schema.spec.?gpuNames.orValue([])) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-name", "operator": "In", "values": schema.spec.?gpuNames.orValue([])}] : []) + (schema.spec.?gpusPerNode.orValue(0) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-count", "operator": "In", "values": [string(schema.spec.?gpusPerNode.orValue(0))]}] : [])}'
               initContainers:
                 - name: hf-cache-download
                   image: peakcom/s5cmd:v2.3.0

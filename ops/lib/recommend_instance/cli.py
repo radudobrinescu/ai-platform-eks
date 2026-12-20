@@ -446,7 +446,7 @@ def _list_manifest_gpus(model, vram, pick, cands, args, scaling):
     the cheapest option the manifest runs on as written. Not with
     --instance-type (the pin decides), a fleet (each type needs its own
     replica count) or the disaggregated tier (per-pool layouts)."""
-    args.manifest_gpus, args.manifest_gpu_vram_gb = (), None
+    args.manifest_gpus, args.manifest_gpu_vram_gb, args.manifest_node_gpus = (), None, 0
     if pick is None or args.instance_type or scaling is not None or pick.group is not None:
         return pick
     from . import gpu_list
@@ -455,7 +455,8 @@ def _list_manifest_gpus(model, vram, pick, cands, args, scaling):
     if kind == "LLMDDisaggEndpoint":
         return pick
     found = gpu_list.same_manifest(kind, model, vram, pick, cands, args, build_endpoint_yaml)
-    args.manifest_gpus, args.manifest_gpu_vram_gb = found.names, found.min_vram_gb
+    args.manifest_gpus, args.manifest_gpu_vram_gb, args.manifest_node_gpus = (found.names, found.min_vram_gb,
+                                                                             found.node_gpus)
     return found.cheapest
 
 

@@ -34,6 +34,7 @@ class GpuList:
     names: tuple[str, ...]      # Karpenter GPU names, cheapest first
     cheapest: object            # choice.Candidate: the recommendation (see same_manifest)
     min_vram_gb: float          # the smallest listed GPU's memory (caps minVramPerGpuGiB)
+    node_gpus: int = 0          # GPUs every listed instance has (gpusPerNode); 0 when they differ
 
 
 def comparable(body: str) -> tuple[str, ...]:
@@ -67,4 +68,10 @@ def same_manifest(kind: str, model, vram, pick, cands: list, args: argparse.Name
     # Blocks fails on demand and it moves on. The recommendation names the
     # node it launches then (a reserved Capacity Block still serves the type).
     launched = next((c for c in listed if not c.instance.needs_capacity_block), listed[0])
-    return GpuList(names=names, cheapest=launched, min_vram_gb=min(c.instance.vram_gb for c in listed))
+    # Each option fills its node: their GPU count bounds the node Karpenter
+    # launches to the smallest of each listed type (a 1-GPU model ran on a
+    # 2-GPU g7e.12xlarge Spot node without it, bench, 2026-12-20).
+    counts = {c.instance.num_gpus for c in listed}
+    node_gpus = counts.pop() if len(counts) == 1 and base.total_gpus in counts else 0
+    return GpuList(names=names, cheapest=launched, min_vram_gb=min(c.instance.vram_gb for c in listed),
+                   node_gpus=node_gpus)

@@ -59,7 +59,7 @@ ERGO, QWEN4, GPTOSS, LLAMA = ("Amazon-FMR/Ergo", "Qwen/Qwen4-35B-A3B", "openai/g
 QWEN3 = "Qwen/Qwen3-30B-A3B"
 NANO, FLASH = "mistralai/NemoChonk-Nano-95B-A7B-Preview", "mistralai/NemoChonk-Flash-422B-A24B-Preview"
 STK, USW2 = "Stockholm, 2026-12-05/06", "us-west-2, 2026-12-06"
-BENCH = "us-west-2 bench, 2026-12-19"
+BENCH, BENCH2 = "us-west-2 bench, 2026-12-19", "us-west-2 bench, 2026-12-20"
 DSPARK_GIB = 6.031             # Amazon-FMR/Ergo-dspark: a block drafter, one pass per step
 RUNS = (
     Run("ergo-h200", ERGO, "p5e.48xlarge", "mxfp4", 4, 2, True, (56.6, 49.4, 35.9, 28.6), STK),
@@ -93,6 +93,12 @@ RUNS = (
         draft=(3, 0.77, 0.0, 3)),
     Run("nemochonk-flash-h200en+mtp", FLASH, "p5en.48xlarge", "mxfp4", 4, 2, False, (188,), BENCH,
         draft=(3, 1.26, 0.0, 3)),
+    # One RTX PRO 6000 (g7e, Spot), the same way, 2026-12-20; vLLM ran the
+    # MXFP4 experts with Marlin (MarlinExperts in its log). Estimated 121 / 163
+    # before the RTX PRO factor.
+    Run("nemochonk-nano-rtx6000", NANO, "g7e.4xlarge", "mxfp4", 1, 1, False, (77,), BENCH2),
+    Run("nemochonk-nano-rtx6000+mtp", NANO, "g7e.4xlarge", "mxfp4", 1, 1, False, (82,), BENCH2,
+        draft=(3, 0.77, 0.0, 3)),
 )
 UNTRUSTED = {
     "Ergo 2026-12-03 / 05 (39.7 / 28.7 / 19.6 / 15.3; 30.0 / 29.4 / 19.5 / 20.0)":

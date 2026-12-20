@@ -1135,6 +1135,9 @@ def build_endpoint_yaml(
     if listed:
         lines.append(f"  gpuNames: [{', '.join(listed)}]   # the GPU types this manifest runs on as written; "
                      f"Karpenter launches the cheapest available")
+        node_gpus = getattr(args, "manifest_node_gpus", 0)
+        if node_gpus and not shared and kind in ("VLLMEndpoint", "LLMDEndpoint"):
+            lines.append(f"  gpusPerNode: {node_gpus}   # the smallest node of those types: exactly this many GPUs")
     elif chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
         lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
     elif pinned_gpu:
