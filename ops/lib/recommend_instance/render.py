@@ -417,7 +417,7 @@ def print_human(
     out += ["", sp.summary_line([pick_name, short_cost(banner_opt, kind, args, fleet),
                                  short_speed(banner_opt, vram, args, kind, fleet)], len(warned), C)]
     placement = sp.placement_note(kind, banner_opt.instance.name, bool(getattr(args, "instance_type", None))
-                                  and kind == "VLLMEndpoint")
+                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()))
     if not getattr(args, "deploy", False):
         out += [""] + sp.manifest_block(yaml_path, yaml_body, C)
         out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="",
@@ -1057,6 +1057,9 @@ def build_endpoint_yaml(
     chosen = getattr(best, "instance", None)
     if chosen is not None:
         min_vram_gib = min(min_vram_gib, int(chosen.vram_gb))
+    # Every GPU type gpuNames lists must pass the floor (gpu_list.py).
+    if getattr(args, "manifest_gpus", ()) and getattr(args, "manifest_gpu_vram_gb", None):
+        min_vram_gib = min(min_vram_gib, int(args.manifest_gpu_vram_gb))
     worker_mem_gib = max(8, math.ceil(vram.weights_gb + 4))
 
     # Replica sizing — same math for every kind.
@@ -1128,7 +1131,11 @@ def build_endpoint_yaml(
     # The recipe's flags depend on the GPU type: the manifest keeps Karpenter
     # on the type whose layout it carries (any instance of it, Spot or not).
     chosen_gpu = gpu_name(inst.gpu) if inst is not None else ""
-    if chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
+    listed = getattr(args, "manifest_gpus", ())
+    if listed:
+        lines.append(f"  gpuNames: [{', '.join(listed)}]   # the GPU types this manifest runs on as written; "
+                     f"Karpenter launches the cheapest available")
+    elif chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
         lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
     elif pinned_gpu:
         lines.append(f"  gpuNames: [{pinned_gpu}]   # the GPU type of --instance-type; Karpenter picks the instance")

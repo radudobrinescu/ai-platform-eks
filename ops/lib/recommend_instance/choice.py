@@ -279,17 +279,24 @@ def alternatives(cands: list[Candidate], pick: Candidate, *, pins: bool, limit: 
     return sorted((c for c in rows if id(c) in kept or not beaten(c)), key=lambda c: c.price_usd_h)
 
 
-def recipe_gpu_warning(model, recipe, pick: Candidate, region: str) -> str:
+def recipe_gpu_warning(model, recipe, pick: Candidate, region: str, manifest_gpus: tuple[str, ...] = ()) -> str:
     """When the recipe pins the hardware and the pick is not one of its GPUs:
     which GPUs the recipe lists, whether the region offers them (another
     region may: availability varies; no region is named), and how close the
-    pick is."""
+    pick is. When a recipe GPU is among the manifest's GPU types
+    (gpu_list.py), the pick is there because it costs less: said so."""
     if not pins_hardware(recipe) or pick.closeness in (None, RECIPE_GPU):
         return ""
     listed = recipe_gpus(recipe) or tuple(recipe.layouts)
     if not listed:
         return ""
     names = _and([g.split()[0] for g in listed])
+    from .recipes import gpu_name
+    also = [g.split()[0] for g in listed if gpu_name(g) in manifest_gpus]
+    if also:
+        gpu = pick.instance.gpu.split()[0]
+        return (f"{gpu} costs less here than the recipe's {_and(also)} and runs the same manifest: Karpenter "
+                f"launches it first. Its settings are the recipe's, not tuned for {gpu}.")
     if any(region_offers(i) for i in INSTANCES if i.gpu in listed):
         where = "none of them fits here as asked"
     else:
