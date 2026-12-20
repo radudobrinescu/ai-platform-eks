@@ -219,11 +219,13 @@ class TestTheDeployDoesNotPinTheType:
     """Karpenter launches what the manifest allows: the output says that the
     recommended type is not guaranteed, and how to pin it (the owner asked)."""
 
-    def test_said_with_how_to_pin_it(self, new_model):
+    def test_said_with_the_gpu_types_and_no_pin_suggested(self, new_model):
+        """The operator's decision (2026-12-20): no pin; Karpenter picks from
+        the manifest's GPU types (test_manifest_gpu_list.py)."""
         _, out, _ = new_model([], ergo(), EVERYWHERE)
         text = _text(out)
-        assert "The deploy does not pin p5e.48xlarge: Karpenter launches a node" in text
-        assert "add --instance-type p5e.48xlarge to the --deploy command" in text
+        assert "The deploy does not pin p5e.48xlarge: Karpenter launches the cheapest available node" in text
+        assert "add --instance-type" not in text
 
     def test_pinned_with_instance_type(self, new_model):
         _, out, _ = new_model(["--instance-type", "p5e.48xlarge"], ergo(), EVERYWHERE)
@@ -245,4 +247,4 @@ class TestTheDeployDoesNotPinTheType:
 
     def test_the_llmd_tiers_cannot_pin(self, new_model):
         _, out, _ = new_model(["--tier", "llm-d", "--min-replicas", "0"], llama(), EVERYWHERE)
-        assert "the llm-d tiers cannot pin one" in _text(out)
+        assert "Karpenter launches the cheapest available node with one of the GPU types" in _text(out)

@@ -36,6 +36,13 @@ ACCEPTED_MEASURED = {
     "nvidia/gpt-oss-120b-Eagle3-v3": 1.53,                       # 7 drafted
     "RedHatAI/Llama-3.3-70B-Instruct-speculator.eagle3": 1.41,   # 3 drafted
 }
+# MTP drafts with the model's own layers (no draft model): by the model's
+# recipe page. Bench, 2026-12-19, 3 drafted, on 8 x H200, answers with
+# reasoning (through LiteLLM).
+ACCEPTED_MEASURED_MTP = {
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview": 0.77,
+    "mistralai/NemoChonk-Flash-422B-A24B-Preview": 1.26,
+}
 # For a draft not measured: the middle of the measured ones, never more than
 # it drafts.
 ACCEPTED_DEFAULT = 1.5
@@ -55,16 +62,23 @@ def drafted_tokens(args: tuple[str, ...]) -> int:
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 1
 
 
+def _measured(recipe) -> float:
+    """This draft's measured acceptance (an MTP draft: its model's), else 0."""
+    draft = draft_model(recipe.speculative)
+    if draft:
+        return ACCEPTED_MEASURED.get(draft, 0.0)
+    page = (getattr(recipe, "source", "") or "").split("recipes.vllm.ai/")[-1]
+    return ACCEPTED_MEASURED_MTP.get(page, 0.0)
+
+
 def accepted(recipe) -> float:
     """Tokens accepted per step: this draft's measured value, else the
     default; never more than are drafted."""
-    drafted = drafted_tokens(recipe.speculative)
-    measured = ACCEPTED_MEASURED.get(draft_model(recipe.speculative), 0.0)
-    return min(drafted, measured or ACCEPTED_DEFAULT)
+    return min(drafted_tokens(recipe.speculative), _measured(recipe) or ACCEPTED_DEFAULT)
 
 
 def is_measured(recipe) -> bool:
-    return draft_model(recipe.speculative) in ACCEPTED_MEASURED
+    return _measured(recipe) > 0
 
 
 # Methods where the model drafts inside its own forward pass, with no draft

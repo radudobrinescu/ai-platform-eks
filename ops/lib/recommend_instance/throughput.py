@@ -225,6 +225,17 @@ def step_profile(inst: Instance, model: ModelSpec, weight_q: str, kv_q: str = "f
         comm = model.num_layers * tp_lat
         if moe and expert_parallel:
             comm += model.num_layers * EP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, EP_LAYER_LATENCY_S)
+    elif moe and dp > 1:
+        # vLLM spreads an MoE's experts over every GPU of a data-parallel
+        # deployment (DP x TP), with or without expert parallelism: every
+        # engine steps together, and each layer gathers the engines' tokens
+        # and scatters them back. With TP the all-reduces above already cost
+        # that (Ergo and NemoChonk-Flash TP4 x DP2 fit without more); with TP1
+        # nothing did: NemoChonk-Nano as DP8 on 8 x H200 measured 180 tok/s for
+        # one user, estimated 289 as 8 independent engines (bench, 2026-12-19).
+        # Taken at a tensor-parallel layer's cost: 169.
+        comm = model.num_layers * (TP_LAYER_LATENCY_BY_ARCH.get(inst.arch_family, TP_LAYER_LATENCY_S[True])
+                                   if inst.has_nvlink else TP_LAYER_LATENCY_S[False])
     if moe:
         comm += MOE_STEP_OVERHEAD_S
     # What every step reads besides the experts: from the active parameters when

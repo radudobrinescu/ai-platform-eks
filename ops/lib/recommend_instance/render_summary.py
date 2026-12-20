@@ -344,7 +344,7 @@ def pick_warning(model, recipe, args) -> str:
     chosen = getattr(args, "choice", None)
     if not chosen or chosen[1] is None:
         return ""
-    return choice.recipe_gpu_warning(model, recipe, chosen[1], args.region)
+    return choice.recipe_gpu_warning(model, recipe, chosen[1], args.region, getattr(args, "manifest_gpus", ()))
 
 
 # --------------------------------------------------------------------------- #
@@ -587,7 +587,7 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     summary = sp.summary_line([pick_name, short_cost(o, kind, args, fleet), short_speed(o, vram, args, kind, fleet)],
                               sp.warning_count(warned), C)
     placement = sp.placement_note(kind, o.instance.name, bool(getattr(args, "instance_type", None))
-                                  and kind == "VLLMEndpoint")
+                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()))
     out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body), placement=placement)
     sp.print_lines(out)
 
