@@ -51,6 +51,13 @@ def _affinities(name: str) -> list:
     return found
 
 
+# The node's largest GPU count (spec.maxGpusPerNode, test_max_gpus_per_node.py): the kinds
+# whose manifests carry new-model's list of GPU types.
+GPUS_PER_NODE = ('(schema.spec.?maxGpusPerNode.orValue(0) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-count", '
+                 '"operator": "Lt", "values": [string(schema.spec.?maxGpusPerNode.orValue(0) + 1)]}] : [])')
+WITH_GPUS_PER_NODE = ("vllm-endpoint", "llmd-endpoint", "multinode-endpoint")
+
+
 class TestServingKinds:
     @pytest.mark.parametrize("name", RGDS)
     def test_the_field(self, name):
@@ -61,8 +68,9 @@ class TestServingKinds:
     def test_the_memory_floor_and_the_gpu_types(self, name):
         terms = _affinities(name)
         assert terms
+        tail = " + " + GPUS_PER_NODE if name in WITH_GPUS_PER_NODE else ""
         for t in terms:
-            assert t == [{"matchExpressions": "${[" + FLOOR + "] + " + GPU_TYPES + "}"}]
+            assert t == [{"matchExpressions": "${[" + FLOOR + "] + " + GPU_TYPES + tail + "}"}]
 
     def test_without_gpu_names_the_affinity_is_what_it_was(self):
         # What kro rendered from the expression on the live cluster for a model
