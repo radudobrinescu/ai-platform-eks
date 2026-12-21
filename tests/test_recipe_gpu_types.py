@@ -51,10 +51,10 @@ def _affinities(name: str) -> list:
     return found
 
 
-# The node's GPU count (spec.gpusPerNode, test_gpus_per_node.py): the kinds
+# The node's largest GPU count (spec.maxGpusPerNode, test_max_gpus_per_node.py): the kinds
 # whose manifests carry new-model's list of GPU types.
-GPUS_PER_NODE = ('(schema.spec.?gpusPerNode.orValue(0) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-count", '
-                 '"operator": "In", "values": [string(schema.spec.?gpusPerNode.orValue(0))]}] : [])')
+GPUS_PER_NODE = ('(schema.spec.?maxGpusPerNode.orValue(0) > 0 ? [{"key": "karpenter.k8s.aws/instance-gpu-count", '
+                 '"operator": "Lt", "values": [string(schema.spec.?maxGpusPerNode.orValue(0) + 1)]}] : [])')
 WITH_GPUS_PER_NODE = ("vllm-endpoint", "llmd-endpoint", "multinode-endpoint")
 
 

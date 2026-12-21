@@ -587,7 +587,8 @@ def print_summary(model, vram, opts: list[Option], best: Option | None, args: ar
     summary = sp.summary_line([pick_name, short_cost(o, kind, args, fleet), short_speed(o, vram, args, kind, fleet)],
                               sp.warning_count(warned), C)
     placement = sp.placement_note(kind, o.instance.name, bool(getattr(args, "instance_type", None))
-                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()))
+                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()),
+                                  max_gpus=getattr(args, "manifest_max_node_gpus", 0))
     out += sp.ending(summary, _deploy_command(args, model.model_id), args, C, (path, body), placement=placement)
     sp.print_lines(out)
 

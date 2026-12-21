@@ -441,12 +441,12 @@ def _with_speculative(opts, recipe, args):
     return out
 
 
-def _list_manifest_gpus(model, vram, pick, cands, args, scaling):
+def _list_manifest_gpus(model, vram, pick, cands, args, scaling, prices):
     """Sets args.manifest_gpus (gpu_list.py) and returns the recommendation:
     the cheapest option the manifest runs on as written. Not with
     --instance-type (the pin decides), a fleet (each type needs its own
     replica count) or the disaggregated tier (per-pool layouts)."""
-    args.manifest_gpus, args.manifest_gpu_vram_gb, args.manifest_node_gpus = (), None, 0
+    args.manifest_gpus, args.manifest_gpu_vram_gb, args.manifest_max_node_gpus = (), None, 0
     if pick is None or args.instance_type or scaling is not None or pick.group is not None:
         return pick
     from . import gpu_list
@@ -455,8 +455,13 @@ def _list_manifest_gpus(model, vram, pick, cands, args, scaling):
     if kind == "LLMDDisaggEndpoint":
         return pick
     found = gpu_list.same_manifest(kind, model, vram, pick, cands, args, build_endpoint_yaml)
-    args.manifest_gpus, args.manifest_gpu_vram_gb, args.manifest_node_gpus = (found.names, found.min_vram_gb,
-                                                                             found.node_gpus)
+    args.manifest_gpus, args.manifest_gpu_vram_gb = found.names, found.min_vram_gb
+    opt = found.cheapest.option
+    # A shared (time-sliced) GPU runs on the gpu-shared pool; the llm-d
+    # disaggregated tier is left out above; a group pins its type.
+    shared = kind == "VLLMEndpoint" and opt.total_gpus == 1 and opt.shared_eligible
+    if kind in ("VLLMEndpoint", "LLMDEndpoint") and not shared:
+        args.manifest_max_node_gpus = gpu_list.largest_node(found.names, opt.total_gpus, args.max_price, prices)
     return found.cheapest
 
 
@@ -788,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
     if pick is not None and pick.fleet is not None:
         args.target_users = args.users
         scaling = [pick.fleet] + [s for s in fleets if s is not pick.fleet]
-    pick = _list_manifest_gpus(model, vram, pick, cands, args, scaling)
+    pick = _list_manifest_gpus(model, vram, pick, cands, args, scaling, prices)
     if pick is not None:
         args.choice = (cands, pick, pins)
         best = pick.option
