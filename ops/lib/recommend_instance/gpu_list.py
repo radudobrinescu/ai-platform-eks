@@ -18,10 +18,12 @@ listed: the node Karpenter launches when it has capacity.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 from dataclasses import dataclass
 from typing import Callable
 
+from .catalog import INSTANCES, region_offers
 from .recipes import gpu_name
 from .scaling import MAX_FLOOR_PREMIUM
 
@@ -68,3 +70,30 @@ def same_manifest(kind: str, model, vram, pick, cands: list, args: argparse.Name
     # node it launches then (a reserved Capacity Block still serves the type).
     launched = next((c for c in listed if not c.instance.needs_capacity_block), listed[0])
     return GpuList(names=names, cheapest=launched, min_vram_gb=min(c.instance.vram_gb for c in listed))
+
+
+def largest_node(names: tuple[str, ...], need: int, cap: float, prices: dict) -> int:
+    """The most GPUs a node may have under --max-price (maxGpusPerNode).
+
+    gpuNames does not bound a node's size: with its small sizes sold out,
+    Karpenter moves on to larger nodes of the same GPU (a 1-GPU model on a
+    2-GPU g7e.12xlarge, bench, 2026-12-20), up to the largest one. The cap
+    is the operator's: the largest GPU count whose cheapest node, for every
+    listed type, costs at most --max-price. 0 (no field): no --max-price, or
+    every size of every listed type is within it."""
+    if math.isinf(cap):
+        return 0
+    cheapest: dict[tuple[str, int], float] = {}
+    for inst in INSTANCES:
+        name = gpu_name(inst.gpu)
+        price = prices.get(inst.name, inst.price_usd_h)
+        if name in names and inst.num_gpus >= need and price is not None and region_offers(inst):
+            key = (name, inst.num_gpus)
+            cheapest[key] = min(cheapest.get(key, math.inf), price)
+    bounds = []
+    for name in names:
+        sizes = {n: p for (g, n), p in cheapest.items() if g == name}
+        within = [n for n, p in sizes.items() if p <= cap]
+        if within and len(within) < len(sizes):
+            bounds.append(max(within))
+    return min(bounds) if bounds else 0

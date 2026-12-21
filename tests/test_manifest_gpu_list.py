@@ -41,9 +41,9 @@ def cli_args():
 def _keep_args(monkeypatch):
     real = cli._list_manifest_gpus
 
-    def keep(model, vram, pick, cands, args, scaling):
+    def keep(model, vram, pick, cands, args, scaling, prices):
         _SEEN["args"] = args
-        return real(model, vram, pick, cands, args, scaling)
+        return real(model, vram, pick, cands, args, scaling, prices)
     monkeypatch.setattr(cli, "_list_manifest_gpus", keep)
 
 

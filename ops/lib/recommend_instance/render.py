@@ -417,7 +417,8 @@ def print_human(
     out += ["", sp.summary_line([pick_name, short_cost(banner_opt, kind, args, fleet),
                                  short_speed(banner_opt, vram, args, kind, fleet)], len(warned), C)]
     placement = sp.placement_note(kind, banner_opt.instance.name, bool(getattr(args, "instance_type", None))
-                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()))
+                                  and kind == "VLLMEndpoint", gpus=getattr(args, "manifest_gpus", ()),
+                                  max_gpus=getattr(args, "manifest_max_node_gpus", 0))
     if not getattr(args, "deploy", False):
         out += [""] + sp.manifest_block(yaml_path, yaml_body, C)
         out += [""] + sp.next_lines(_deploy_command(args, model.model_id), C, manifest_shown=True, verbose_hint="",
@@ -1135,6 +1136,9 @@ def build_endpoint_yaml(
     if listed:
         lines.append(f"  gpuNames: [{', '.join(listed)}]   # the GPU types this manifest runs on as written; "
                      f"Karpenter launches the cheapest available")
+        most = getattr(args, "manifest_max_node_gpus", 0)
+        if most:
+            lines.append(f"  maxGpusPerNode: {most}   # from --max-price: no larger node of those types")
     elif chosen_gpu and chosen_gpu in getattr(args, "gpu_names", ()):
         lines.append(f"  gpuNames: [{chosen_gpu}]   # the GPU type of the recipe's layout; Karpenter picks the instance")
     elif pinned_gpu:
