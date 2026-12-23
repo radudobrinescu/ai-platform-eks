@@ -1,0 +1,18 @@
+apiVersion: kro.run/v1alpha1
+kind: LLMDEndpoint
+metadata:
+  name: qwen3-8b
+  namespace: inference
+spec:
+  model: "Qwen/Qwen3-8B"
+  gpuCount: 1
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 22
+  gpuNames: [l4, a10g, l40s, rtx-pro-4500]   # the GPU types this manifest runs on as written; Karpenter launches the cheapest available
+  workerMemory: "20Gi"
+  minReplicas: 2
+  maxReplicas: 2
+  targetInflight: 16   # requests in flight per replica before KEDA adds one
+  routingProfile: balanced   # EPP KV/prefix/load-aware weights for this workload
+  toolCallParser: hermes   # from the model's recipe — enables tool calling; remove for chat-only
+  reasoningParser: qwen3   # from the model's recipe
