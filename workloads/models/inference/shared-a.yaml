@@ -1,4 +1,3 @@
-# Two models on one time-sliced GPU (gpu-shared), 0.22 of its memory each.
 apiVersion: kro.run/v1alpha1
 kind: VLLMEndpoint
 metadata:
@@ -6,8 +5,10 @@ metadata:
   namespace: inference
 spec:
   model: "Qwen/Qwen3-1.7B"
+  image: "vllm/vllm-openai:v0.33.0"
   gpuCount: 1
   shared: true
+  maxModelLen: 8192
   minVramPerGpuGiB: 22
   workerMemory: "8Gi"
   replicas: 1
