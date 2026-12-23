@@ -12,7 +12,7 @@ terraform {
     }
     kubectl = {
       source  = "alekc/kubectl"
-      version = "3.0.3"
+      version = "3.0.4"
     }
     helm = {
       source  = "hashicorp/helm"
