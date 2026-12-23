@@ -23,7 +23,8 @@ and the output showed alternatives for one of them):
 4. The pick (choose). A recipe with its own vLLM image ties the model to the
    hardware its kernels were built for (pins_hardware): its own GPUs come
    first, then those with their compute capability, unless the own GPUs cost
-   far more (_pins_own_gpus: a model one H100 holds is not put on 8 x H200). Then one node before a group, a group that runs the recipe's own
+   far more (_pins_own_gpus: a model one H100 holds is not put on 8 x H200).
+   Then one node before a group, a group that runs the recipe's own
    multi-node layout before one that does not, and the cheapest at a usable
    speed. A recipe on the platform's image keeps the cheapest usable choice;
    closeness is only shown.

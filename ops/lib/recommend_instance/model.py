@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import ssl
 import sys
 import urllib.error
@@ -396,6 +397,21 @@ def _read_config(model_id: str, token: str | None) -> tuple[dict[str, Any], dict
     return mistral_params.to_config(params), params
 
 
+_ARCHITECTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")      # a Python class name
+
+
+def _architecture(model_id: str, cfg: dict) -> str:
+    """The config's first architecture, "" when it names none. External data
+    that is written into the manifest: anything but a class name is refused."""
+    names = cfg.get("architectures")
+    if not names:
+        return ""
+    name = names[0] if isinstance(names, list) else None
+    if not isinstance(name, str) or not _ARCHITECTURE.fullmatch(name):
+        sys.exit(f"error: {model_id}: the architecture in its config.json is not a valid name.")
+    return name
+
+
 def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     """Resolve model architecture + parameter count from HuggingFace."""
     print(f"  Fetching {model_id} from HuggingFace...", end="", flush=True,
@@ -406,10 +422,14 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     # checkpoint in Mistral's own format).
     cfg, mistral = _read_config(model_id, token)
 
+    _architecture(model_id, cfg)        # checked before a nested text config replaces it
+
     # Some multi-modal models nest the text config.
     if "text_config" in cfg and isinstance(cfg["text_config"], dict):
         warnings.append("multi-modal model; using text_config for sizing")
         cfg = {**cfg, **cfg["text_config"]}
+
+    architecture = _architecture(model_id, cfg)
 
     # arch._int: the first key with a positive number (configs write null or
     # leave keys out; both mean "not stated").
@@ -417,9 +437,8 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     hidden_size  = arch._int(cfg, "hidden_size", "n_embd")
     num_heads    = arch._int(cfg, "num_attention_heads", "n_head")
     if not (num_layers and hidden_size and num_heads):
-        arch_name = (cfg.get("architectures") or ["unknown"])[0]
-        _stop_if_not_served(model_id, token, architecture=arch_name if arch_name != "unknown" else "")
-        sys.exit(f"error: {model_id} ({arch_name}): its config.json has no attention heads, layers or hidden "
+        _stop_if_not_served(model_id, token, architecture=architecture)
+        sys.exit(f"error: {model_id} ({architecture or 'unknown'}): its config.json has no attention heads, layers or hidden "
                  f"size the sizing needs. new-model sizes attention-based transformer models; state-space "
                  f"models such as Mamba are not supported by its sizing.")
     vocab_size   = arch._int(cfg, "vocab_size", default=32000)
@@ -427,7 +446,6 @@ def fetch_model(model_id: str, token: str | None) -> ModelSpec:
     head_dim     = arch._int(cfg, "head_dim", default=hidden_size // num_heads)
     max_position = arch.context_window(cfg)
     intermediate = arch._int(cfg, "intermediate_size", default=4 * hidden_size)
-    architecture = (cfg.get("architectures") or [""])[0]
 
     # MoE detection (arch.moe knows each family's names, DeepSeek's n_routed_experts too).
     routing        = arch.moe(cfg, params=1)
