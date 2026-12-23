@@ -1,0 +1,15 @@
+# Two models on one time-sliced GPU (gpu-shared), 0.22 of its memory each.
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: shared-a
+  namespace: inference
+spec:
+  model: "Qwen/Qwen3-1.7B"
+  gpuCount: 1
+  shared: true
+  minVramPerGpuGiB: 22
+  workerMemory: "8Gi"
+  replicas: 1
+  toolCallParser: hermes
+  reasoningParser: qwen3

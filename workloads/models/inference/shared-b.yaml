@@ -1,0 +1,14 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: shared-b
+  namespace: inference
+spec:
+  model: "Qwen/Qwen3-0.6B"
+  gpuCount: 1
+  shared: true
+  minVramPerGpuGiB: 22
+  workerMemory: "8Gi"
+  replicas: 1
+  toolCallParser: hermes
+  reasoningParser: qwen3
