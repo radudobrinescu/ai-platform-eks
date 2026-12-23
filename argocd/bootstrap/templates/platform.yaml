@@ -68,7 +68,7 @@ spec:
             type: helm
             chart: aws-efa-k8s-device-plugin
             chartRepo: https://aws.github.io/eks-charts
-            chartVersion: v0.5.35
+            chartVersion: v0.5.36
             valuesPath: platform/services/efa-device-plugin/helm-values.yaml
             tier: infra
           - name: inference-gateway
