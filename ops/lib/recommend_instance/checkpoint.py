@@ -24,6 +24,7 @@ from the config, as before).
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import struct
@@ -176,7 +177,7 @@ class HeaderError(ValueError):
 def parse_header(raw: bytes) -> list[tuple[str, str, tuple[int, ...]]]:
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as e:
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
         raise HeaderError(f"not JSON: {e}") from None
     if not isinstance(doc, dict):
         raise HeaderError("not a JSON object")
@@ -243,6 +244,6 @@ def read_checkpoint(model_id: str, shards: list[str], token: str | None, ssl_con
     try:
         with ThreadPoolExecutor(min(WORKERS, len(shards))) as ex:
             headers = list(ex.map(lambda f: fold(read_header(model_id, f, token, ssl_context, budget)), shards))
-    except (urllib.error.URLError, TimeoutError, OSError, HeaderError, struct.error):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, HeaderError, struct.error):
         return None
     return summarize([t for h in headers for t in h], num_experts)
