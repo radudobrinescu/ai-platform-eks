@@ -21,7 +21,7 @@ resource "helm_release" "keda" {
   create_namespace = true
   repository       = "https://kedacore.github.io/charts"
   chart            = "keda"
-  version          = "2.21.1"
+  version          = "2.21.2"
   wait             = true
   timeout          = 900
 
