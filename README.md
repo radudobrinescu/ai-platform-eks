@@ -272,6 +272,14 @@ for a GPU type (read only).
 - The dashboard's Cost view shows each model's cost, tokens per dollar, and models that cost money
   without traffic.
 
+### Broken nodes
+
+A node whose GPU, storage, network or kernel stays broken for 10 to 30 minutes is replaced, or rebooted
+when the GPU fault is one a reboot clears; a reboot keeps the node and its reserved capacity. The models on
+it restart. To keep a node as it is while you look at it: `kubectl annotate node <node>
+karpenter.sh/do-not-repair=true`. This uses Karpenter features that are still alpha; turn it off with
+`node_auto_repair = false` in `<env>.tfvars`.
+
 ### Public access and sign-in
 
 The UIs are on an internal ALB, reached with `./platformctl tunnel`. For HTTPS from outside,
