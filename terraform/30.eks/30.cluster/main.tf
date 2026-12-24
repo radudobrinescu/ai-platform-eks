@@ -140,6 +140,14 @@ module "eks" {
           }
         })
       }
+    } : {},
+    # Reports broken GPUs, storage, network and kernel as node conditions, which
+    # Karpenter's node repair acts on (karpenter.tf).
+    local.node_auto_repair ? {
+      eks-node-monitoring-agent = {
+        most_recent = true
+        preserve    = false
+      }
     } : {}
   )
 
