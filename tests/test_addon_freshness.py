@@ -29,6 +29,7 @@ MODULE_ADDONS = (
     "coredns",
     "eks-pod-identity-agent",
     "aws-ebs-csi-driver",
+    "eks-node-monitoring-agent",
 )
 
 

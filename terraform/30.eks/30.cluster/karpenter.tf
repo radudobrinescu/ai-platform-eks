@@ -102,7 +102,25 @@ module "karpenter" {
   # The four extra read-only actions earlier module versions lacked
   # (ec2:DescribeInstanceStatus, ec2:DescribePlacementGroups,
   # ec2:DescribeCapacityReservations, iam:ListInstanceProfiles) are granted by
-  # the module itself since v21.29, so no iam_policy_statements are needed.
+  # the module itself since v21.29. Rebooting a node for repair is not: only
+  # this cluster's Karpenter nodes, as the module scopes TerminateInstances.
+  iam_policy_statements = local.node_auto_repair ? [{
+    sid       = "AllowRebootForNodeRepair"
+    actions   = ["ec2:RebootInstances"]
+    resources = ["arn:${local.partition}:ec2:${local.region}:*:instance/*"]
+    condition = [
+      {
+        test     = "StringEquals"
+        variable = "aws:ResourceTag/kubernetes.io/cluster/${module.eks.cluster_name}"
+        values   = ["owned"]
+      },
+      {
+        test     = "StringLike"
+        variable = "aws:ResourceTag/karpenter.sh/nodepool"
+        values   = ["*"]
+      },
+    ]
+  }] : []
 
   # Used to attach additional IAM policies to the Karpenter node IAM role.
   # ESC: the node role is created outside this module (see aws_iam_role.karpenter_node)
@@ -130,6 +148,14 @@ module "karpenter" {
 # Karpenter Helm chart deployment
 ################################################################################
 locals {
+  # Node repair: a node whose GPU, storage, network or kernel is broken for 10-30
+  # minutes is replaced, or rebooted when the GPU fault is one a reboot clears
+  # (the node, its disks and its reserved capacity stay). It keeps to the
+  # NodePools' disruption budgets. Karpenter alpha features: node_auto_repair
+  # = false turns them off. Not enabled by default in the European Sovereign
+  # Cloud, where it is untested.
+  node_auto_repair = local.capabilities.autoscaling && coalesce(var.node_auto_repair, local.partition != "aws-eusc")
+
   # One pin for the controller and its CRDs.
   karpenter_chart_version = "1.15.4"
 }
@@ -197,6 +223,10 @@ resource "helm_release" "karpenter" {
         interruptionQueue : module.karpenter.queue_name
         featureGates = {
           nodeOverlay = true
+          nodeRepair  = local.node_auto_repair
+        }
+        awsFeatureGates = {
+          rebootForRepair = local.node_auto_repair
         }
       },
       controller = {
