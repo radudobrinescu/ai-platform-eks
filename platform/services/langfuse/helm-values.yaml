@@ -201,7 +201,7 @@ redis:
   image:
     registry: docker.io
     repository: valkey/valkey
-    tag: "8.1.13-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f"
+    tag: "8.1.13-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1"
   # Binds the cluster default StorageClass: `gp3` on classic/self-managed
   # clusters, `auto-ebs-sc` on EKS Auto Mode (terraform/30.eks/30.cluster/main.tf).
   # Do not pin a class here: `gp3` does not exist in Auto Mode.
@@ -218,7 +218,7 @@ s3:
   # The sub-chart's tag (its appVersion), pinned by digest like Valkey.
   image:
     repository: chrislusf/seaweedfs
-    tag: "4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168"
+    tag: "4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef"
   auth:
     rootUser: langfuse
     existingSecret: langfuse-s3-auth
