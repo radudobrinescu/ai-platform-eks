@@ -130,6 +130,11 @@ class Browser:
         elif data is not None:
             body = urllib.parse.urlencode(data).encode()
             hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            # As every browser does. Open WebUI (0.14.3) refuses a change made
+            # with a session cookie and no Origin: "Invalid request origin."
+            u = urllib.parse.urlsplit(url)
+            hdrs.setdefault("Origin", f"{u.scheme}://{u.netloc}")
         req = urllib.request.Request(_safe_url(url), data=body, method=method, headers=hdrs)
         try:
             with self.opener.open(req, timeout=60) as r:
