@@ -52,7 +52,7 @@ spec:
           # Moves together with the Langfuse chart. Langfuse 4.94.0 could not
           # run its ClickHouse migration 48 on 26.8.60 or newer (a fresh install crash-looped);
           # Langfuse 4.98.0 (chart 2.4.1) migrates on 26.8.67.13: E2E fresh and upgrade, 2026-12-17.
-          image: clickhouse/clickhouse-server:26.8.67.13@sha256:a7433e771c6901904613a4a7d5c125319afea8eba2c6aa8665f0bcd10df70b6f
+          image: clickhouse/clickhouse-server:26.8.77.10@sha256:e00b541a7be72cdde2c25f683531b199cc595406ddb3439752659d488c0084be
           ports:
             - name: http
               containerPort: 8123
