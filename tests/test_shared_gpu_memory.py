@@ -21,7 +21,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
+from recommend_instance import shared_gpu
 from recommend_instance.catalog import TIME_SLICE_REPLICAS
+from test_manifest_gpu_list import EVERYWHERE
+from test_recipe_gpu_types import _manifest, new_model  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 RGD = ROOT / "platform/config/kro/vllm-endpoint.yaml"
@@ -98,3 +103,59 @@ def test_any_other_model_keeps_the_strategy_it_had():
     s = _strategy()
     assert f"dyn({DEFAULT})" in s
     assert s.startswith('${!schema.spec.surgeOnUpdate ? dyn({"type": "Recreate"})')
+
+
+# --------------------------------------------------------------------------- #
+# The KV cache of a shared model has a fixed size (shared_gpu.py): vLLM's own #
+# measurement counts a neighbour that starts at the same time.                 #
+# --------------------------------------------------------------------------- #
+GIB = 1024 ** 3
+
+
+def _small(params: float = 0.75e9):
+    from recommend_instance.model import ModelSpec
+    return ModelSpec(model_id="org/small", params=int(params), num_layers=28, hidden_size=1024, num_heads=16,
+                     num_kv_heads=8, head_dim=128, vocab_size=151936, max_position=40960,
+                     architecture="Qwen3ForCausalLM")
+
+
+def _kv(spec: dict) -> int | None:
+    args = spec.get("extraArgs") or []
+    return int(args[args.index(shared_gpu.KV_CACHE_FLAG) + 1]) if shared_gpu.KV_CACHE_FLAG in args else None
+
+
+def test_the_share_is_the_one_the_kind_gives():
+    assert f"{shared_gpu.SHARE}" == SHARE
+
+
+@pytest.mark.parametrize("weights", [0.5, 1.4, 2.5])
+def test_weights_overhead_and_cache_fit_in_one_share(weights):
+    size = shared_gpu.kv_cache_bytes(weights, weights + 1.5, DEFAULT_SAFETY_MARGIN)
+    gpu = shared_gpu.smallest_shared_gpu_gib(weights + 1.5, DEFAULT_SAFETY_MARGIN)
+    assert size > 0 and size / GIB + weights + shared_gpu.ENGINE_OVERHEAD_GIB <= gpu * float(SHARE)
+
+
+def test_a_model_that_leaves_no_room_keeps_vllms_sizing():
+    assert shared_gpu.kv_cache_bytes(4.5, 4.9, DEFAULT_SAFETY_MARGIN) == 0
+    assert shared_gpu.kv_cache_bytes(50, 60, DEFAULT_SAFETY_MARGIN) == 0
+
+
+def test_new_model_writes_it_for_a_shared_model(new_model):  # noqa: F811
+    _, out, err = new_model([], _small(), EVERYWHERE)
+    spec = _manifest(out)["spec"]
+    assert spec["shared"] is True, err
+    assert _kv(spec) and len(spec["gpuNames"]) > 1          # one size for every listed GPU type
+
+
+def test_not_for_a_model_with_its_own_gpu(new_model):  # noqa: F811
+    _, out, _ = new_model([], _small(7e9), EVERYWHERE)
+    spec = _manifest(out)["spec"]
+    assert "shared" not in spec and _kv(spec) is None
+
+
+@pytest.mark.parametrize("flag, value", [("--gpu-memory-utilization", "0.15"), ("--kv-cache-memory-bytes", "1073741824")])
+def test_the_operators_own_sizing_wins(new_model, flag, value):  # noqa: F811
+    _, out, _ = new_model([f"--extra-arg={flag}", f"--extra-arg={value}"], _small(), EVERYWHERE)
+    args = _manifest(out)["spec"]["extraArgs"]
+    assert args.count(flag) == 1 and args[args.index(flag) + 1] == value
+    assert flag == shared_gpu.KV_CACHE_FLAG or shared_gpu.KV_CACHE_FLAG not in args
