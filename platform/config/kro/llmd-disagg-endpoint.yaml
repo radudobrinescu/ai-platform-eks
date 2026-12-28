@@ -81,7 +81,7 @@ spec:
       # Terraform built, where the platform's own image (platform-config) wins.
       # Existing models carry an earlier release's default in it. To give one
       # model its own serving image, set `image` below.
-      vllmImage:            "string  | default=vllm/vllm-openai:v0.33.0"
+      vllmImage:            "string  | default=vllm/vllm-openai:v0.35.0"
       # This model's vLLM serving image, e.g. a vendor build for an architecture
       # a vLLM release does not support yet. Empty = the platform's image.
       image:                "string"
