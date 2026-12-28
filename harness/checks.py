@@ -336,15 +336,31 @@ def chk_cluster_version(c: Ctx):
     return ok, f"cluster {out}" + ("" if ok else f" != tfvars {want}")
 
 
+ADDON_RECOVERY_S = 600
+
+
 def chk_addons_active(c: Ctx):
+    """Every EKS add-on ACTIVE. An add-on reports DEGRADED while one of its pods
+    starts on a new node (upgrades move nodes), so it gets time to recover; what
+    AWS says is wrong goes into the report."""
     names = json.loads(sh(["aws", "eks", "list-addons", "--cluster-name", c.cluster]).stdout)["addons"]
-    bad = []
-    for n in names:
-        st = sh(["aws", "eks", "describe-addon", "--cluster-name", c.cluster, "--addon-name", n,
-                 "--query", "addon.status", "--output", "text"]).stdout.strip()
-        if st != "ACTIVE":
-            bad.append(f"{n}={st}")
-    return not bad, f"{len(names)} addons ACTIVE" if not bad else "; ".join(bad)
+    seen: dict[str, str] = {}
+
+    def recovered():
+        bad = {}
+        for n in names:
+            a = json.loads(sh(["aws", "eks", "describe-addon", "--cluster-name", c.cluster, "--addon-name", n,
+                               "--output", "json"]).stdout)["addon"]
+            if a.get("status") != "ACTIVE":
+                issues = "; ".join(f"{i.get('code')}: {i.get('message')}" for i in (a.get("health") or {}).get("issues") or [])
+                bad[n] = f"{n}={a.get('status')}" + (f" ({issues[:300]})" if issues else "")
+        seen.update(bad)
+        return not bad
+    try:
+        wait_for("EKS add-ons ACTIVE", recovered, ADDON_RECOVERY_S, 15)
+    except TimeoutError as e:
+        return False, f"{e}: " + "; ".join(seen.values())
+    return True, f"{len(names)} addons ACTIVE" + (f" (recovered: {'; '.join(seen.values())})" if seen else "")
 
 
 def chk_alb_provisioned(c: Ctx):

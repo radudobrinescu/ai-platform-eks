@@ -431,6 +431,29 @@ def chk_wrong_password_rejected(c, s: SsoEnv):
         stop()
 
 
+def _langfuse_with_session(b: Browser) -> tuple[str | None, str]:
+    """Open Langfuse with the browser's Cognito session, no password. Returns
+    (the signed-in email, what went wrong)."""
+    code, _, csrf = b.request("GET", "http://localhost:3000/api/auth/csrf")
+    if code != 200:
+        return None, f"/api/auth/csrf HTTP {code}"
+    code, _, signin = b.request("POST", "http://localhost:3000/api/auth/signin/custom",
+                                data={"csrfToken": json.loads(csrf)["csrfToken"],
+                                      "callbackUrl": "http://localhost:3000/", "json": "true"})
+    if code != 200:
+        return None, f"sign-in HTTP {code}"
+    code, final, _ = b.request("GET", json.loads(signin)["url"])
+    if _is_cognito(final):
+        return None, "Cognito asked for the password again"
+    _, _, sess = b.request("GET", "http://localhost:3000/api/auth/session")
+    email = ((json.loads(sess) or {}).get("user") or {}).get("email")
+    if email:
+        return email, ""
+    landed = urllib.parse.urlsplit(final)
+    error = (urllib.parse.parse_qs(landed.query).get("error") or ["none"])[0]
+    return None, f"no session: landed on {landed.path} (HTTP {code}), NextAuth error {error}"
+
+
 def chk_single_sign_on(c, s: SsoEnv):
     """Sign in once (Open WebUI), then open Langfuse and the dashboard with the
     same browser: the Cognito session must carry over without a password."""
@@ -440,14 +463,13 @@ def chk_single_sign_on(c, s: SsoEnv):
         b = Browser(mapping)
         login_open_webui(b, "admin@example.com", pw)
         out = []
-        code, _, csrf = b.request("GET", "http://localhost:3000/api/auth/csrf")
-        tok = json.loads(csrf)["csrfToken"]
-        code, _, signin = b.request("POST", "http://localhost:3000/api/auth/signin/custom",
-                                    data={"csrfToken": tok, "callbackUrl": "http://localhost:3000/", "json": "true"})
-        code, final, _ = b.request("GET", json.loads(signin)["url"])
-        code, _, sess = b.request("GET", "http://localhost:3000/api/auth/session")
-        lf = ((json.loads(sess) or {}).get("user") or {}).get("email")
-        out.append(f"Langfuse {'✓' if lf == 'admin@example.com' and not _is_cognito(final) else '✗'} {lf}")
+        lf, first = _langfuse_with_session(b)
+        if lf != "admin@example.com":
+            # Once in 7 runs (2026-12-25), unexplained. A second try as a user
+            # would, and the report keeps what the first one said.
+            lf, again = _langfuse_with_session(b)
+            first = f"{first}; second try: {again}"
+        out.append(f"Langfuse {'✓' if lf == 'admin@example.com' else '✗'} {lf}" + (f" (first try: {first})" if first else ""))
         code, final, _ = b.request("GET", "http://localhost:9090/")
         dcode, _, _ = b.request("GET", "http://localhost:9090/data.json")
         out.append(f"dashboard {'✓' if dcode == 200 and not _is_cognito(final) else '✗'} /data.json HTTP {dcode}")
