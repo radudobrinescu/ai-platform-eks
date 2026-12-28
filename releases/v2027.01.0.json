@@ -1,0 +1,19 @@
+{
+  "version": "v2027.01.0",
+  "previous": "v2026.12.4",
+  "kubernetes": {
+    "supported": [
+      "1.36",
+      "1.37"
+    ],
+    "recommended": "1.37"
+  },
+  "required_tfvars": [],
+  "manual_steps": [
+    "Every model on the platform's vLLM image restarts once, on vLLM v0.35.0. A model that shares its GPU, or has `surgeOnUpdate: false`, does not answer while it loads: plan the upgrade for a quiet hour. Models with their own `image` do not change.",
+    "Check your models before you upgrade. vLLM no longer serves Mamba 1, Falcon Mamba, Jamba, DBRX, TeleChat 2 and 3, and FP-Quant checkpoints. To keep one, set `image: vllm/vllm-openai:v0.33.0` in its manifest first.",
+    "Remove these from `extraArgs` if you use them, or the model does not start: `--disable-cascade-attn`, `--mamba-cache-mode`, `--log-config-file`, and `lm-format-enforcer` as the structured-outputs backend.",
+    "Langfuse restarts once. Traces are kept."
+  ],
+  "acknowledged_replacements": []
+}
