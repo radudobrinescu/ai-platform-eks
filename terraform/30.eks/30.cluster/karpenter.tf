@@ -83,7 +83,7 @@ resource "aws_iam_role_policy_attachment" "karpenter_node" {
 ################################################################################
 module "karpenter" {
   source  = "terraform-aws-modules/eks/aws//modules/karpenter"
-  version = "21.30.2"
+  version = "21.31.0"
 
   create = local.capabilities.autoscaling
 
@@ -158,7 +158,7 @@ locals {
   node_auto_repair = local.capabilities.autoscaling && coalesce(var.node_auto_repair, local.partition != "aws-eusc")
 
   # One pin for the controller and its CRDs.
-  karpenter_chart_version = "1.15.4"
+  karpenter_chart_version = "1.16.0"
 }
 
 # Karpenter's CRDs, rendered from the same chart version and applied BEFORE the
