@@ -15,7 +15,7 @@ from .model import ModelSpec
 from .precision import FIELD_FLAGS, deploy_problem, serving_fields, suggest_quant_trials
 from .cache import STREAM_ADVICE_MIN_GIB, extra_env_lines, with_platform_env
 from .decision import decision_lines
-from . import cpu, speculative
+from . import cpu, shared_gpu, speculative
 from .context import AUTO_MAX_MODEL_LEN
 from .recipes import (EXPERT_PARALLEL_FLAG, REASONING_PARSER_FLAG, Disaggregated, Layout, flag_names,
                       gpu_name, layout_extra_args, recipe_env, recipe_extra_args, recipe_for)
@@ -1265,6 +1265,9 @@ def build_endpoint_yaml(
     # are not silently applied to prefill, and vice versa.
     extra = [*extra, *([] if roles else recipe_extra_args(recipe, user_flags | emitted, layout, gpu))]
     extra = [*extra, *_format_flags(model, args, extra)]
+    if shared:
+        extra += shared_gpu.flags(vram.weights_gb, best.per_gpu_need_gb, getattr(args, "safety_margin", 0.10),
+                                  user_flags)
     if (not roles and getattr(args, "speculative_on", False)
             and speculative.SPECULATIVE_FLAG not in user_flags):
         extra += list(recipe.speculative)
