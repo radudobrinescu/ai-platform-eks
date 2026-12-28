@@ -7,6 +7,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+import yaml
+
 CLUSTER = Path(__file__).resolve().parents[1] / "terraform/30.eks/30.cluster"
 KARPENTER = (CLUSTER / "karpenter.tf").read_text(encoding="utf-8")
 MAIN = (CLUSTER / "main.tf").read_text(encoding="utf-8")
@@ -36,3 +39,16 @@ def test_only_this_clusters_karpenter_nodes_can_be_rebooted():
     assert "aws:ResourceTag/kubernetes.io/cluster/${module.eks.cluster_name}" in statement
     assert "aws:ResourceTag/karpenter.sh/nodepool" in statement
     assert 'resources = ["*"]' not in statement
+
+
+@pytest.mark.parametrize("pool", sorted(p.name for p in (CLUSTER / "karpenter").glob("*.yaml")))
+def test_repair_keeps_to_the_pools_budget(pool):
+    """From Karpenter 1.16 a budget without reasons no longer limits node repair:
+    a wrong health signal could replace several GPU nodes at once."""
+    text = re.sub(r"^\s*\$\{[^}]*\}\s*$", "", (CLUSTER / "karpenter" / pool).read_text(encoding="utf-8"), flags=re.M)
+    text = re.sub(r"\$\{[^}]*\}", "x", text)
+    pools = [d for d in yaml.safe_load_all(text) if d and d["kind"] == "NodePool"]
+    assert pools
+    for d in pools:
+        for budget in d["spec"]["disruption"]["budgets"]:
+            assert set(budget["reasons"]) == {"Empty", "Drifted", "Underutilized", "Unhealthy"}

@@ -102,8 +102,9 @@ module "karpenter" {
   # The four extra read-only actions earlier module versions lacked
   # (ec2:DescribeInstanceStatus, ec2:DescribePlacementGroups,
   # ec2:DescribeCapacityReservations, iam:ListInstanceProfiles) are granted by
-  # the module itself since v21.29. Rebooting a node for repair is not: only
-  # this cluster's Karpenter nodes, as the module scopes TerminateInstances.
+  # the module itself since v21.29. Rebooting a node for repair is
+  # granted here for module versions before 21.31, which adds the same: only this
+  # cluster's Karpenter nodes, as the module scopes TerminateInstances.
   iam_policy_statements = local.node_auto_repair ? [{
     sid       = "AllowRebootForNodeRepair"
     actions   = ["ec2:RebootInstances"]

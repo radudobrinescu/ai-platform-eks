@@ -115,3 +115,5 @@ spec:
     consolidateAfter: 300s
     budgets:
       - nodes: "1"
+        # Named, because from Karpenter 1.16 a budget without reasons does not limit node repair.
+        reasons: ["Empty", "Drifted", "Underutilized", "Unhealthy"]
