@@ -7,6 +7,8 @@ spec:
   disruption:
     budgets:
     - nodes: 10%
+      # Named, because from Karpenter 1.16 a budget without reasons does not limit node repair.
+      reasons: ["Empty", "Drifted", "Underutilized", "Unhealthy"]
     consolidateAfter: 5m
     consolidationPolicy: WhenEmptyOrUnderutilized
   template:

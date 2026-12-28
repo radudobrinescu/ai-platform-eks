@@ -46,6 +46,12 @@ variable "cluster_endpoint_public_access_cidrs" {
   }
 }
 
+variable "node_auto_repair" {
+  description = "Replace (or reboot, when that clears the GPU fault) a node that stays broken for 10-30 minutes. Installs the EKS node monitoring agent and turns on Karpenter's NodeRepair and RebootForRepair features (alpha). null: on, except in the AWS European Sovereign Cloud."
+  type        = bool
+  default     = null
+}
+
 variable "docker_hub_username" {
   description = "Docker Hub username for ECR pull-through cache. Set via TF_VAR_docker_hub_username env var."
   type        = string
