@@ -117,6 +117,99 @@ langfuse:
       name: langfuse-secrets
       key: encryption-key
 
+  # langfuse-web migrates its databases when it starts. Interrupted (its pod is
+  # moved to another node), it leaves the migration marked as failed, and every
+  # later start exits with Prisma's P3009. A second pod that waits for the first
+  # one's lock makes Postgres abort an index build ("deadlock detected"), with the
+  # same result. So: a pod that must stop finishes migrating first (preStop); a
+  # new one waits until nobody migrates (migration-repair); and after a crash,
+  # migration-repair records what Postgres did with the interrupted migration.
+  # The worker gets both too (the chart has one list), without effect.
+  # tests/test_langfuse_migration_repair.py
+  extraLifecycle:
+    preStop:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - |
+            # The entrypoint script runs until the migrations are done. PID 1 names it too.
+            while grep -qa 'entrypoint[.]sh' $(ls -d /proc/[0-9]*/cmdline | grep -v '^/proc/1/') 2>/dev/null; do sleep 1; done
+  extraInitContainers:
+    - name: migration-repair
+      image: postgres:16.16-alpine
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      env:
+        - name: PGHOST
+          value: platform-db.ai-platform.svc.cluster.local
+        - name: PGDATABASE
+          value: langfuse
+        - name: PGCONNECT_TIMEOUT
+          value: "10"
+        - name: PGUSER
+          valueFrom: { secretKeyRef: { name: platform-db-credentials, key: username } }
+        - name: PGPASSWORD
+          valueFrom: { secretKeyRef: { name: platform-db-credentials, key: password } }
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          # 72707369 is the lock Prisma holds while it migrates. Asked for without
+          # waiting: a waiting session is what causes the deadlock.
+          cat > /tmp/repair.sql <<'SQL'
+          SELECT pg_try_advisory_lock(72707369) AS free \gset
+          \if :free
+          SELECT to_regclass('_prisma_migrations') IS NOT NULL AS migrated \gset
+          \if :migrated
+          SELECT count(*) > 0 AS broken FROM _prisma_migrations WHERE finished_at IS NULL AND rolled_back_at IS NULL \gset
+          \if :broken
+          SELECT migration_name AS name, logs IS NOT NULL AS refused, applied_steps_count > 0 AS noted, age(xmin) AS began FROM _prisma_migrations
+           WHERE finished_at IS NULL AND rolled_back_at IS NULL ORDER BY started_at DESC LIMIT 1 \gset
+          -- A half-built index: remove it, Langfuse builds it again.
+          SELECT count(*) > 0 AS half FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+           WHERE NOT i.indisvalid AND c.relnamespace = 'public'::regnamespace \gset
+          SELECT format('DROP INDEX %s', i.indexrelid::regclass) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+           WHERE NOT i.indisvalid AND c.relnamespace = 'public'::regnamespace \gexec
+          -- Postgres completes a migration whose client is gone, whole or not at
+          -- all: was it noted, or did the schema change after it began?
+          SELECT NOT :'refused'::bool AND NOT :'half'::bool AND (:'noted'::bool OR EXISTS (
+            SELECT FROM pg_class WHERE age(xmin) < :began UNION ALL SELECT FROM pg_attribute WHERE age(xmin) < :began
+            UNION ALL SELECT FROM pg_type WHERE age(xmin) < :began UNION ALL SELECT FROM pg_enum WHERE age(xmin) < :began
+            UNION ALL SELECT FROM pg_constraint WHERE age(xmin) < :began UNION ALL SELECT FROM pg_attrdef WHERE age(xmin) < :began
+            UNION ALL SELECT FROM pg_proc WHERE age(xmin) < :began UNION ALL SELECT FROM pg_trigger WHERE age(xmin) < :began)) AS done \gset
+          \if :done
+          UPDATE _prisma_migrations SET finished_at = now(), applied_steps_count = 1 WHERE finished_at IS NULL AND rolled_back_at IS NULL;
+          \echo interrupted migration :name was complete: recorded
+          \else
+          UPDATE _prisma_migrations SET rolled_back_at = now() WHERE finished_at IS NULL AND rolled_back_at IS NULL;
+          \echo interrupted migration :name will run again
+          \endif
+          \endif
+          \endif
+          SELECT 'ready';
+          \else
+          SELECT 'waiting: another migration is running';
+          \endif
+          SQL
+          n=0
+          while [ "$n" -lt 180 ]; do
+            out=$(psql -XAtq -v ON_ERROR_STOP=1 -f /tmp/repair.sql 2>&1) || true
+            echo "$out"
+            case "$out" in *ready) exit 0 ;; esac
+            n=$((n + 1)); sleep 5
+          done
+          echo "gave up after 15 minutes"; exit 1
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+
   web:
     service:
       type: ClusterIP
@@ -135,6 +228,8 @@ langfuse:
     # and every later start exits on it: a crash loop that only a manual database
     # repair ends. On a fresh install the migrations take longest, so liveness
     # waits 5 minutes. Readiness keeps the chart's default and holds traffic back.
+    # Time for the preStop hook above to let a migration finish.
+    terminationGracePeriodSeconds: 600
     livenessProbe:
       initialDelaySeconds: 300
 
