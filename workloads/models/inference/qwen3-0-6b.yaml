@@ -1,0 +1,19 @@
+apiVersion: kro.run/v1alpha1
+kind: VLLMEndpoint
+metadata:
+  name: qwen3-0-6b
+  namespace: inference
+spec:
+  model: "Qwen/Qwen3-0.6B"
+  gpuCount: 1
+  shared: true          # fits with headroom — up to 4 models share the GPU
+  maxModelLen: -1   # the model's full window when the KV cache holds it, else the most it holds (vLLM fits it)
+  minVramPerGpuGiB: 12
+  gpuNames: [l4, a10g, l40s]   # the GPU types this manifest runs on as written; Karpenter launches the cheapest available
+  workerMemory: "8Gi"
+  replicas: 1
+  toolCallParser: hermes   # from the model's recipe — enables tool calling; remove for chat-only
+  reasoningParser: qwen3   # from the model's recipe
+  extraArgs:   # raw vLLM flags appended to `vllm serve`
+    - "--kv-cache-memory-bytes"
+    - "2080374784"
