@@ -261,9 +261,10 @@ for a GPU type (read only).
   `gpu_capacity_types` in `terraform/30.eks/30.cluster/karpenter.tf` (the `gpu-inference` and
   `gpu-large` pools) and from the `karpenter.sh/capacity-type` values in `karpenter/gpu-shared.yaml`,
   `gpu-prefill.yaml` and `gpu-decode.yaml`, then apply.
-- The recommended instance type is a guide. When the model has a recipe, `new-model` pins the
-  recipe's GPU type; Karpenter picks the instance at launch from what is available. `--instance-type` pins the instance
-  (`VLLMEndpoint`; the llm-d kinds keep its GPU type).
+- The recommended instance type is a guide. The manifest lists every GPU type that runs the model as
+  written, and Karpenter launches the cheapest node available with one of them. `--max-price` leaves out
+  GPU types and larger nodes that cost more; `--instance-type` pins the instance (`VLLMEndpoint`; the
+  llm-d kinds keep its GPU type).
 - Each GPU NodePool has a GPU limit; lower it in `terraform/30.eks/30.cluster/karpenter/` to bound
   cost. Karpenter removes empty GPU nodes after 5 minutes. `shared: true` puts up to 4 small models on
   one GPU (time-sliced).
